@@ -821,13 +821,7 @@ function renderSourceTimeline() {
       const replyHtml = m.reply_preview
         ? `<div class="chat-reply-box">↪ 回复 ${escapeHtml(m.reply_preview)}</div>`
         : "";
-      return `
-        <div class="chat-bubble ${typeCls} ${noiseCls}">
-          <span class="chat-floor-tag">#${m.floor} · ${formatClock(m.timestamp)}</span>
-          ${replyHtml}
-          <div class="chat-bubble-text">${formatSourceText(m.content, kw)}</div>
-        </div>
-      `;
+      return `<div class="chat-bubble ${typeCls} ${noiseCls}">${replyHtml}<div class="chat-bubble-row"><div class="chat-bubble-text">${formatSourceText(m.content, kw)}</div><span class="chat-floor-tag">#${m.floor} · ${formatClock(m.timestamp)}</span></div></div>`;
     }).join("");
 
     return `
