@@ -399,15 +399,33 @@
     </main>
   </div>
 
-  <!-- 原消息预览弹窗 -->
+  <!-- 原消息预览弹窗（复用聊天原文时间轴排版） -->
   <div id="modal-messages" class="modal hidden">
     <div class="modal-backdrop" onclick="closeMessagesModal()"></div>
-    <div class="modal-dialog">
+    <div class="modal-dialog modal-dialog-wide">
       <div class="modal-header">
         <h3 id="modal-messages-title">最近采集消息预览</h3>
-        <button class="btn btn-ghost btn-sm" onclick="closeMessagesModal()">✕ 关闭</button>
+        <div class="reader-actions">
+          <select id="modal-msg-limit" style="width: auto; padding: 5px 10px; font-size: 12.5px;">
+            <option value="100">最近 100 条</option>
+            <option value="200" selected>最近 200 条</option>
+            <option value="500">最近 500 条</option>
+          </select>
+          <button class="btn btn-ghost btn-sm" onclick="closeMessagesModal()">✕ 关闭</button>
+        </div>
       </div>
-      <div id="modal-messages-body" class="modal-body"></div>
+      <div class="modal-source-toolbar">
+        <input id="modal-search-input" type="text" placeholder="🔍 在原消息中搜索关键词（实时高亮）..." style="flex: 1; min-width: 180px;" />
+        <select id="modal-sender-filter" style="max-width: 210px;">
+          <option value="">全部群友</option>
+        </select>
+        <label class="checkbox-label small">
+          <input id="modal-hide-noise" type="checkbox" checked />
+          <span>隐藏纯表情噪音</span>
+        </label>
+        <span id="modal-match-stat" class="muted small"></span>
+      </div>
+      <div id="modal-messages-body" class="modal-body modal-timeline-body"></div>
     </div>
   </div>
 

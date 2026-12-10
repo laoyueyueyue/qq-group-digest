@@ -314,9 +314,15 @@ async def delete_archive(summary_id: int):
 # ---------- 原始消息预览、手动导入、模拟数据与离线补抓 ----------
 
 @app.get("/api/groups/{group_id}/messages")
-async def preview_group_messages(group_id: str, limit: int = 80):
+async def preview_group_messages(group_id: str, limit: int = 200):
     msgs = db.get_recent_messages(group_id, limit=min(500, max(1, limit)))
-    return {"items": msgs}
+    items = []
+    for idx, m in enumerate(msgs, start=1):
+        item = dict(m)
+        item["floor"] = idx
+        item["is_noise"] = _is_pure_noise(m)
+        items.append(item)
+    return {"items": items}
 
 
 @app.post("/api/import/text")

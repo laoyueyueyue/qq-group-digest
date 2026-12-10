@@ -2,6 +2,7 @@ let currentConfig = null;
 let currentDashboard = null;
 let currentArchive = null;
 let currentArchiveSource = null;
+let currentModalGroup = null; // { groupId, groupName, items }
 let readerViewMode = "summary"; // "summary" | "source"
 let activePollTimer = null;
 
@@ -494,33 +495,193 @@ async function pullHistory(groupId) {
   }
 }
 
-async function previewGroupMessages(groupId, groupName) {
-  try {
-    const res = await api(`/api/groups/${encodeURIComponent(groupId)}/messages?limit=100`);
-    document.getElementById("modal-messages-title").textContent = `${groupName} · 最近 ${res.items.length} 条原始消息`;
-    const body = document.getElementById("modal-messages-body");
-    if (!res.items.length) {
-      body.innerHTML = `<div class="muted">暂无消息记录</div>`;
-    } else {
-      body.innerHTML = res.items.map((m) => `
-        <div class="msg-preview-row">
-          <div class="msg-preview-meta">
-            <strong>${escapeHtml(m.sender_name)}</strong> · ${formatTime(m.timestamp)} · <code>${escapeHtml(m.msg_type)}</code>
-          </div>
-          ${m.reply_preview ? `<div class="muted small">↪ 回复：${escapeHtml(m.reply_preview)}</div>` : ""}
-          <div>${escapeHtml(m.content)}</div>
-        </div>
-      `).join("");
+function isClientNoiseFallback(m) {
+  if (typeof m.is_noise === "boolean") return m.is_noise;
+  const c = String(m.content || "").trim();
+  if (!c) return true;
+  if (m.reply_preview || m.extracted_links) return false;
+  return /^(?:\s|\[表情\]|\[图片\]|[^\x00-\x7f\u4e00-\u9fff]{0,4}\[[^\]]{1,8}\])+$/.test(c);
+}
+
+function buildSenderCounts(items) {
+  const map = new Map();
+  for (const m of items) {
+    const name = String(m.sender_name || "群友");
+    map.set(name, (map.get(name) || 0) + 1);
+  }
+  return Array.from(map.entries())
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
+function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, senderClickFn }) {
+  const filtered = (items || []).filter((m) => {
+    if (hideNoise && isClientNoiseFallback(m)) return false;
+    if (senderFilter && m.sender_name !== senderFilter) return false;
+    if (keyword) {
+      const hay = `${m.sender_name}\n${m.content}\n${m.reply_preview || ""}`.toLowerCase();
+      if (!hay.includes(keyword.toLowerCase())) return false;
     }
-    document.getElementById("modal-messages").classList.remove("hidden");
+    return true;
+  });
+
+  if (!filtered.length) {
+    return {
+      count: 0,
+      html: `<div class="empty-state" style="padding: 44px 16px;">没有匹配当前筛选条件的聊天消息，试试清空搜索词或取消“隐藏纯表情噪音”。</div>`,
+    };
+  }
+
+  const blocks = [];
+  let prevTs = 0;
+  let currentGroup = null;
+
+  for (const m of filtered) {
+    const gap = prevTs ? m.timestamp - prevTs : 999999;
+    if (gap >= 600) {
+      if (currentGroup) {
+        blocks.push({ kind: "group", data: currentGroup });
+        currentGroup = null;
+      }
+      const label = prevTs
+        ? `${formatTime(m.timestamp)} · 间隔 ${Math.round(gap / 60)} 分钟`
+        : `${formatTime(m.timestamp)} · 讨论开始`;
+      blocks.push({ kind: "divider", label });
+    }
+
+    const canMerge =
+      currentGroup &&
+      currentGroup.sender_name === m.sender_name &&
+      m.timestamp - currentGroup.last_ts <= 180 &&
+      currentGroup.messages.length < 8;
+
+    if (canMerge) {
+      currentGroup.messages.push(m);
+      currentGroup.last_ts = m.timestamp;
+    } else {
+      if (currentGroup) blocks.push({ kind: "group", data: currentGroup });
+      currentGroup = {
+        sender_id: String(m.sender_id || "").trim(),
+        sender_name: m.sender_name,
+        first_ts: m.timestamp,
+        last_ts: m.timestamp,
+        messages: [m],
+      };
+    }
+    prevTs = m.timestamp;
+  }
+  if (currentGroup) blocks.push({ kind: "group", data: currentGroup });
+
+  const html = blocks.map((blk) => {
+    if (blk.kind === "divider") {
+      return `<div class="chat-time-divider"><span class="chat-time-pill">${escapeHtml(blk.label)}</span></div>`;
+    }
+    const g = blk.data;
+    const pal = getAvatarStyle(g.sender_name);
+    const initial = Array.from(String(g.sender_name || "群"))[0];
+    const hasRealQQ = /^\d{5,13}$/.test(g.sender_id || "");
+    const avatarImgHtml = hasRealQQ
+      ? `<img class="chat-avatar-img" src="/api/avatar/${g.sender_id}" loading="lazy" alt="" onerror="this.remove()" />`
+      : "";
+
+    const bubblesHtml = g.messages.map((m) => {
+      const typeCls = m.msg_type === "card" ? "type-card" : m.msg_type === "file" ? "type-file" : "";
+      const noiseCls = isClientNoiseFallback(m) ? "is-noise" : "";
+      const replyHtml = m.reply_preview
+        ? `<div class="chat-reply-box">↪ 回复 ${escapeHtml(m.reply_preview)}</div>`
+        : "";
+      const floorNum = m.floor != null ? m.floor : "";
+      const floorText = floorNum ? `#${floorNum} · ${formatClock(m.timestamp)}` : formatClock(m.timestamp);
+      return `<div class="chat-bubble ${typeCls} ${noiseCls}">${replyHtml}<div class="chat-bubble-row"><div class="chat-bubble-text">${formatSourceText(m.content, keyword)}</div><span class="chat-floor-tag">${floorText}</span></div></div>`;
+    }).join("");
+
+    const escapedArg = escapeHtml(g.sender_name).replace(/'/g, "\\'");
+    return `
+      <div class="chat-group">
+        <div class="chat-avatar" style="background:${pal.bg}; color:${pal.fg};">${escapeHtml(initial)}${avatarImgHtml}</div>
+        <div class="chat-group-body">
+          <div class="chat-group-header">
+            <span class="chat-sender-name" onclick="${senderClickFn}('${escapedArg}')" title="点击只看 TA 的发言">${escapeHtml(g.sender_name)}</span>
+            <span class="chat-time">${formatClock(g.first_ts)}</span>
+          </div>
+          ${bubblesHtml}
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  return { count: filtered.length, html };
+}
+
+async function previewGroupMessages(groupId, groupName) {
+  const limit = Number(document.getElementById("modal-msg-limit").value) || 200;
+  try {
+    const res = await api(`/api/groups/${encodeURIComponent(groupId)}/messages?limit=${limit}`);
+    const items = (res.items || []).map((m, idx) => ({ ...m, floor: m.floor || idx + 1 }));
+    currentModalGroup = { groupId, groupName, items };
+
+    document.getElementById("modal-messages-title").textContent = `${groupName} · 最近 ${items.length} 条原消息`;
+    document.getElementById("modal-search-input").value = "";
+
+    const senders = buildSenderCounts(items);
+    const sel = document.getElementById("modal-sender-filter");
+    sel.innerHTML = `<option value="">全部群友 (${items.length} 条)</option>` + senders.map(
+      (s) => `<option value="${escapeHtml(s.name)}">${escapeHtml(s.name)} (${s.count} 条)</option>`
+    ).join("");
+
+    renderModalTimeline();
+    const modal = document.getElementById("modal-messages");
+    modal.classList.remove("hidden");
+    // 自动滚到最新消息底部，贴近 QQ 阅读习惯
+    const body = document.getElementById("modal-messages-body");
+    body.scrollTop = body.scrollHeight;
   } catch (err) {
     showToast(`读取消息失败: ${err.message}`, "error");
   }
 }
 
+function renderModalTimeline() {
+  if (!currentModalGroup) return;
+  const body = document.getElementById("modal-messages-body");
+  const statEl = document.getElementById("modal-match-stat");
+  const items = currentModalGroup.items;
+
+  if (!items.length) {
+    statEl.textContent = "0 条";
+    body.innerHTML = `<div class="empty-state" style="padding: 40px 0;">暂无消息记录</div>`;
+    return;
+  }
+
+  const kw = document.getElementById("modal-search-input").value.trim();
+  const senderFilter = document.getElementById("modal-sender-filter").value;
+  const hideNoise = document.getElementById("modal-hide-noise").checked;
+
+  const rendered = buildChatTimelineHtml(items, {
+    keyword: kw,
+    senderFilter,
+    hideNoise,
+    senderClickFn: "filterModalBySender",
+  });
+  statEl.textContent = `显示 ${rendered.count} / ${items.length} 条`;
+  body.innerHTML = rendered.html;
+}
+
+function filterModalBySender(senderName) {
+  const sel = document.getElementById("modal-sender-filter");
+  sel.value = sel.value === senderName ? "" : senderName;
+  renderModalTimeline();
+}
+
 function closeMessagesModal() {
   document.getElementById("modal-messages").classList.add("hidden");
 }
+
+document.getElementById("modal-search-input").addEventListener("input", renderModalTimeline);
+document.getElementById("modal-sender-filter").addEventListener("change", renderModalTimeline);
+document.getElementById("modal-hide-noise").addEventListener("change", renderModalTimeline);
+document.getElementById("modal-msg-limit").addEventListener("change", () => {
+  if (currentModalGroup) previewGroupMessages(currentModalGroup.groupId, currentModalGroup.groupName);
+});
 
 document.getElementById("btn-seed-demo").addEventListener("click", async () => {
   try {
@@ -752,98 +913,14 @@ function renderSourceTimeline() {
   const senderFilter = document.getElementById("source-sender-filter").value;
   const hideNoise = document.getElementById("source-hide-noise").checked;
 
-  const filtered = (data.items || []).filter((m) => {
-    if (hideNoise && m.is_noise) return false;
-    if (senderFilter && m.sender_name !== senderFilter) return false;
-    if (kw) {
-      const hay = `${m.sender_name}\n${m.content}\n${m.reply_preview || ""}`.toLowerCase();
-      if (!hay.includes(kw.toLowerCase())) return false;
-    }
-    return true;
+  const rendered = buildChatTimelineHtml(data.items || [], {
+    keyword: kw,
+    senderFilter,
+    hideNoise,
+    senderClickFn: "filterBySender",
   });
-
-  statEl.textContent = `显示 ${filtered.length} / ${data.actual_count} 条`;
-
-  if (!filtered.length) {
-    timeline.innerHTML = `<div class="empty-state" style="padding: 44px 16px;">没有匹配当前筛选条件的聊天消息，试试清空搜索词或取消“隐藏纯表情噪音”。</div>`;
-    return;
-  }
-
-  // 智能分组：间隔超过 10 分钟插时间线；同一群友 3 分钟内连发归为一组
-  const blocks = [];
-  let prevTs = 0;
-  let currentGroup = null;
-
-  for (const m of filtered) {
-    const gap = prevTs ? m.timestamp - prevTs : 999999;
-    if (gap >= 600) {
-      if (currentGroup) {
-        blocks.push({ kind: "group", data: currentGroup });
-        currentGroup = null;
-      }
-      const label = prevTs
-        ? `${formatTime(m.timestamp)} · 间隔 ${Math.round(gap / 60)} 分钟`
-        : `${formatTime(m.timestamp)} · 讨论开始`;
-      blocks.push({ kind: "divider", label });
-    }
-
-    const canMerge =
-      currentGroup &&
-      currentGroup.sender_name === m.sender_name &&
-      m.timestamp - currentGroup.last_ts <= 180 &&
-      currentGroup.messages.length < 8;
-
-    if (canMerge) {
-      currentGroup.messages.push(m);
-      currentGroup.last_ts = m.timestamp;
-    } else {
-      if (currentGroup) blocks.push({ kind: "group", data: currentGroup });
-      currentGroup = {
-        sender_id: String(m.sender_id || "").trim(),
-        sender_name: m.sender_name,
-        first_ts: m.timestamp,
-        last_ts: m.timestamp,
-        messages: [m],
-      };
-    }
-    prevTs = m.timestamp;
-  }
-  if (currentGroup) blocks.push({ kind: "group", data: currentGroup });
-
-  timeline.innerHTML = blocks.map((blk) => {
-    if (blk.kind === "divider") {
-      return `<div class="chat-time-divider"><span class="chat-time-pill">${escapeHtml(blk.label)}</span></div>`;
-    }
-    const g = blk.data;
-    const pal = getAvatarStyle(g.sender_name);
-    const initial = Array.from(String(g.sender_name || "群"))[0];
-    const hasRealQQ = /^\d{5,13}$/.test(g.sender_id || "");
-    const avatarImgHtml = hasRealQQ
-      ? `<img class="chat-avatar-img" src="/api/avatar/${g.sender_id}" loading="lazy" alt="" onerror="this.remove()" />`
-      : "";
-
-    const bubblesHtml = g.messages.map((m) => {
-      const typeCls = m.msg_type === "card" ? "type-card" : m.msg_type === "file" ? "type-file" : "";
-      const noiseCls = m.is_noise ? "is-noise" : "";
-      const replyHtml = m.reply_preview
-        ? `<div class="chat-reply-box">↪ 回复 ${escapeHtml(m.reply_preview)}</div>`
-        : "";
-      return `<div class="chat-bubble ${typeCls} ${noiseCls}">${replyHtml}<div class="chat-bubble-row"><div class="chat-bubble-text">${formatSourceText(m.content, kw)}</div><span class="chat-floor-tag">#${m.floor} · ${formatClock(m.timestamp)}</span></div></div>`;
-    }).join("");
-
-    return `
-      <div class="chat-group">
-        <div class="chat-avatar" style="background:${pal.bg}; color:${pal.fg};">${escapeHtml(initial)}${avatarImgHtml}</div>
-        <div class="chat-group-body">
-          <div class="chat-group-header">
-            <span class="chat-sender-name" onclick="filterBySender('${escapeHtml(g.sender_name).replace(/'/g, "\\'")}')" title="点击只看 TA 的发言">${escapeHtml(g.sender_name)}</span>
-            <span class="chat-time">${formatClock(g.first_ts)}</span>
-          </div>
-          ${bubblesHtml}
-        </div>
-      </div>
-    `;
-  }).join("");
+  statEl.textContent = `显示 ${rendered.count} / ${data.actual_count} 条`;
+  timeline.innerHTML = rendered.html;
 }
 
 function filterBySender(senderName) {
