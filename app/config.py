@@ -11,6 +11,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 ARCHIVES_DIR = BASE_DIR / "archives"
 CACHE_DIR = DATA_DIR / "chunk_cache"
+AVATARS_DIR = DATA_DIR / "avatars"
 CONFIG_PATH = DATA_DIR / "config.json"
 DB_PATH = DATA_DIR / "qq_digest.db"
 

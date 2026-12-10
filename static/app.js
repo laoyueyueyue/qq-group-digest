@@ -676,10 +676,12 @@ function formatClock(ts) {
 function formatSourceText(text, keyword) {
   let s = escapeHtml(text);
   s = s.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+  // 美化 QQ 小黄脸标签，如 🐶[狗头] -> 🐶<span class="qq-face-tag">[狗头]</span>
+  s = s.replace(/(\[[^\]<>]{1,8}\])/g, '<span class="qq-face-tag">$1</span>');
   if (keyword) {
     const escapedKw = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const re = new RegExp(`(${escapedKw})`, "gi");
-    // 仅高亮标签外的文本片段，避免破坏 <a> 标签属性
+    // 仅高亮标签外的文本片段，避免破坏 HTML 标签属性
     s = s.split(/(<[^>]+>)/g).map((part) => (part.startsWith("<") ? part : part.replace(re, "<mark>$1</mark>"))).join("");
   }
   return s;
@@ -797,6 +799,7 @@ function renderSourceTimeline() {
     } else {
       if (currentGroup) blocks.push({ kind: "group", data: currentGroup });
       currentGroup = {
+        sender_id: String(m.sender_id || "").trim(),
         sender_name: m.sender_name,
         first_ts: m.timestamp,
         last_ts: m.timestamp,
@@ -814,6 +817,10 @@ function renderSourceTimeline() {
     const g = blk.data;
     const pal = getAvatarStyle(g.sender_name);
     const initial = Array.from(String(g.sender_name || "群"))[0];
+    const hasRealQQ = /^\d{5,13}$/.test(g.sender_id || "");
+    const avatarImgHtml = hasRealQQ
+      ? `<img class="chat-avatar-img" src="/api/avatar/${g.sender_id}" loading="lazy" alt="" onerror="this.remove()" />`
+      : "";
 
     const bubblesHtml = g.messages.map((m) => {
       const typeCls = m.msg_type === "card" ? "type-card" : m.msg_type === "file" ? "type-file" : "";
@@ -826,7 +833,7 @@ function renderSourceTimeline() {
 
     return `
       <div class="chat-group">
-        <div class="chat-avatar" style="background:${pal.bg}; color:${pal.fg};">${escapeHtml(initial)}</div>
+        <div class="chat-avatar" style="background:${pal.bg}; color:${pal.fg};">${escapeHtml(initial)}${avatarImgHtml}</div>
         <div class="chat-group-body">
           <div class="chat-group-header">
             <span class="chat-sender-name" onclick="filterBySender('${escapeHtml(g.sender_name).replace(/'/g, "\\'")}')" title="点击只看 TA 的发言">${escapeHtml(g.sender_name)}</span>

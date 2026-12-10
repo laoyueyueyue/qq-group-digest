@@ -27,7 +27,10 @@ SHORT_CHATTER_RE = re.compile(
     re.IGNORECASE,
 )
 
-ONLY_STICKERS_RE = re.compile(r"^(?:\[表情\]|\[图片\]|\s)+$")
+# 仅包含纯表情占位或 QQ 小黄脸标签（如 "[表情]"、"🐶[狗头]"、"[微笑]"）且无任何实质文字
+ONLY_STICKERS_RE = re.compile(
+    r"^(?:\s|\[表情\]|\[图片\]|[^\x00-\x7f\u4e00-\u9fff]{0,4}\[[^\]]{1,8}\])+$"
+)
 
 
 @dataclass
@@ -41,7 +44,7 @@ def _is_pure_noise(msg: Dict[str, Any]) -> bool:
     content = str(msg.get("content") or "").strip()
     if not content:
         return True
-    if msg.get("msg_type") == "sticker" and ONLY_STICKERS_RE.match(content):
+    if msg.get("msg_type") in ("sticker", "face") and ONLY_STICKERS_RE.match(content):
         return True
     if content in NOISE_EXACT and not msg.get("reply_preview") and not msg.get("extracted_links"):
         return True

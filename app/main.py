@@ -2,17 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app.cleaner import _is_pure_noise
-from app.config import ARCHIVES_DIR, BASE_DIR, DEFAULT_SUMMARY_PROMPT, AppConfig, WhitelistGroup, config_manager
+from app.config import ARCHIVES_DIR, AVATARS_DIR, BASE_DIR, DEFAULT_SUMMARY_PROMPT, AppConfig, WhitelistGroup, config_manager
 from app.database import db
 from app.llm import LLMClient
 from app.onebot import OneBotHub
@@ -388,3 +391,41 @@ async def pull_offline_history(req: PullHistoryRequest):
 async def manual_cleanup():
     deleted = digest_scheduler.run_cleanup()
     return {"ok": True, "deleted_messages": deleted, "retention_days": config_manager.config.schedule.retention_days}
+
+
+# ---------- 群友 QQ 头像本地缓存代理（走公开接口，不经协议端，0 风控） ----------
+
+VALID_QQ_RE = re.compile(r"^\d{5,13}$")
+AVATAR_CACHE_TTL_SEC = 14 * 86400
+
+
+@app.get("/api/avatar/{qq}")
+async def get_qq_avatar(qq: str):
+    if not VALID_QQ_RE.match(qq):
+        raise HTTPException(status_code=400, detail="无效的 QQ 号")
+
+    AVATARS_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = AVATARS_DIR / f"{qq}.jpg"
+    headers = {"Cache-Control": "public, max-age=86400"}
+
+    if cache_file.exists():
+        age = time.time() - cache_file.stat().st_mtime
+        if age < AVATAR_CACHE_TTL_SEC and cache_file.stat().st_size > 200:
+            return FileResponse(path=str(cache_file), media_type="image/jpeg", headers=headers)
+
+    url = f"https://q1.qlogo.cn/g?b=qq&nk={qq}&s=100"
+    try:
+        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True, trust_env=False) as client:
+            resp = await client.get(url)
+        ctype = resp.headers.get("content-type", "")
+        if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 200:
+            cache_file.write_bytes(resp.content)
+            return FileResponse(path=str(cache_file), media_type=ctype.split(";")[0], headers=headers)
+    except Exception as exc:
+        logger.debug("拉取 QQ 头像 %s 失败: %s", qq, exc)
+
+    # 若拉取失败但有旧缓存，降级返回旧缓存
+    if cache_file.exists() and cache_file.stat().st_size > 200:
+        return FileResponse(path=str(cache_file), media_type="image/jpeg", headers=headers)
+
+    raise HTTPException(status_code=404, detail="头像暂不可用")

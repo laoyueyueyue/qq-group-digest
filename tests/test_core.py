@@ -259,3 +259,50 @@ def test_fastapi_routes_smoke():
         r_cfg = client.get("/api/config")
         assert r_cfg.status_code == 200
         assert r_cfg.json()["llm"]["base_url"] == "http://127.0.0.1:3425/v1"
+
+        # 头像接口非法参数安全校验
+        r_bad_avatar = client.get("/api/avatar/not_a_qq")
+        assert r_bad_avatar.status_code == 400
+
+
+def test_qq_face_parsing_and_noise_filtering():
+    now = int(time.time())
+    # 文字 + 小黄脸：保留语义且不被当作噪音过滤
+    evt_mixed = {
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 888,
+        "message_id": 3001,
+        "user_id": 10001,
+        "time": now,
+        "sender": {"nickname": "老陈"},
+        "message": [
+            {"type": "text", "data": {"text": "明天全仓梭哈 "}},
+            {"type": "face", "data": {"id": "277"}},
+        ],
+    }
+    parsed_mixed = parse_onebot_group_event(evt_mixed)
+    assert parsed_mixed is not None
+    assert "🐶[狗头]" in parsed_mixed["content"]
+
+    # 纯小黄脸：保留映射内容，但清洗器识别为纯表情噪音
+    evt_only_face = {
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 888,
+        "message_id": 3002,
+        "user_id": 10002,
+        "time": now + 10,
+        "sender": {"nickname": "阿泽"},
+        "message": [
+            {"type": "face", "data": {"id": "271"}},
+        ],
+    }
+    parsed_only = parse_onebot_group_event(evt_only_face)
+    assert parsed_only is not None
+    assert "🍉[吃瓜]" in parsed_only["content"]
+
+    cleaned, stats = clean_messages([parsed_mixed, parsed_only])
+    assert stats["dropped_noise"] == 1
+    assert len(cleaned) == 1
+    assert "🐶[狗头]" in cleaned[0].text
