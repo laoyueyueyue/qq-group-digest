@@ -166,15 +166,21 @@
             <!-- 聊天原文精读视图 -->
             <div id="reader-source-pane" class="source-pane hidden">
               <div class="source-toolbar">
-                <input id="source-search-input" type="text" placeholder="🔍 在原文中搜索关键词（实时高亮）..." style="flex: 1; min-width: 200px;" />
-                <select id="source-sender-filter" style="max-width: 220px;">
+                <input id="source-search-input" type="text" placeholder="🔍 在原文中搜索关键词（实时高亮）..." style="flex: 1; min-width: 180px;" />
+                <select id="source-sender-filter" style="max-width: 195px;">
                   <option value="">全部群友</option>
                 </select>
+                <button id="source-sort-btn" type="button" class="btn btn-ghost btn-sm" title="切换消息排序方向">⇅ 最早在前</button>
+                <div class="jump-floor-box">
+                  <input id="source-jump-floor" type="number" min="1" placeholder="#楼层" />
+                  <button id="source-jump-btn" type="button" class="btn btn-ghost btn-sm">跳</button>
+                </div>
                 <label class="checkbox-label small">
                   <input id="source-hide-noise" type="checkbox" checked />
-                  <span>隐藏纯表情噪音</span>
+                  <span>隐藏噪音</span>
                 </label>
                 <span id="source-match-stat" class="muted small"></span>
+                <div id="source-hour-bar" class="hour-jump-bar hidden"></div>
               </div>
               <div id="source-timeline" class="source-timeline"></div>
             </div>
@@ -447,18 +453,32 @@
         </div>
       </div>
       <div class="modal-source-toolbar">
-        <input id="modal-search-input" type="text" placeholder="🔍 在原消息中搜索关键词（实时高亮）..." style="flex: 1; min-width: 180px;" />
-        <select id="modal-sender-filter" style="max-width: 210px;">
+        <input id="modal-search-input" type="text" placeholder="🔍 在原消息中搜索关键词（实时高亮）..." style="flex: 1; min-width: 170px;" />
+        <select id="modal-sender-filter" style="max-width: 190px;">
           <option value="">全部群友</option>
         </select>
+        <button id="modal-sort-btn" type="button" class="btn btn-ghost btn-sm" title="切换消息排序方向">⇅ 最早在前</button>
+        <div class="jump-floor-box">
+          <input id="modal-jump-floor" type="number" min="1" placeholder="#楼层" />
+          <button id="modal-jump-btn" type="button" class="btn btn-ghost btn-sm">跳</button>
+        </div>
+        <button id="modal-scroll-top" type="button" class="btn btn-ghost btn-sm" title="跳到顶部">⬆️</button>
+        <button id="modal-scroll-bottom" type="button" class="btn btn-ghost btn-sm" title="直达最底部">⬇️</button>
         <label class="checkbox-label small">
           <input id="modal-hide-noise" type="checkbox" checked />
-          <span>隐藏纯表情噪音</span>
+          <span>隐藏噪音</span>
         </label>
         <span id="modal-match-stat" class="muted small"></span>
+        <div id="modal-hour-bar" class="hour-jump-bar hidden"></div>
       </div>
       <div id="modal-messages-body" class="modal-body modal-timeline-body"></div>
     </div>
+  </div>
+
+  <!-- 页面右下角悬浮直达导航（看长归档 / 2000条原文 1 秒到顶/到底） -->
+  <div id="floating-nav" class="floating-nav">
+    <button id="btn-float-top" type="button" class="float-btn" title="一键回到顶部">⬆️</button>
+    <button id="btn-float-bottom" type="button" class="float-btn" title="一键直达最底部">⬇️</button>
   </div>
 
   <div id="toast-container" class="toast-container"></div>

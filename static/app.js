@@ -3,6 +3,8 @@ let currentDashboard = null;
 let currentArchive = null;
 let currentArchiveSource = null;
 let currentModalGroup = null; // { groupId, groupName, items }
+let sourceSortOrder = "asc"; // "asc" | "desc"
+let modalSortOrder = "asc"; // "asc" | "desc"
 let readerViewMode = "summary"; // "summary" | "source"
 let activePollTimer = null;
 
@@ -533,7 +535,7 @@ function buildSenderCounts(items) {
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 }
 
-function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, senderClickFn }) {
+function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, senderClickFn, sortOrder = "asc", idPrefix = "src" }) {
   const filtered = (items || []).filter((m) => {
     if (hideNoise && isClientNoiseFallback(m)) return false;
     if (senderFilter && m.sender_name !== senderFilter) return false;
@@ -547,16 +549,42 @@ function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, sender
   if (!filtered.length) {
     return {
       count: 0,
-      html: `<div class="empty-state" style="padding: 44px 16px;">没有匹配当前筛选条件的聊天消息，试试清空搜索词或取消“隐藏纯表情噪音”。</div>`,
+      hours: [],
+      html: `<div class="empty-state" style="padding: 44px 16px;">没有匹配当前筛选条件的聊天消息，试试清空搜索词或取消“隐藏噪音”。</div>`,
     };
   }
+
+  const ordered = sortOrder === "desc" ? [...filtered].reverse() : filtered;
+
+  // 统计每小时消息数，并在该小时首次出现时挂载跳转锚点
+  const daySet = new Set();
+  const hourCounts = new Map();
+  const hourKeyOf = (ts) => {
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    const day = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    daySet.add(day);
+    return { key: `${day}_${pad(d.getHours())}`, day, md: `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, hour: pad(d.getHours()) };
+  };
+  for (const m of ordered) {
+    const info = hourKeyOf(m.timestamp);
+    if (!hourCounts.has(info.key)) {
+      hourCounts.set(info.key, { ...info, count: 0 });
+    }
+    hourCounts.get(info.key).count += 1;
+  }
+  const multiDay = daySet.size > 1;
+  const hours = Array.from(hourCounts.values()).map((h) => ({
+    anchorId: `${idPrefix}-hour-${h.key}`,
+    label: multiDay ? `${h.md} ${h.hour}时 (${h.count})` : `${h.hour}时 (${h.count})`,
+  }));
 
   const blocks = [];
   let prevTs = 0;
   let currentGroup = null;
 
-  for (const m of filtered) {
-    const gap = prevTs ? m.timestamp - prevTs : 999999;
+  for (const m of ordered) {
+    const gap = prevTs ? Math.abs(m.timestamp - prevTs) : 999999;
     if (gap >= 600) {
       if (currentGroup) {
         blocks.push({ kind: "group", data: currentGroup });
@@ -564,14 +592,14 @@ function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, sender
       }
       const label = prevTs
         ? `${formatTime(m.timestamp)} · 间隔 ${Math.round(gap / 60)} 分钟`
-        : `${formatTime(m.timestamp)} · 讨论开始`;
+        : `${formatTime(m.timestamp)} · ${sortOrder === "desc" ? "最新消息" : "讨论开始"}`;
       blocks.push({ kind: "divider", label });
     }
 
     const canMerge =
       currentGroup &&
       currentGroup.sender_name === m.sender_name &&
-      m.timestamp - currentGroup.last_ts <= 180 &&
+      Math.abs(m.timestamp - currentGroup.last_ts) <= 180 &&
       currentGroup.messages.length < 8;
 
     if (canMerge) {
@@ -590,6 +618,8 @@ function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, sender
     prevTs = m.timestamp;
   }
   if (currentGroup) blocks.push({ kind: "group", data: currentGroup });
+
+  const placedHourAnchors = new Set();
 
   const html = blocks.map((blk) => {
     if (blk.kind === "divider") {
@@ -611,7 +641,13 @@ function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, sender
         : "";
       const floorNum = m.floor != null ? m.floor : "";
       const floorText = floorNum ? `#${floorNum} · ${formatClock(m.timestamp)}` : formatClock(m.timestamp);
-      return `<div class="chat-bubble ${typeCls} ${noiseCls}">${replyHtml}<div class="chat-bubble-row"><div class="chat-bubble-text">${formatSourceText(m.content, keyword)}</div><span class="chat-floor-tag">${floorText}</span></div></div>`;
+      const hKey = hourKeyOf(m.timestamp).key;
+      let anchorAttr = "";
+      if (!placedHourAnchors.has(hKey)) {
+        placedHourAnchors.add(hKey);
+        anchorAttr = ` id="${idPrefix}-hour-${hKey}"`;
+      }
+      return `<div${anchorAttr} data-floor="${floorNum}" class="chat-bubble ${typeCls} ${noiseCls}">${replyHtml}<div class="chat-bubble-row"><div class="chat-bubble-text">${formatSourceText(m.content, keyword)}</div><span class="chat-floor-tag">${floorText}</span></div></div>`;
     }).join("");
 
     const escapedArg = escapeHtml(g.sender_name).replace(/'/g, "\\'");
@@ -629,7 +665,46 @@ function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, sender
     `;
   }).join("");
 
-  return { count: filtered.length, html };
+  return { count: filtered.length, hours, html };
+}
+
+function renderHourBar(barEl, hours, containerEl) {
+  if (!hours || hours.length < 2) {
+    barEl.classList.add("hidden");
+    barEl.innerHTML = "";
+    return;
+  }
+  barEl.classList.remove("hidden");
+  barEl.innerHTML = `<span class="hour-jump-label">🕒 按时段直达：</span>` + hours.map(
+    (h) => `<button type="button" class="hour-chip" data-anchor="${h.anchorId}">${escapeHtml(h.label)}</button>`
+  ).join("");
+  barEl.querySelectorAll(".hour-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = document.getElementById(btn.dataset.anchor);
+      if (target) scrollAndFlashElement(target, containerEl);
+    });
+  });
+}
+
+function scrollAndFlashElement(el, scrollContainer = null) {
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  el.classList.remove("flash-highlight");
+  void el.offsetWidth; // 强制重排以重新触发动画
+  el.classList.add("flash-highlight");
+}
+
+function jumpToFloorInContainer(containerEl, floorInputEl) {
+  const num = Number(floorInputEl.value);
+  if (!num || num < 1) {
+    showToast("请输入要跳转的楼层号（如 120）", "info");
+    return;
+  }
+  const target = containerEl.querySelector(`.chat-bubble[data-floor="${num}"]`);
+  if (!target) {
+    showToast(`未找到 #${num} 楼（可能被“隐藏噪音”或搜索条件过滤了）`, "info");
+    return;
+  }
+  scrollAndFlashElement(target, containerEl);
 }
 
 async function previewGroupMessages(groupId, groupName) {
@@ -641,6 +716,7 @@ async function previewGroupMessages(groupId, groupName) {
 
     document.getElementById("modal-messages-title").textContent = `${groupName} · 最近 ${items.length} 条原消息`;
     document.getElementById("modal-search-input").value = "";
+    document.getElementById("modal-jump-floor").value = "";
 
     const senders = buildSenderCounts(items);
     const sel = document.getElementById("modal-sender-filter");
@@ -651,9 +727,8 @@ async function previewGroupMessages(groupId, groupName) {
     renderModalTimeline();
     const modal = document.getElementById("modal-messages");
     modal.classList.remove("hidden");
-    // 自动滚到最新消息底部，贴近 QQ 阅读习惯
     const body = document.getElementById("modal-messages-body");
-    body.scrollTop = body.scrollHeight;
+    body.scrollTop = modalSortOrder === "desc" ? 0 : body.scrollHeight;
   } catch (err) {
     showToast(`读取消息失败: ${err.message}`, "error");
   }
@@ -663,10 +738,12 @@ function renderModalTimeline() {
   if (!currentModalGroup) return;
   const body = document.getElementById("modal-messages-body");
   const statEl = document.getElementById("modal-match-stat");
+  const hourBar = document.getElementById("modal-hour-bar");
   const items = currentModalGroup.items;
 
   if (!items.length) {
     statEl.textContent = "0 条";
+    hourBar.classList.add("hidden");
     body.innerHTML = `<div class="empty-state" style="padding: 40px 0;">暂无消息记录</div>`;
     return;
   }
@@ -680,9 +757,12 @@ function renderModalTimeline() {
     senderFilter,
     hideNoise,
     senderClickFn: "filterModalBySender",
+    sortOrder: modalSortOrder,
+    idPrefix: "mdl",
   });
   statEl.textContent = `显示 ${rendered.count} / ${items.length} 条`;
   body.innerHTML = rendered.html;
+  renderHourBar(hourBar, rendered.hours, body);
 }
 
 function filterModalBySender(senderName) {
@@ -698,6 +778,25 @@ function closeMessagesModal() {
 document.getElementById("modal-search-input").addEventListener("input", renderModalTimeline);
 document.getElementById("modal-sender-filter").addEventListener("change", renderModalTimeline);
 document.getElementById("modal-hide-noise").addEventListener("change", renderModalTimeline);
+document.getElementById("modal-sort-btn").addEventListener("click", () => {
+  modalSortOrder = modalSortOrder === "asc" ? "desc" : "asc";
+  document.getElementById("modal-sort-btn").textContent = modalSortOrder === "desc" ? "⇅ 最新在前" : "⇅ 最早在前";
+  renderModalTimeline();
+  document.getElementById("modal-messages-body").scrollTop = 0;
+});
+document.getElementById("modal-jump-btn").addEventListener("click", () => {
+  jumpToFloorInContainer(document.getElementById("modal-messages-body"), document.getElementById("modal-jump-floor"));
+});
+document.getElementById("modal-jump-floor").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") jumpToFloorInContainer(document.getElementById("modal-messages-body"), e.target);
+});
+document.getElementById("modal-scroll-top").addEventListener("click", () => {
+  document.getElementById("modal-messages-body").scrollTo({ top: 0, behavior: "smooth" });
+});
+document.getElementById("modal-scroll-bottom").addEventListener("click", () => {
+  const el = document.getElementById("modal-messages-body");
+  el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+});
 document.getElementById("modal-msg-limit").addEventListener("change", () => {
   if (currentModalGroup) previewGroupMessages(currentModalGroup.groupId, currentModalGroup.groupName);
 });
@@ -970,15 +1069,19 @@ function renderSourceTimeline() {
   const kw = document.getElementById("source-search-input").value.trim();
   const senderFilter = document.getElementById("source-sender-filter").value;
   const hideNoise = document.getElementById("source-hide-noise").checked;
+  const hourBar = document.getElementById("source-hour-bar");
 
   const rendered = buildChatTimelineHtml(data.items || [], {
     keyword: kw,
     senderFilter,
     hideNoise,
     senderClickFn: "filterBySender",
+    sortOrder: sourceSortOrder,
+    idPrefix: "src",
   });
   statEl.textContent = `显示 ${rendered.count} / ${data.actual_count} 条`;
   timeline.innerHTML = rendered.html;
+  renderHourBar(hourBar, rendered.hours, timeline);
 }
 
 function filterBySender(senderName) {
@@ -995,6 +1098,25 @@ document.getElementById("mode-tab-source").addEventListener("click", () => switc
 document.getElementById("source-search-input").addEventListener("input", renderSourceTimeline);
 document.getElementById("source-sender-filter").addEventListener("change", renderSourceTimeline);
 document.getElementById("source-hide-noise").addEventListener("change", renderSourceTimeline);
+document.getElementById("source-sort-btn").addEventListener("click", () => {
+  sourceSortOrder = sourceSortOrder === "asc" ? "desc" : "asc";
+  document.getElementById("source-sort-btn").textContent = sourceSortOrder === "desc" ? "⇅ 最新在前" : "⇅ 最早在前";
+  renderSourceTimeline();
+});
+document.getElementById("source-jump-btn").addEventListener("click", () => {
+  jumpToFloorInContainer(document.getElementById("source-timeline"), document.getElementById("source-jump-floor"));
+});
+document.getElementById("source-jump-floor").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") jumpToFloorInContainer(document.getElementById("source-timeline"), e.target);
+});
+
+// 页面右下角悬浮直达顶部 / 底部
+document.getElementById("btn-float-top").addEventListener("click", () => {
+  window.scrollTo({ top: 0, behavior: "smooth" });
+});
+document.getElementById("btn-float-bottom").addEventListener("click", () => {
+  window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "smooth" });
+});
 
 document.getElementById("btn-toggle-zen").addEventListener("click", () => {
   const active = document.body.classList.toggle("zen-mode");
