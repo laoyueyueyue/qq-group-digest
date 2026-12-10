@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+import logging
+import time
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from app.config import CACHE_DIR, ConfigManager
+from app.database import Database
+from app.service import DigestService
+
+logger = logging.getLogger("qq_digest.scheduler")
+
+
+class DigestScheduler:
+    """定时任务管理：每日自动清理过期原始聊天记录 + 可选每日自动生成总结存档。"""
+
+    def __init__(self, cfg_mgr: ConfigManager, db: Database, service: DigestService):
+        self.cfg_mgr = cfg_mgr
+        self.db = db
+        self.service = service
+        self.scheduler = AsyncIOScheduler()
+        self._started = False
+
+    def start(self) -> None:
+        if not self._started:
+            self.scheduler.start()
+            self._started = True
+        self.reload_jobs()
+
+    def shutdown(self) -> None:
+        if self._started:
+            self.scheduler.shutdown(wait=False)
+            self._started = False
+
+    def reload_jobs(self) -> None:
+        if not self._started:
+            return
+        self.scheduler.remove_all_jobs()
+        sched = self.cfg_mgr.config.schedule
+
+        # 1) 每日清理 7 天前原始聊天记录 + 过期分段缓存
+        self.scheduler.add_job(
+            self.run_cleanup,
+            CronTrigger(hour=sched.cleanup_hour, minute=10),
+            id="daily_cleanup",
+            replace_existing=True,
+        )
+
+        # 2) 可选每日定时自动总结
+        if sched.auto_summary_enabled:
+            self.scheduler.add_job(
+                self.run_auto_summaries,
+                CronTrigger(hour=sched.auto_summary_hour, minute=sched.auto_summary_minute),
+                id="daily_auto_summary",
+                replace_existing=True,
+            )
+            logger.info(
+                "已开启每日定时自动总结：%02d:%02d",
+                sched.auto_summary_hour,
+                sched.auto_summary_minute,
+            )
+
+    def run_cleanup(self) -> int:
+        days = self.cfg_mgr.config.schedule.retention_days
+        deleted = self.db.cleanup_old_messages(retention_days=days)
+        # 同时清理超过 3 天的分段临时缓存文件
+        cutoff = time.time() - 3 * 86400
+        if CACHE_DIR.exists():
+            for f in CACHE_DIR.glob("*.txt"):
+                try:
+                    if f.stat().st_mtime < cutoff:
+                        f.unlink()
+                except Exception:
+                    pass
+        logger.info("定时清理完成：删除超过 %d 天的原始聊天记录 %d 条", days, deleted)
+        return deleted
+
+    async def run_auto_summaries(self) -> None:
+        cfg = self.cfg_mgr.config
+        for grp in cfg.whitelist_groups:
+            if not (grp.enabled and grp.auto_summary):
+                continue
+            try:
+                res = await self.service.run_summary(grp.group_id, range_mode="incremental")
+                if res.get("empty"):
+                    logger.info("定时总结跳过「%s」：暂无新消息", grp.name)
+                else:
+                    logger.info(
+                        "定时总结完成「%s」：%d 条消息 -> %s",
+                        grp.name,
+                        res["raw_count"],
+                        res["archive_path"],
+                    )
+            except Exception as exc:
+                logger.error("定时总结「%s」失败: %s", grp.name, exc)

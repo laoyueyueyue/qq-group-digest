@@ -1,0 +1,346 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile, WebSocket
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from app.config import ARCHIVES_DIR, BASE_DIR, AppConfig, WhitelistGroup, config_manager
+from app.database import db
+from app.llm import LLMClient
+from app.onebot import OneBotHub
+from app.sample_data import generate_demo_messages
+from app.scheduler import DigestScheduler
+from app.service import DigestService
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("qq_digest.main")
+
+llm_client = LLMClient(db)
+digest_service = DigestService(config_manager, db, llm_client)
+onebot_hub = OneBotHub(config_manager, db, digest_service)
+digest_scheduler = DigestScheduler(config_manager, db, digest_service)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    digest_scheduler.start()
+    await onebot_hub.start_background_if_needed()
+    logger.info("QQ 群聊智能总结助手已启动 -> http://%s:%d", config_manager.config.host, config_manager.config.port)
+    try:
+        yield
+    finally:
+        digest_scheduler.shutdown()
+        await onebot_hub.stop_forward_client()
+
+
+app = FastAPI(title="QQ 群聊智能总结助手", version="1.0.0", lifespan=lifespan)
+
+STATIC_DIR = BASE_DIR / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ---------- 请求模型 ----------
+
+class SummarizeRequest(BaseModel):
+    group_id: str
+    range_mode: str = "incremental"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    async_mode: bool = True
+
+
+class QARequest(BaseModel):
+    group_id: str
+    question: str
+
+
+class ImportTextRequest(BaseModel):
+    group_id: str
+    group_name: str = ""
+    raw_text: str
+    default_date: Optional[str] = None
+
+
+class LLMProbeRequest(BaseModel):
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    model: Optional[str] = None
+
+
+class PullHistoryRequest(BaseModel):
+    group_id: str
+    count: Optional[int] = None
+
+
+# ---------- 页面入口 ----------
+
+@app.get("/", response_class=HTMLResponse)
+async def index_page():
+    html_file = STATIC_DIR / "index.html"
+    if not html_file.exists():
+        return HTMLResponse("<h1>Web 前端文件尚未就绪</h1>", status_code=404)
+    return HTMLResponse(html_file.read_text(encoding="utf-8"))
+
+
+# ---------- OneBot 反向 WebSocket 端点 ----------
+
+@app.websocket("/onebot/v11/ws")
+@app.websocket("/ws/onebot")
+async def onebot_reverse_ws(websocket: WebSocket):
+    await onebot_hub.handle_reverse_ws(websocket)
+
+
+# ---------- 仪表盘与配置 API ----------
+
+@app.get("/api/dashboard")
+async def get_dashboard():
+    cfg = config_manager.config
+    groups = []
+    for g in cfg.whitelist_groups:
+        st = db.get_group_stats(g.group_id)
+        groups.append({**g.model_dump(), **st})
+    return {
+        "onebot": onebot_hub.get_status(),
+        "tokens": db.get_token_stats(),
+        "groups": groups,
+        "archives_dir": str(ARCHIVES_DIR),
+        "retention_days": cfg.schedule.retention_days,
+        "llm_model": cfg.llm.model,
+        "llm_base_url": cfg.llm.base_url,
+    }
+
+
+@app.get("/api/config")
+async def get_config():
+    return config_manager.config.model_dump()
+
+
+@app.put("/api/config")
+async def update_config(new_cfg: AppConfig):
+    old_mode = config_manager.config.onebot.mode
+    old_url = config_manager.config.onebot.forward_ws_url
+    saved = config_manager.save(new_cfg)
+    digest_scheduler.reload_jobs()
+    if saved.onebot.mode != old_mode or saved.onebot.forward_ws_url != old_url:
+        await onebot_hub.start_background_if_needed()
+    return {"ok": True, "config": saved.model_dump()}
+
+
+# ---------- LLM / Magpie 探测与测试 ----------
+
+@app.post("/api/llm/models")
+async def probe_llm_models(req: Optional[LLMProbeRequest] = None):
+    cfg = config_manager.config.llm.model_copy()
+    if req:
+        if req.base_url:
+            cfg.base_url = req.base_url
+        if req.api_key is not None:
+            cfg.api_key = req.api_key
+    try:
+        models = await llm_client.list_models(cfg)
+        return {"ok": True, "models": models, "base_url": cfg.base_url}
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"拉取模型列表失败，请确认 Magpie 已启动且地址正确 ({cfg.base_url})：{exc}",
+        )
+
+
+@app.post("/api/llm/test")
+async def test_llm_connection(req: Optional[LLMProbeRequest] = None):
+    cfg = config_manager.config.llm.model_copy()
+    if req:
+        if req.base_url:
+            cfg.base_url = req.base_url
+        if req.api_key is not None:
+            cfg.api_key = req.api_key
+        if req.model:
+            cfg.model = req.model
+    try:
+        return await llm_client.test_connection(cfg)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"模型连接测试失败：{exc}")
+
+
+# ---------- 总结任务 API ----------
+
+@app.post("/api/summarize")
+async def trigger_summarize(req: SummarizeRequest, background_tasks: BackgroundTasks):
+    grp = config_manager.config.get_group(req.group_id)
+    group_name = grp.name if grp else f"群{req.group_id}"
+
+    if not req.async_mode:
+        try:
+            return await digest_service.run_summary(
+                group_id=req.group_id,
+                range_mode=req.range_mode,
+                start_date=req.start_date,
+                end_date=req.end_date,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    task_id = digest_service.create_task(req.group_id, group_name, req.range_mode)
+
+    async def _runner():
+        try:
+            await digest_service.run_summary(
+                group_id=req.group_id,
+                range_mode=req.range_mode,
+                start_date=req.start_date,
+                end_date=req.end_date,
+                task_id=task_id,
+            )
+        except Exception:
+            pass
+
+    background_tasks.add_task(_runner)
+    return {"ok": True, "task_id": task_id}
+
+
+@app.get("/api/tasks/{task_id}")
+async def get_task_status(task_id: str):
+    task = digest_service.tasks.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return task
+
+
+# ---------- 问答检索 API ----------
+
+@app.post("/api/qa")
+async def ask_group_question(req: QARequest):
+    if not req.question.strip():
+        raise HTTPException(status_code=400, detail="问题不能为空")
+    try:
+        return await digest_service.run_qa(req.group_id, req.question.strip())
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"问答失败：{exc}")
+
+
+# ---------- 归档阅读与管理 API ----------
+
+@app.get("/api/archives")
+async def list_archives(group_id: Optional[str] = None, keyword: Optional[str] = None, limit: int = 100):
+    items = db.list_summaries(group_id=group_id or None, keyword=keyword or None, limit=limit)
+    return {"items": items}
+
+
+@app.get("/api/archives/{summary_id}")
+async def get_archive_detail(summary_id: int):
+    rec = db.get_summary_by_id(summary_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="归档不存在")
+    return rec
+
+
+@app.get("/api/archives/{summary_id}/download")
+async def download_archive_file(summary_id: int):
+    rec = db.get_summary_by_id(summary_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="归档不存在")
+    p = Path(rec["archive_path"])
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="归档 Markdown 文件不存在")
+    return FileResponse(path=str(p), filename=p.name, media_type="text/markdown; charset=utf-8")
+
+
+@app.delete("/api/archives/{summary_id}")
+async def delete_archive(summary_id: int):
+    ok = digest_service.remove_summary(summary_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="归档不存在")
+    return {"ok": True}
+
+
+# ---------- 原始消息预览、手动导入、模拟数据与离线补抓 ----------
+
+@app.get("/api/groups/{group_id}/messages")
+async def preview_group_messages(group_id: str, limit: int = 80):
+    msgs = db.get_recent_messages(group_id, limit=min(500, max(1, limit)))
+    return {"items": msgs}
+
+
+@app.post("/api/import/text")
+async def import_chat_text(req: ImportTextRequest):
+    if not req.raw_text.strip():
+        raise HTTPException(status_code=400, detail="导入文本不能为空")
+    return digest_service.import_chat_text(
+        group_id=req.group_id,
+        group_name=req.group_name,
+        raw_text=req.raw_text,
+        default_date=req.default_date,
+    )
+
+
+@app.post("/api/import/file")
+async def import_chat_file(
+    group_id: str = Form(...),
+    group_name: str = Form(""),
+    default_date: Optional[str] = Form(None),
+    file: UploadFile = File(...),
+):
+    raw_bytes = await file.read()
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise HTTPException(status_code=400, detail="无法识别文件编码，请另存为 UTF-8 或 GBK 格式的 TXT 文件")
+    return digest_service.import_chat_text(
+        group_id=group_id,
+        group_name=group_name,
+        raw_text=text,
+        default_date=default_date or None,
+    )
+
+
+@app.post("/api/demo/seed")
+async def seed_demo_data():
+    gid, gname, msgs = generate_demo_messages()
+    cfg = config_manager.config
+    if not cfg.get_group(gid):
+        cfg.whitelist_groups.append(
+            WhitelistGroup(
+                group_id=gid,
+                name=gname,
+                enabled=True,
+                auto_summary=False,
+                custom_focus="重点关注效率工具、AI 工程实践与踩坑经验",
+            )
+        )
+        config_manager.save(cfg)
+    inserted, skipped = db.save_messages_bulk(msgs)
+    return {
+        "ok": True,
+        "group_id": gid,
+        "group_name": gname,
+        "inserted": inserted,
+        "skipped_duplicate": skipped,
+        "total_demo": len(msgs),
+    }
+
+
+@app.post("/api/onebot/pull-history")
+async def pull_offline_history(req: PullHistoryRequest):
+    return await onebot_hub.pull_group_history(req.group_id, count=req.count)
+
+
+@app.post("/api/maintenance/cleanup")
+async def manual_cleanup():
+    deleted = digest_scheduler.run_cleanup()
+    return {"ok": True, "deleted_messages": deleted, "retention_days": config_manager.config.schedule.retention_days}

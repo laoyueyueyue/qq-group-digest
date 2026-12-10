@@ -1,0 +1,722 @@
+let currentConfig = null;
+let currentDashboard = null;
+let currentArchive = null;
+let activePollTimer = null;
+
+// ---------- 工具函数 ----------
+
+async function api(url, options = {}) {
+  const res = await fetch(url, options);
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) {}
+  if (!res.ok) {
+    const detail = (data && (data.detail || data.message)) || text || `HTTP ${res.status}`;
+    throw new Error(detail);
+  }
+  return data;
+}
+
+function showToast(msg, type = "info") {
+  const el = document.createElement("div");
+  el.className = `toast ${type === "error" ? "toast-error" : type === "success" ? "toast-success" : ""}`;
+  el.textContent = msg;
+  document.getElementById("toast-container").appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatTime(ts) {
+  if (!ts) return "暂无";
+  const d = new Date(ts * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+async function copyText(txt) {
+  try {
+    await navigator.clipboard.writeText(txt);
+    showToast("已复制到剪贴板", "success");
+  } catch (_) {
+    showToast("复制失败，请手动选中复制", "error");
+  }
+}
+
+// 轻量离线 Markdown 渲染器（防 XSS，零外部依赖）
+function renderMarkdown(md) {
+  const src = String(md || "").replace(/\r\n/g, "\n");
+  const codeBlocks = [];
+  const withPlaceholders = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(`<pre><code>${escapeHtml(code.trimEnd())}</code></pre>`);
+    return `@@CODEBLOCK_${idx}@@`;
+  });
+
+  const inlineFormat = (line) => {
+    let s = escapeHtml(line);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    s = s.replace(/(^|[^"'>])(https?:\/\/[^\s<]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+    return s;
+  };
+
+  const lines = withPlaceholders.split("\n");
+  const out = [];
+  let inUl = false;
+  let inOl = false;
+
+  const closeLists = () => {
+    if (inUl) { out.push("</ul>"); inUl = false; }
+    if (inOl) { out.push("</ol>"); inOl = false; }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (/^@@CODEBLOCK_(\d+)@@$/.test(line.trim())) {
+      closeLists();
+      const idx = Number(line.trim().match(/^@@CODEBLOCK_(\d+)@@$/)[1]);
+      out.push(codeBlocks[idx]);
+      continue;
+    }
+    if (!line.trim()) {
+      closeLists();
+      continue;
+    }
+    if (/^---+$/.test(line.trim())) {
+      closeLists();
+      out.push("<hr />");
+      continue;
+    }
+    const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      closeLists();
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${inlineFormat(hMatch[2])}</h${lvl}>`);
+      continue;
+    }
+    if (line.startsWith(">")) {
+      closeLists();
+      out.push(`<blockquote>${inlineFormat(line.replace(/^>\s?/, ""))}</blockquote>`);
+      continue;
+    }
+    const ulMatch = line.match(/^[-*]\s+(.+)$/);
+    if (ulMatch) {
+      if (inOl) { out.push("</ol>"); inOl = false; }
+      if (!inUl) { out.push("<ul>"); inUl = true; }
+      out.push(`<li>${inlineFormat(ulMatch[1])}</li>`);
+      continue;
+    }
+    const olMatch = line.match(/^\d+\.\s+(.+)$/);
+    if (olMatch) {
+      if (inUl) { out.push("</ul>"); inUl = false; }
+      if (!inOl) { out.push("<ol>"); inOl = true; }
+      out.push(`<li>${inlineFormat(olMatch[1])}</li>`);
+      continue;
+    }
+    closeLists();
+    out.push(`<p>${inlineFormat(line)}</p>`);
+  }
+  closeLists();
+  return out.join("\n");
+}
+
+// ---------- 导航切换 ----------
+
+function switchTab(tabName) {
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+  if (tabName === "dashboard") loadDashboard();
+  if (tabName === "archives") loadArchives();
+  if (tabName === "qa") syncGroupSelectors();
+  if (tabName === "settings") loadSettings();
+}
+
+document.querySelectorAll(".nav-item").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+// ---------- 1. 控制台 ----------
+
+async function loadDashboard() {
+  try {
+    const data = await api("/api/dashboard");
+    currentDashboard = data;
+
+    const ob = data.onebot;
+    const obEl = document.getElementById("stat-onebot");
+    obEl.textContent = ob.connected ? "已连接" : "未连接";
+    obEl.style.color = ob.connected ? "#059669" : "#64748b";
+    document.getElementById("stat-onebot-sub").textContent = ob.connected
+      ? `模式: ${ob.mode} | 账号: ${ob.bot_self_id || "在线"} | 已收 ${ob.received_group_events} 条`
+      : `当前模式: ${ob.configured_mode}（可直接手动导入或配置 NapCatQQ）`;
+
+    const sideOb = document.getElementById("side-onebot-badge");
+    sideOb.textContent = ob.connected ? "🟢 OneBot: 已连接" : "⚪ OneBot: 未连接";
+    sideOb.className = `pill ${ob.connected ? "pill-safe" : "pill-muted"}`;
+
+    const sideRo = document.getElementById("side-readonly-badge");
+    sideRo.textContent = ob.safe_readonly_mode ? "🛡️ 大号只读保护: 开启" : "💬 私聊自动回复: 开启";
+    sideRo.className = `pill ${ob.safe_readonly_mode ? "pill-safe" : "pill-warn"}`;
+
+    document.getElementById("stat-groups").textContent = data.groups.length;
+    document.getElementById("stat-retention-sub").textContent = `原始记录保留 ${data.retention_days} 天自动删除`;
+    document.getElementById("stat-tokens-today").textContent = data.tokens.today_tokens.toLocaleString();
+    document.getElementById("stat-tokens-week").textContent = `近 7 天累计: ${data.tokens.week_tokens.toLocaleString()} (${data.tokens.week_calls} 次)`;
+    document.getElementById("stat-model").textContent = data.llm_model;
+    document.getElementById("stat-base-url").textContent = data.llm_base_url;
+
+    renderGroupCards(data.groups, ob.connected);
+    syncGroupSelectors();
+  } catch (err) {
+    showToast(`加载控制台失败: ${err.message}`, "error");
+  }
+}
+
+function renderGroupCards(groups, onebotConnected) {
+  const container = document.getElementById("group-cards");
+  if (!groups.length) {
+    container.innerHTML = `
+      <div class="card" style="grid-column: 1 / -1; text-align:center; padding: 38px;">
+        <div style="font-size: 36px; margin-bottom: 8px;">📭</div>
+        <div style="font-weight:600; margin-bottom:6px;">还没有配置白名单群聊</div>
+        <div class="muted small" style="margin-bottom:14px;">你可以点击上方「🧪 导入模拟群聊体验」立刻试用，或前往「系统设置」添加你的 QQ 群号。</div>
+        <button class="btn btn-primary btn-sm" onclick="switchTab('settings')">去添加白名单群</button>
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = groups.map((g) => `
+    <div class="group-card">
+      <div class="group-card-head">
+        <div>
+          <div class="group-name">${escapeHtml(g.name)}</div>
+          <div class="group-id">群号: ${escapeHtml(g.group_id)}</div>
+        </div>
+        <span class="pill ${g.enabled ? "pill-safe" : "pill-muted"}">${g.enabled ? "监听中" : "已暂停"}</span>
+      </div>
+      <div class="group-metrics">
+        <div>
+          <div class="metric-num">${g.pending_messages}</div>
+          <div class="metric-lbl">待总结新消息</div>
+        </div>
+        <div>
+          <div class="metric-num">${g.today_messages}</div>
+          <div class="metric-lbl">今日消息</div>
+        </div>
+        <div>
+          <div class="metric-num">${g.total_messages_7d}</div>
+          <div class="metric-lbl">7天库存 / ${g.archive_count}存档</div>
+        </div>
+      </div>
+      <div class="muted small">上次总结：${formatTime(g.last_summary_ts)}</div>
+      <div class="group-actions">
+        <select id="range-${escapeHtml(g.group_id)}">
+          <option value="incremental">增量（上次至今）</option>
+          <option value="today">今天全天</option>
+          <option value="yesterday">昨天全天</option>
+          <option value="3days">最近 3 天</option>
+          <option value="7days">最近 7 天</option>
+        </select>
+        <button class="btn btn-primary btn-sm" onclick="startSummary('${escapeHtml(g.group_id)}')">⚡ 生成总结</button>
+        <button class="btn btn-ghost btn-sm" onclick="previewGroupMessages('${escapeHtml(g.group_id)}', '${escapeHtml(g.name)}')">👀 原消息</button>
+        ${onebotConnected && /^\d+$/.test(g.group_id) ? `<button class="btn btn-secondary btn-sm" onclick="pullHistory('${escapeHtml(g.group_id)}')">📥 补抓</button>` : ""}
+      </div>
+    </div>
+  `).join("");
+}
+
+async function startSummary(groupId, overrideRange = null) {
+  const sel = document.getElementById(`range-${groupId}`);
+  const rangeMode = overrideRange || (sel ? sel.value : "incremental");
+  try {
+    const res = await api("/api/summarize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group_id: groupId, range_mode: rangeMode, async_mode: true }),
+    });
+    showTaskBanner(res.task_id);
+  } catch (err) {
+    showToast(`触发总结失败: ${err.message}`, "error");
+  }
+}
+
+function showTaskBanner(taskId) {
+  const banner = document.getElementById("task-banner");
+  banner.classList.remove("hidden");
+  if (activePollTimer) clearInterval(activePollTimer);
+
+  const poll = async () => {
+    try {
+      const t = await api(`/api/tasks/${taskId}`);
+      document.getElementById("task-banner-title").textContent = `正在总结「${t.group_name}」(${t.range_mode})`;
+      document.getElementById("task-banner-step").textContent = `${t.current}/${t.total}`;
+      document.getElementById("task-banner-msg").textContent = t.message;
+      const pct = t.status === "done" ? 100 : Math.min(92, Math.max(15, Math.round((t.current / Math.max(1, t.total)) * 100)));
+      document.getElementById("task-progress-fill").style.width = `${pct}%`;
+
+      if (t.status === "done") {
+        clearInterval(activePollTimer);
+        if (t.result && t.result.empty) {
+          showToast(t.result.message, "info");
+        } else {
+          showToast(`「${t.group_name}」总结完成并已归档！`, "success");
+          loadDashboard();
+          if (t.result && t.result.summary_id) {
+            await switchTabAndOpenArchive(t.result.summary_id);
+          }
+        }
+        setTimeout(() => banner.classList.add("hidden"), 3500);
+      } else if (t.status === "failed") {
+        clearInterval(activePollTimer);
+        showToast(`总结失败: ${t.error || t.message}`, "error");
+      }
+    } catch (err) {
+      clearInterval(activePollTimer);
+      showToast(`查询任务进度失败: ${err.message}`, "error");
+    }
+  };
+  poll();
+  activePollTimer = setInterval(poll, 1200);
+}
+
+async function pullHistory(groupId) {
+  try {
+    showToast("正在向 OneBot 协议端补抓离线历史消息...");
+    const res = await api("/api/onebot/pull-history", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group_id: groupId }),
+    });
+    if (res.ok) {
+      showToast(`补抓成功：拉取 ${res.fetched} 条，新增入库 ${res.inserted} 条`, "success");
+      loadDashboard();
+    } else {
+      showToast(res.message || "补抓失败", "error");
+    }
+  } catch (err) {
+    showToast(`补抓失败: ${err.message}`, "error");
+  }
+}
+
+async function previewGroupMessages(groupId, groupName) {
+  try {
+    const res = await api(`/api/groups/${encodeURIComponent(groupId)}/messages?limit=100`);
+    document.getElementById("modal-messages-title").textContent = `${groupName} · 最近 ${res.items.length} 条原始消息`;
+    const body = document.getElementById("modal-messages-body");
+    if (!res.items.length) {
+      body.innerHTML = `<div class="muted">暂无消息记录</div>`;
+    } else {
+      body.innerHTML = res.items.map((m) => `
+        <div class="msg-preview-row">
+          <div class="msg-preview-meta">
+            <strong>${escapeHtml(m.sender_name)}</strong> · ${formatTime(m.timestamp)} · <code>${escapeHtml(m.msg_type)}</code>
+          </div>
+          ${m.reply_preview ? `<div class="muted small">↪ 回复：${escapeHtml(m.reply_preview)}</div>` : ""}
+          <div>${escapeHtml(m.content)}</div>
+        </div>
+      `).join("");
+    }
+    document.getElementById("modal-messages").classList.remove("hidden");
+  } catch (err) {
+    showToast(`读取消息失败: ${err.message}`, "error");
+  }
+}
+
+function closeMessagesModal() {
+  document.getElementById("modal-messages").classList.add("hidden");
+}
+
+document.getElementById("btn-seed-demo").addEventListener("click", async () => {
+  try {
+    const res = await api("/api/demo/seed", { method: "POST" });
+    showToast(`已导入模拟群聊「${res.group_name}」：新增 ${res.inserted} 条（共 ${res.total_demo} 条）`, "success");
+    loadDashboard();
+  } catch (err) {
+    showToast(`导入模拟数据失败: ${err.message}`, "error");
+  }
+});
+
+document.getElementById("btn-cleanup-now").addEventListener("click", async () => {
+  try {
+    const res = await api("/api/maintenance/cleanup", { method: "POST" });
+    showToast(`清理完成：删除超过 ${res.retention_days} 天的原始消息 ${res.deleted_messages} 条`, "success");
+    loadDashboard();
+  } catch (err) {
+    showToast(`清理失败: ${err.message}`, "error");
+  }
+});
+
+document.getElementById("btn-refresh-dashboard").addEventListener("click", loadDashboard);
+
+// ---------- 2. 归档阅读 ----------
+
+function syncGroupSelectors() {
+  const groups = (currentDashboard && currentDashboard.groups) || [];
+  const archSel = document.getElementById("archive-filter-group");
+  const qaSel = document.getElementById("qa-group-select");
+  const curArch = archSel.value;
+  const curQa = qaSel.value;
+
+  archSel.innerHTML = `<option value="">全部群聊</option>` + groups.map(
+    (g) => `<option value="${escapeHtml(g.group_id)}">${escapeHtml(g.name)}</option>`
+  ).join("");
+  if (curArch) archSel.value = curArch;
+
+  qaSel.innerHTML = groups.length
+    ? groups.map((g) => `<option value="${escapeHtml(g.group_id)}">${escapeHtml(g.name)}</option>`).join("")
+    : `<option value="">请先添加群聊或导入模拟数据</option>`;
+  if (curQa) qaSel.value = curQa;
+}
+
+async function loadArchives(selectId = null) {
+  try {
+    const gid = document.getElementById("archive-filter-group").value;
+    const kw = document.getElementById("archive-filter-keyword").value.trim();
+    const qs = new URLSearchParams();
+    if (gid) qs.set("group_id", gid);
+    if (kw) qs.set("keyword", kw);
+    const data = await api(`/api/archives?${qs.toString()}`);
+
+    const listEl = document.getElementById("archive-list");
+    if (!data.items.length) {
+      listEl.innerHTML = `<div class="muted small" style="padding:16px; text-align:center;">暂无符合条件的归档日报</div>`;
+      return;
+    }
+
+    listEl.innerHTML = data.items.map((item) => `
+      <div class="archive-item ${currentArchive && currentArchive.id === item.id ? "active" : ""}" onclick="openArchive(${item.id})">
+        <div class="archive-item-title">${escapeHtml(item.group_name)} · ${escapeHtml(item.summary_date)}</div>
+        <div class="archive-item-meta">${item.message_count} 条消息 · ${item.total_tokens} Token · ${formatTime(item.created_at)}</div>
+      </div>
+    `).join("");
+
+    if (selectId) {
+      await openArchive(selectId);
+    } else if (!currentArchive && data.items.length) {
+      await openArchive(data.items[0].id);
+    }
+  } catch (err) {
+    showToast(`加载归档列表失败: ${err.message}`, "error");
+  }
+}
+
+async function switchTabAndOpenArchive(summaryId) {
+  switchTab("archives");
+  await loadArchives(summaryId);
+}
+
+async function openArchive(id) {
+  try {
+    const rec = await api(`/api/archives/${id}`);
+    currentArchive = rec;
+    document.getElementById("archive-empty-hint").classList.add("hidden");
+    document.getElementById("archive-viewer").classList.remove("hidden");
+    document.getElementById("reader-title").textContent = `${rec.group_name} · ${rec.summary_date}`;
+    document.getElementById("reader-meta").textContent =
+      `时间段: ${formatTime(rec.start_ts)} ~ ${formatTime(rec.end_ts)} | 原始 ${rec.message_count} 条（清洗后 ${rec.cleaned_count} 行）| 模型: ${rec.model} | 消耗: ${rec.total_tokens} Token`;
+    document.getElementById("reader-content").innerHTML = renderMarkdown(rec.content);
+    document.getElementById("btn-download-md").href = `/api/archives/${rec.id}/download`;
+
+    document.querySelectorAll(".archive-item").forEach((el) => {
+      el.classList.toggle("active", el.getAttribute("onclick") === `openArchive(${id})`);
+    });
+  } catch (err) {
+    showToast(`打开归档失败: ${err.message}`, "error");
+  }
+}
+
+document.getElementById("btn-search-archives").addEventListener("click", () => loadArchives());
+document.getElementById("archive-filter-group").addEventListener("change", () => loadArchives());
+document.getElementById("btn-copy-md").addEventListener("click", () => {
+  if (currentArchive) copyText(currentArchive.content);
+});
+document.getElementById("btn-delete-archive").addEventListener("click", async () => {
+  if (!currentArchive) return;
+  if (!confirm(`确定删除「${currentArchive.group_name} · ${currentArchive.summary_date}」这份归档吗？`)) return;
+  try {
+    await api(`/api/archives/${currentArchive.id}`, { method: "DELETE" });
+    currentArchive = null;
+    document.getElementById("archive-viewer").classList.add("hidden");
+    document.getElementById("archive-empty-hint").classList.remove("hidden");
+    showToast("归档已删除", "success");
+    loadArchives();
+  } catch (err) {
+    showToast(`删除失败: ${err.message}`, "error");
+  }
+});
+
+// ---------- 3. 7天问答 ----------
+
+document.getElementById("btn-ask-qa").addEventListener("click", async () => {
+  const gid = document.getElementById("qa-group-select").value;
+  const q = document.getElementById("qa-question-input").value.trim();
+  if (!gid) return showToast("请先选择一个群聊", "error");
+  if (!q) return showToast("请输入你的问题", "error");
+
+  const btn = document.getElementById("btn-ask-qa");
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在检索并思考...";
+  try {
+    const res = await api("/api/qa", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group_id: gid, question: q }),
+    });
+    document.getElementById("qa-result-card").classList.remove("hidden");
+    document.getElementById("qa-meta").textContent =
+      `检索相关消息 ${res.matched_count} 条 | 模型: ${res.model} | 消耗: ${res.total_tokens} Token`;
+    document.getElementById("qa-answer").innerHTML = renderMarkdown(res.answer);
+  } catch (err) {
+    showToast(`问答失败: ${err.message}`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🚀 检索并回答";
+  }
+});
+
+// ---------- 4. 零风控手动导入 ----------
+
+document.getElementById("imp-date").value = new Date().toISOString().slice(0, 10);
+
+async function doManualImport(autoSummarize) {
+  const gid = document.getElementById("imp-group-id").value.trim() || "manual_group";
+  const gname = document.getElementById("imp-group-name").value.trim() || `手动导入群_${gid}`;
+  const defaultDate = document.getElementById("imp-date").value;
+  const fileInput = document.getElementById("imp-file");
+  const rawText = document.getElementById("imp-text").value.trim();
+
+  try {
+    let res;
+    if (fileInput.files && fileInput.files.length > 0) {
+      const fd = new FormData();
+      fd.append("group_id", gid);
+      fd.append("group_name", gname);
+      if (defaultDate) fd.append("default_date", defaultDate);
+      fd.append("file", fileInput.files[0]);
+      res = await api("/api/import/file", { method: "POST", body: fd });
+    } else if (rawText) {
+      res = await api("/api/import/text", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ group_id: gid, group_name: gname, raw_text: rawText, default_date: defaultDate }),
+      });
+    } else {
+      return showToast("请选择 .txt 文件或粘贴聊天记录内容", "error");
+    }
+
+    showToast(`导入成功：解析 ${res.parsed_count} 条，新增入库 ${res.inserted_count} 条（跳过重复 ${res.skipped_duplicate} 条）`, "success");
+    await loadDashboard();
+    if (autoSummarize) {
+      switchTab("dashboard");
+      await startSummary(res.group_id, "7days");
+    }
+  } catch (err) {
+    showToast(`导入失败: ${err.message}`, "error");
+  }
+}
+
+document.getElementById("btn-import-only").addEventListener("click", () => doManualImport(false));
+document.getElementById("btn-import-and-summarize").addEventListener("click", () => doManualImport(true));
+
+// ---------- 5. 系统设置 ----------
+
+async function loadSettings() {
+  try {
+    const cfg = await api("/api/config");
+    currentConfig = cfg;
+
+    document.getElementById("cfg-llm-base-url").value = cfg.llm.base_url;
+    document.getElementById("cfg-llm-api-key").value = cfg.llm.api_key;
+    document.getElementById("cfg-llm-model").value = cfg.llm.model;
+    document.getElementById("cfg-llm-chunk-chars").value = cfg.llm.chunk_max_chars;
+    document.getElementById("cfg-llm-silence").value = cfg.llm.silence_split_minutes;
+    document.getElementById("cfg-llm-temp").value = cfg.llm.temperature;
+    document.getElementById("cfg-llm-retries").value = cfg.llm.max_retries;
+
+    document.getElementById("cfg-ob-readonly").checked = cfg.onebot.safe_readonly_mode;
+    document.getElementById("cfg-ob-mode").value = cfg.onebot.mode;
+    document.getElementById("cfg-ob-forward-url").value = cfg.onebot.forward_ws_url;
+    document.getElementById("cfg-ob-token").value = cfg.onebot.access_token;
+    document.getElementById("cfg-ob-admins").value = (cfg.onebot.admin_qqs || []).join(",");
+    document.getElementById("cfg-ob-pull-count").value = cfg.onebot.pull_history_count;
+    document.getElementById("cfg-ob-auto-pull").checked = cfg.onebot.auto_pull_history_on_connect;
+
+    document.getElementById("cfg-sched-retention").value = cfg.schedule.retention_days;
+    document.getElementById("cfg-sched-cleanup-hour").value = cfg.schedule.cleanup_hour;
+    document.getElementById("cfg-sched-auto-sum").checked = cfg.schedule.auto_summary_enabled;
+    document.getElementById("cfg-sched-sum-hour").value = cfg.schedule.auto_summary_hour;
+    document.getElementById("cfg-sched-sum-min").value = cfg.schedule.auto_summary_minute;
+
+    document.getElementById("cfg-summary-prompt").value = cfg.summary_prompt;
+
+    renderWhitelistEditor(cfg.whitelist_groups || []);
+  } catch (err) {
+    showToast(`加载配置失败: ${err.message}`, "error");
+  }
+}
+
+function renderWhitelistEditor(groups) {
+  const wrap = document.getElementById("whitelist-editor");
+  if (!groups.length) {
+    wrap.innerHTML = `<div class="muted small">当前白名单为空，点击右上角「+ 添加白名单群」填入 QQ 群号和名称。</div>`;
+    return;
+  }
+  wrap.innerHTML = groups.map((g, idx) => `
+    <div class="wl-row" data-idx="${idx}">
+      <input type="text" class="wl-gid" placeholder="QQ 群号" value="${escapeHtml(g.group_id)}" />
+      <input type="text" class="wl-name" placeholder="群聊显示名称" value="${escapeHtml(g.name)}" />
+      <input type="text" class="wl-focus" placeholder="专属关注点（可选，如：AI工具、股市干货）" value="${escapeHtml(g.custom_focus || "")}" />
+      <label class="checkbox-label"><input type="checkbox" class="wl-enabled" ${g.enabled ? "checked" : ""} /> 采集</label>
+      <label class="checkbox-label"><input type="checkbox" class="wl-auto" ${g.auto_summary ? "checked" : ""} /> 定时</label>
+      <button type="button" class="btn btn-danger btn-sm" onclick="this.parentElement.remove()">删除</button>
+    </div>
+  `).join("");
+}
+
+document.getElementById("btn-add-group-row").addEventListener("click", () => {
+  const wrap = document.getElementById("whitelist-editor");
+  if (wrap.querySelector(".muted")) wrap.innerHTML = "";
+  const div = document.createElement("div");
+  div.className = "wl-row";
+  div.innerHTML = `
+    <input type="text" class="wl-gid" placeholder="QQ 群号" />
+    <input type="text" class="wl-name" placeholder="群聊显示名称" />
+    <input type="text" class="wl-focus" placeholder="专属关注点（可选）" />
+    <label class="checkbox-label"><input type="checkbox" class="wl-enabled" checked /> 采集</label>
+    <label class="checkbox-label"><input type="checkbox" class="wl-auto" checked /> 定时</label>
+    <button type="button" class="btn btn-danger btn-sm" onclick="this.parentElement.remove()">删除</button>
+  `;
+  wrap.appendChild(div);
+});
+
+document.getElementById("btn-fetch-models").addEventListener("click", async () => {
+  const btn = document.getElementById("btn-fetch-models");
+  btn.disabled = true;
+  btn.textContent = "拉取中...";
+  try {
+    const res = await api("/api/llm/models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        base_url: document.getElementById("cfg-llm-base-url").value.trim(),
+        api_key: document.getElementById("cfg-llm-api-key").value,
+      }),
+    });
+    const list = res.models || [];
+    document.getElementById("fetched-models-datalist").innerHTML = list.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+    const chips = document.getElementById("fetched-models-chips");
+    chips.innerHTML = list.slice(0, 24).map((m) =>
+      `<span class="model-chip" onclick="document.getElementById('cfg-llm-model').value='${escapeHtml(m)}'">${escapeHtml(m)}</span>`
+    ).join("");
+    showToast(`成功拉取 ${list.length} 个可用模型，点击下方标签即可选用`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔄 拉取模型";
+  }
+});
+
+document.getElementById("btn-test-llm").addEventListener("click", async () => {
+  const btn = document.getElementById("btn-test-llm");
+  btn.disabled = true;
+  btn.textContent = "测试中...";
+  try {
+    const res = await api("/api/llm/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        base_url: document.getElementById("cfg-llm-base-url").value.trim(),
+        api_key: document.getElementById("cfg-llm-api-key").value,
+        model: document.getElementById("cfg-llm-model").value.trim(),
+      }),
+    });
+    showToast(`连接成功！模型 ${res.model} 回复「${res.reply}」，耗时 ${res.duration_ms}ms`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⚡ 测试连接";
+  }
+});
+
+document.getElementById("btn-save-config").addEventListener("click", async () => {
+  if (!currentConfig) return;
+  const rows = Array.from(document.querySelectorAll("#whitelist-editor .wl-row"));
+  const groups = [];
+  for (const r of rows) {
+    const gid = r.querySelector(".wl-gid").value.trim();
+    const name = r.querySelector(".wl-name").value.trim();
+    if (!gid) continue;
+    groups.push({
+      group_id: gid,
+      name: name || `群${gid}`,
+      custom_focus: r.querySelector(".wl-focus").value.trim(),
+      enabled: r.querySelector(".wl-enabled").checked,
+      auto_summary: r.querySelector(".wl-auto").checked,
+    });
+  }
+
+  const adminsRaw = document.getElementById("cfg-ob-admins").value;
+  const adminList = adminsRaw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+
+  const payload = {
+    ...currentConfig,
+    llm: {
+      ...currentConfig.llm,
+      base_url: document.getElementById("cfg-llm-base-url").value.trim(),
+      api_key: document.getElementById("cfg-llm-api-key").value,
+      model: document.getElementById("cfg-llm-model").value.trim(),
+      chunk_max_chars: Number(document.getElementById("cfg-llm-chunk-chars").value) || 12000,
+      silence_split_minutes: Number(document.getElementById("cfg-llm-silence").value) || 20,
+      temperature: Number(document.getElementById("cfg-llm-temp").value) || 0.3,
+      max_retries: Number(document.getElementById("cfg-llm-retries").value) || 3,
+    },
+    onebot: {
+      ...currentConfig.onebot,
+      safe_readonly_mode: document.getElementById("cfg-ob-readonly").checked,
+      mode: document.getElementById("cfg-ob-mode").value,
+      forward_ws_url: document.getElementById("cfg-ob-forward-url").value.trim(),
+      access_token: document.getElementById("cfg-ob-token").value.trim(),
+      admin_qqs: adminList,
+      pull_history_count: Number(document.getElementById("cfg-ob-pull-count").value) || 80,
+      auto_pull_history_on_connect: document.getElementById("cfg-ob-auto-pull").checked,
+    },
+    schedule: {
+      ...currentConfig.schedule,
+      retention_days: Number(document.getElementById("cfg-sched-retention").value) || 7,
+      cleanup_hour: Number(document.getElementById("cfg-sched-cleanup-hour").value) || 3,
+      auto_summary_enabled: document.getElementById("cfg-sched-auto-sum").checked,
+      auto_summary_hour: Number(document.getElementById("cfg-sched-sum-hour").value) || 23,
+      auto_summary_minute: Number(document.getElementById("cfg-sched-sum-min").value) || 0,
+    },
+    whitelist_groups: groups,
+    summary_prompt: document.getElementById("cfg-summary-prompt").value,
+  };
+
+  try {
+    await api("/api/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    showToast("设置已保存并立即生效！", "success");
+    await loadSettings();
+    await loadDashboard();
+  } catch (err) {
+    showToast(`保存失败: ${err.message}`, "error");
+  }
+});
+
+// 初始加载
+loadDashboard();
