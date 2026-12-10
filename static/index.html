@@ -87,42 +87,54 @@
 
       <!-- 2. 日报归档阅读 -->
       <section id="tab-archives" class="tab-panel">
-        <div class="page-header">
+        <div class="page-header archive-page-header">
           <div>
             <h1>每日总结归档</h1>
             <p class="muted">总结内容永久保存在本地 <code>archives/</code> 目录（标准 Markdown，兼容 Obsidian）。</p>
           </div>
+          <div class="header-actions">
+            <button id="btn-toggle-zen" class="btn btn-secondary btn-sm">🖥️ 沉浸宽屏阅读</button>
+          </div>
         </div>
 
-        <div class="archive-layout">
-          <div class="archive-list-pane">
-            <div class="archive-filters">
-              <select id="archive-filter-group"></select>
-              <input id="archive-filter-keyword" type="text" placeholder="搜索总结内容 / 关键词..." />
-              <button id="btn-search-archives" class="btn btn-secondary btn-sm">搜索</button>
-            </div>
-            <div id="archive-list" class="archive-list"></div>
+        <!-- 顶部紧凑归档筛选与切换条（不再占用左侧阅读宽度） -->
+        <div class="archive-topbar">
+          <div class="archive-filter-bar">
+            <select id="archive-filter-group" style="max-width: 210px;"></select>
+            <input id="archive-filter-keyword" type="text" placeholder="搜索总结内容 / 关键词..." style="max-width: 280px;" />
+            <button id="btn-search-archives" class="btn btn-secondary btn-sm">🔍 搜索</button>
+            <span id="archive-count-badge" class="muted small" style="margin-left: auto;">共 0 份归档</span>
+            <button id="btn-toggle-archive-strip" class="btn btn-ghost btn-sm">收起列表 ▲</button>
+          </div>
+          <div id="archive-list" class="archive-strip"></div>
+        </div>
+
+        <!-- 宽屏精排阅读区 -->
+        <div class="archive-reader-shell">
+          <div id="archive-empty-hint" class="empty-state card">
+            <div class="empty-icon">📖</div>
+            <div>从上方选择一份总结日报开始阅读</div>
           </div>
 
-          <div class="archive-reader-pane">
-            <div id="archive-empty-hint" class="empty-state">
-              <div class="empty-icon">📖</div>
-              <div>从左侧选择一份总结日报开始阅读</div>
-            </div>
-            <div id="archive-viewer" class="hidden">
-              <div class="reader-toolbar">
+          <div id="archive-viewer" class="hidden">
+            <div class="reader-hero-card">
+              <div class="reader-hero-top">
                 <div>
-                  <h2 id="reader-title"></h2>
-                  <div id="reader-meta" class="muted small"></div>
+                  <div class="reader-kicker">DAILY BRIEFING · 群聊干货内参</div>
+                  <h2 id="reader-title" class="reader-main-title"></h2>
                 </div>
                 <div class="reader-actions">
+                  <button id="btn-font-toggle" class="btn btn-ghost btn-sm" title="切换舒适字号">Aa 字号</button>
                   <button id="btn-copy-md" class="btn btn-secondary btn-sm">📋 复制原文</button>
                   <a id="btn-download-md" class="btn btn-ghost btn-sm" href="#" download>⬇️ 下载 .md</a>
                   <button id="btn-delete-archive" class="btn btn-danger btn-sm">🗑️ 删除</button>
                 </div>
               </div>
-              <article id="reader-content" class="markdown-body"></article>
+              <div id="reader-meta" class="reader-meta-chips"></div>
+              <div id="reader-toc" class="reader-toc hidden"></div>
             </div>
+
+            <article id="reader-content" class="digest-article"></article>
           </div>
         </div>
       </section>
@@ -353,7 +365,10 @@
 
         <!-- Prompt 编辑 -->
         <div class="card">
-          <h3>5. 总结风格 Prompt 自定义</h3>
+          <div class="section-head" style="margin-top: 0;">
+            <h3>5. 总结风格 Prompt 自定义</h3>
+            <button id="btn-reset-prompt" type="button" class="btn btn-secondary btn-sm">✨ 恢复最新推荐内参排版模板</button>
+          </div>
           <div class="field">
             <label>最终总结系统提示词（决定总结的结构、详略与原话引用风格）</label>
             <textarea id="cfg-summary-prompt" rows="12"></textarea>

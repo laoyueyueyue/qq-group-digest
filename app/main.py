@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app.config import ARCHIVES_DIR, BASE_DIR, AppConfig, WhitelistGroup, config_manager
+from app.config import ARCHIVES_DIR, BASE_DIR, DEFAULT_SUMMARY_PROMPT, AppConfig, WhitelistGroup, config_manager
 from app.database import db
 from app.llm import LLMClient
 from app.onebot import OneBotHub
@@ -124,6 +124,11 @@ async def get_dashboard():
 @app.get("/api/config")
 async def get_config():
     return config_manager.config.model_dump()
+
+
+@app.get("/api/config/default-prompt")
+async def get_default_prompt():
+    return {"summary_prompt": DEFAULT_SUMMARY_PROMPT}
 
 
 @app.put("/api/config")
