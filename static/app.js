@@ -375,7 +375,7 @@ function renderGroupCards(groups, onebotConnected) {
       <div class="card" style="grid-column: 1 / -1; text-align:center; padding: 38px;">
         <div style="font-size: 36px; margin-bottom: 8px;">📭</div>
         <div style="font-weight:600; margin-bottom:6px;">还没有配置白名单群聊</div>
-        <div class="muted small" style="margin-bottom:14px;">你可以点击上方「🧪 导入模拟群聊体验」立刻试用，或前往「系统设置」添加你的 QQ 群号。</div>
+        <div class="muted small" style="margin-bottom:14px;">请前往「系统与白名单设置」添加你的 QQ 群号，或在「零风控手动导入」中导入聊天记录。</div>
         <button class="btn btn-primary btn-sm" onclick="switchTab('settings')">去添加白名单群</button>
       </div>
     `;
@@ -683,16 +683,6 @@ document.getElementById("modal-msg-limit").addEventListener("change", () => {
   if (currentModalGroup) previewGroupMessages(currentModalGroup.groupId, currentModalGroup.groupName);
 });
 
-document.getElementById("btn-seed-demo").addEventListener("click", async () => {
-  try {
-    const res = await api("/api/demo/seed", { method: "POST" });
-    showToast(`已导入模拟群聊「${res.group_name}」：新增 ${res.inserted} 条（共 ${res.total_demo} 条）`, "success");
-    loadDashboard();
-  } catch (err) {
-    showToast(`导入模拟数据失败: ${err.message}`, "error");
-  }
-});
-
 document.getElementById("btn-cleanup-now").addEventListener("click", async () => {
   try {
     const res = await api("/api/maintenance/cleanup", { method: "POST" });
@@ -721,7 +711,7 @@ function syncGroupSelectors() {
 
   qaSel.innerHTML = groups.length
     ? groups.map((g) => `<option value="${escapeHtml(g.group_id)}">${escapeHtml(g.name)}</option>`).join("")
-    : `<option value="">请先添加群聊或导入模拟数据</option>`;
+    : `<option value="">请先添加白名单群聊</option>`;
   if (curQa) qaSel.value = curQa;
 }
 
