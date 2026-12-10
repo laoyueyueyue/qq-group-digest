@@ -154,13 +154,17 @@ class Database:
             return cur.rowcount > 0
 
     def save_messages_bulk(self, items: Iterable[Dict[str, Any]]) -> Tuple[int, int]:
-        """批量插入消息（自动去重）。返回 (新增条数, 跳过重复条数)。"""
+        """批量插入消息（自动去重；若旧消息含未解析的 '[表情]' 占位且新解析已还原，则原地升级）。返回 (新增/更新条数, 跳过重复条数)。"""
         now = int(time.time())
         inserted = 0
         total = 0
         with self._connect() as conn:
             for item in items:
                 total += 1
+                gid = str(item["group_id"])
+                mid = str(item["message_id"])
+                new_content = item["content"]
+                new_type = item.get("msg_type", "text")
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO messages (
@@ -170,12 +174,12 @@ class Database:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        str(item["group_id"]),
-                        str(item["message_id"]),
+                        gid,
+                        mid,
                         str(item.get("sender_id", "")),
                         item.get("sender_name") or "群友",
-                        item["content"],
-                        item.get("msg_type", "text"),
+                        new_content,
+                        new_type,
                         item.get("reply_to_id"),
                         item.get("reply_preview"),
                         item.get("extracted_links"),
@@ -184,7 +188,20 @@ class Database:
                         now,
                     ),
                 )
-                inserted += cur.rowcount
+                if cur.rowcount > 0:
+                    inserted += 1
+                elif "[表情]" not in new_content:
+                    # 原地升级旧版存成 '[表情]' 的历史记录
+                    upd = conn.execute(
+                        """
+                        UPDATE messages
+                        SET content = ?, msg_type = ?
+                        WHERE group_id = ? AND message_id = ? AND content LIKE '%[表情]%'
+                        """,
+                        (new_content, new_type, gid, mid),
+                    )
+                    if upd.rowcount > 0:
+                        inserted += 1
         return inserted, total - inserted
 
     def get_message_by_id(self, group_id: str, message_id: str) -> Optional[Dict[str, Any]]:

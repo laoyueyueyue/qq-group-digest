@@ -153,13 +153,18 @@ def format_qq_face(sdata: Dict[str, Any]) -> str:
     if fid in QQ_FACE_MAP:
         name, emoji = QQ_FACE_MAP[fid]
         return f"{emoji}[{name}]"
-    # 兼容 LLBot / NapCat 附带的 raw.faceText（例如 "/狗头" 或 "[狗头]"）
-    raw = sdata.get("raw")
-    if isinstance(raw, dict):
-        ft = str(raw.get("faceText") or "").strip().lstrip("/").strip("[]")
-        if ft:
-            return f"[{ft}]"
-    return "[表情]"
+    # 兼容 LLBot / NapCat 附带的 raw.faceText 或 text/summary（例如 "/狗头" 或 "[狗头]"）
+    for candidate in (
+        (sdata.get("raw") or {}).get("faceText") if isinstance(sdata.get("raw"), dict) else None,
+        sdata.get("faceText"),
+        sdata.get("text"),
+        sdata.get("summary"),
+    ):
+        if candidate:
+            ft = str(candidate).strip().lstrip("/").strip("[]")
+            if ft:
+                return f"[{ft}]"
+    return f"[表情#{fid}]" if fid else "[表情]"
 
 # 匹配常见 QQ 导出 TXT 头部:
 # 1) 2026-12-10 09:15:30 昵称(123456)  或 2026-12-10 9:15:30 昵称<abc@qq.com>
@@ -373,7 +378,8 @@ def parse_onebot_group_event(
             parts.append(format_qq_face(sdata))
             msg_types.add("face")
         elif stype in ("mface", "bface", "marketface"):
-            parts.append("[表情]")
+            summary = str(sdata.get("summary") or "").strip().strip("[]")
+            parts.append(f"[{summary}]" if summary else "[表情]")
             msg_types.add("sticker")
         elif stype == "record":
             parts.append("[语音]")
