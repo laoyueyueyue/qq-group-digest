@@ -234,6 +234,12 @@ def test_end_to_end_summary_with_mock_llm(tmp_path: Path, monkeypatch):
     assert qa_res["matched_count"] > 0
     assert qa_res["answer"]
 
+    # 测试通过归档时间段精准查回原始聊天记录（阅读原文）
+    rec = db.get_summary_by_id(res["summary_id"])
+    assert rec is not None
+    source_msgs = db.get_messages(rec["group_id"], rec["start_ts"], rec["end_ts"])
+    assert len(source_msgs) == res["raw_count"]
+
 
 def test_fastapi_routes_smoke():
     from app.main import app

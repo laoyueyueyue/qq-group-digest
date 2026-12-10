@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from app.cleaner import _is_pure_noise
 from app.config import ARCHIVES_DIR, BASE_DIR, DEFAULT_SUMMARY_PROMPT, AppConfig, WhitelistGroup, config_manager
 from app.database import db
 from app.llm import LLMClient
@@ -248,6 +249,44 @@ async def get_archive_detail(summary_id: int):
     if not rec:
         raise HTTPException(status_code=404, detail="归档不存在")
     return rec
+
+
+@app.get("/api/archives/{summary_id}/messages")
+async def get_archive_source_messages(summary_id: int):
+    """获取某份归档总结所对应时间段内的原始聊天记录（用于“阅读原文”）。"""
+    rec = db.get_summary_by_id(summary_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="归档不存在")
+
+    raw_msgs = db.get_messages(rec["group_id"], rec["start_ts"], rec["end_ts"])
+    items = []
+    sender_counts: Dict[str, int] = {}
+    for idx, m in enumerate(raw_msgs, start=1):
+        sname = str(m.get("sender_name") or "群友")
+        sender_counts[sname] = sender_counts.get(sname, 0) + 1
+        item = dict(m)
+        item["floor"] = idx
+        item["is_noise"] = _is_pure_noise(m)
+        items.append(item)
+
+    senders = sorted(
+        [{"name": k, "count": v} for k, v in sender_counts.items()],
+        key=lambda x: (-x["count"], x["name"]),
+    )
+    expired = len(items) == 0 and int(rec.get("message_count") or 0) > 0
+    return {
+        "summary_id": summary_id,
+        "group_id": rec["group_id"],
+        "group_name": rec["group_name"],
+        "start_ts": rec["start_ts"],
+        "end_ts": rec["end_ts"],
+        "expected_count": rec["message_count"],
+        "actual_count": len(items),
+        "expired": expired,
+        "retention_days": config_manager.config.schedule.retention_days,
+        "senders": senders,
+        "items": items,
+    }
 
 
 @app.get("/api/archives/{summary_id}/download")

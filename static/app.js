@@ -1,6 +1,8 @@
 let currentConfig = null;
 let currentDashboard = null;
 let currentArchive = null;
+let currentArchiveSource = null;
+let readerViewMode = "summary"; // "summary" | "source"
 let activePollTimer = null;
 
 // ---------- 工具函数 ----------
@@ -605,15 +607,17 @@ async function openArchive(id) {
   try {
     const rec = await api(`/api/archives/${id}`);
     currentArchive = rec;
+    currentArchiveSource = null;
     document.getElementById("archive-empty-hint").classList.add("hidden");
     document.getElementById("archive-viewer").classList.remove("hidden");
     document.getElementById("reader-title").textContent = `${rec.group_name} · ${rec.summary_date}`;
     document.getElementById("reader-meta").innerHTML = `
       <span class="meta-chip">🕒 ${formatTime(rec.start_ts)} ~ ${formatTime(rec.end_ts)}</span>
-      <span class="meta-chip">💬 原始 ${rec.message_count} 条（清洗后 ${rec.cleaned_count} 行）</span>
+      <span class="meta-chip clickable" onclick="switchReaderMode('source')" title="点击阅读这 ${rec.message_count} 条聊天原文">💬 原始 ${rec.message_count} 条（清洗后 ${rec.cleaned_count} 行）→ 看原文</span>
       <span class="meta-chip">🤖 ${escapeHtml(rec.model)}</span>
       <span class="meta-chip">⚡ ${rec.total_tokens.toLocaleString()} Token</span>
     `;
+    document.getElementById("mode-tab-source").textContent = `💬 聊天原文 (${rec.message_count}条)`;
 
     const rendered = renderDigestCards(rec.content);
     document.getElementById("reader-content").innerHTML = rendered.html;
@@ -630,6 +634,7 @@ async function openArchive(id) {
     }
 
     document.getElementById("btn-download-md").href = `/api/archives/${rec.id}/download`;
+    await switchReaderMode("summary");
 
     document.querySelectorAll(".archive-item").forEach((el) => {
       el.classList.toggle("active", el.getAttribute("onclick") === `openArchive(${id})`);
@@ -638,6 +643,222 @@ async function openArchive(id) {
     showToast(`打开归档失败: ${err.message}`, "error");
   }
 }
+
+// ---------- 总结 / 聊天原文 视图切换与时间轴渲染 ----------
+
+const AVATAR_PALETTE = [
+  { bg: "#dbeafe", fg: "#1d4ed8" },
+  { bg: "#dcfce7", fg: "#15803d" },
+  { bg: "#fef3c7", fg: "#b45309" },
+  { bg: "#f3e8ff", fg: "#7e22ce" },
+  { bg: "#ffe4e6", fg: "#be123c" },
+  { bg: "#e0f2fe", fg: "#0369a1" },
+  { bg: "#ffedd5", fg: "#c2410c" },
+  { bg: "#e0e7ff", fg: "#4338ca" },
+  { bg: "#ccfbf1", fg: "#0f766e" },
+  { bg: "#fae8ff", fg: "#a21caf" },
+];
+
+function getAvatarStyle(name) {
+  let h = 0;
+  const s = String(name || "群");
+  for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  return AVATAR_PALETTE[Math.abs(h) % AVATAR_PALETTE.length];
+}
+
+function formatClock(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatSourceText(text, keyword) {
+  let s = escapeHtml(text);
+  s = s.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+  if (keyword) {
+    const escapedKw = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(${escapedKw})`, "gi");
+    // 仅高亮标签外的文本片段，避免破坏 <a> 标签属性
+    s = s.split(/(<[^>]+>)/g).map((part) => (part.startsWith("<") ? part : part.replace(re, "<mark>$1</mark>"))).join("");
+  }
+  return s;
+}
+
+async function switchReaderMode(mode) {
+  readerViewMode = mode;
+  const isSource = mode === "source";
+
+  document.getElementById("mode-tab-summary").classList.toggle("active", !isSource);
+  document.getElementById("mode-tab-source").classList.toggle("active", isSource);
+  document.getElementById("btn-toggle-source").textContent = isSource ? "📰 返回总结" : "💬 阅读原文";
+
+  document.getElementById("reader-content").classList.toggle("hidden", isSource);
+  document.getElementById("reader-source-pane").classList.toggle("hidden", !isSource);
+
+  const tocEl = document.getElementById("reader-toc");
+  if (isSource) {
+    tocEl.classList.add("hidden");
+    await ensureAndRenderSource();
+  } else if (tocEl.innerHTML.trim()) {
+    tocEl.classList.remove("hidden");
+  }
+}
+
+async function ensureAndRenderSource() {
+  if (!currentArchive) return;
+  const timeline = document.getElementById("source-timeline");
+
+  if (!currentArchiveSource || currentArchiveSource.summary_id !== currentArchive.id) {
+    timeline.innerHTML = `<div class="empty-state" style="padding: 40px 0;">⏳ 正在加载原始聊天记录...</div>`;
+    try {
+      const data = await api(`/api/archives/${currentArchive.id}/messages`);
+      currentArchiveSource = data;
+      // 填充按群友筛选下拉框
+      const sel = document.getElementById("source-sender-filter");
+      sel.innerHTML = `<option value="">全部群友 (${data.actual_count} 条)</option>` + (data.senders || []).map(
+        (s) => `<option value="${escapeHtml(s.name)}">${escapeHtml(s.name)} (${s.count} 条)</option>`
+      ).join("");
+      document.getElementById("source-search-input").value = "";
+    } catch (err) {
+      timeline.innerHTML = `<div class="empty-state" style="padding: 40px 0;">❌ 加载原文失败：${escapeHtml(err.message)}</div>`;
+      return;
+    }
+  }
+  renderSourceTimeline();
+}
+
+function renderSourceTimeline() {
+  const data = currentArchiveSource;
+  const timeline = document.getElementById("source-timeline");
+  const statEl = document.getElementById("source-match-stat");
+  if (!data) return;
+
+  if (data.expired) {
+    statEl.textContent = "已过期清理";
+    timeline.innerHTML = `
+      <div class="empty-state" style="padding: 50px 20px;">
+        <div class="empty-icon">🧹</div>
+        <div style="font-weight: 600; margin-bottom: 6px;">原始聊天记录已超过 ${data.retention_days} 天自动清理期</div>
+        <div class="muted small">当初汇总时的 ${data.expected_count} 条原始消息已按隐私/省空间策略删除，当前永久保留的是上方的 Markdown 精读总结。</div>
+      </div>
+    `;
+    return;
+  }
+
+  const kw = document.getElementById("source-search-input").value.trim();
+  const senderFilter = document.getElementById("source-sender-filter").value;
+  const hideNoise = document.getElementById("source-hide-noise").checked;
+
+  const filtered = (data.items || []).filter((m) => {
+    if (hideNoise && m.is_noise) return false;
+    if (senderFilter && m.sender_name !== senderFilter) return false;
+    if (kw) {
+      const hay = `${m.sender_name}\n${m.content}\n${m.reply_preview || ""}`.toLowerCase();
+      if (!hay.includes(kw.toLowerCase())) return false;
+    }
+    return true;
+  });
+
+  statEl.textContent = `显示 ${filtered.length} / ${data.actual_count} 条`;
+
+  if (!filtered.length) {
+    timeline.innerHTML = `<div class="empty-state" style="padding: 44px 16px;">没有匹配当前筛选条件的聊天消息，试试清空搜索词或取消“隐藏纯表情噪音”。</div>`;
+    return;
+  }
+
+  // 智能分组：间隔超过 10 分钟插时间线；同一群友 3 分钟内连发归为一组
+  const blocks = [];
+  let prevTs = 0;
+  let currentGroup = null;
+
+  for (const m of filtered) {
+    const gap = prevTs ? m.timestamp - prevTs : 999999;
+    if (gap >= 600) {
+      if (currentGroup) {
+        blocks.push({ kind: "group", data: currentGroup });
+        currentGroup = null;
+      }
+      const label = prevTs
+        ? `${formatTime(m.timestamp)} · 间隔 ${Math.round(gap / 60)} 分钟`
+        : `${formatTime(m.timestamp)} · 讨论开始`;
+      blocks.push({ kind: "divider", label });
+    }
+
+    const canMerge =
+      currentGroup &&
+      currentGroup.sender_name === m.sender_name &&
+      m.timestamp - currentGroup.last_ts <= 180 &&
+      currentGroup.messages.length < 8;
+
+    if (canMerge) {
+      currentGroup.messages.push(m);
+      currentGroup.last_ts = m.timestamp;
+    } else {
+      if (currentGroup) blocks.push({ kind: "group", data: currentGroup });
+      currentGroup = {
+        sender_name: m.sender_name,
+        first_ts: m.timestamp,
+        last_ts: m.timestamp,
+        messages: [m],
+      };
+    }
+    prevTs = m.timestamp;
+  }
+  if (currentGroup) blocks.push({ kind: "group", data: currentGroup });
+
+  timeline.innerHTML = blocks.map((blk) => {
+    if (blk.kind === "divider") {
+      return `<div class="chat-time-divider"><span class="chat-time-pill">${escapeHtml(blk.label)}</span></div>`;
+    }
+    const g = blk.data;
+    const pal = getAvatarStyle(g.sender_name);
+    const initial = Array.from(String(g.sender_name || "群"))[0];
+
+    const bubblesHtml = g.messages.map((m) => {
+      const typeCls = m.msg_type === "card" ? "type-card" : m.msg_type === "file" ? "type-file" : "";
+      const noiseCls = m.is_noise ? "is-noise" : "";
+      const replyHtml = m.reply_preview
+        ? `<div class="chat-reply-box">↪ 回复 ${escapeHtml(m.reply_preview)}</div>`
+        : "";
+      return `
+        <div class="chat-bubble ${typeCls} ${noiseCls}">
+          <span class="chat-floor-tag">#${m.floor} · ${formatClock(m.timestamp)}</span>
+          ${replyHtml}
+          <div class="chat-bubble-text">${formatSourceText(m.content, kw)}</div>
+        </div>
+      `;
+    }).join("");
+
+    return `
+      <div class="chat-group">
+        <div class="chat-avatar" style="background:${pal.bg}; color:${pal.fg};">${escapeHtml(initial)}</div>
+        <div class="chat-group-body">
+          <div class="chat-group-header">
+            <span class="chat-sender-name" onclick="filterBySender('${escapeHtml(g.sender_name).replace(/'/g, "\\'")}')" title="点击只看 TA 的发言">${escapeHtml(g.sender_name)}</span>
+            <span class="chat-time">${formatClock(g.first_ts)}</span>
+          </div>
+          ${bubblesHtml}
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function filterBySender(senderName) {
+  const sel = document.getElementById("source-sender-filter");
+  sel.value = sel.value === senderName ? "" : senderName;
+  renderSourceTimeline();
+}
+
+document.getElementById("btn-toggle-source").addEventListener("click", () => {
+  switchReaderMode(readerViewMode === "source" ? "summary" : "source");
+});
+document.getElementById("mode-tab-summary").addEventListener("click", () => switchReaderMode("summary"));
+document.getElementById("mode-tab-source").addEventListener("click", () => switchReaderMode("source"));
+document.getElementById("source-search-input").addEventListener("input", renderSourceTimeline);
+document.getElementById("source-sender-filter").addEventListener("change", renderSourceTimeline);
+document.getElementById("source-hide-noise").addEventListener("change", renderSourceTimeline);
 
 document.getElementById("btn-toggle-zen").addEventListener("click", () => {
   const active = document.body.classList.toggle("zen-mode");
@@ -652,7 +873,9 @@ document.getElementById("btn-toggle-archive-strip").addEventListener("click", ()
 
 document.getElementById("btn-font-toggle").addEventListener("click", () => {
   const art = document.getElementById("reader-content");
+  const pane = document.getElementById("reader-source-pane");
   const large = art.classList.toggle("font-lg");
+  pane.classList.toggle("digest-article-lg", large);
   document.getElementById("btn-font-toggle").textContent = large ? "Aa 标准字号" : "Aa 放大字号";
 });
 

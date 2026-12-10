@@ -124,17 +124,38 @@
                   <h2 id="reader-title" class="reader-main-title"></h2>
                 </div>
                 <div class="reader-actions">
+                  <button id="btn-toggle-source" class="btn btn-primary btn-sm">💬 阅读原文</button>
                   <button id="btn-font-toggle" class="btn btn-ghost btn-sm" title="切换舒适字号">Aa 字号</button>
-                  <button id="btn-copy-md" class="btn btn-secondary btn-sm">📋 复制原文</button>
+                  <button id="btn-copy-md" class="btn btn-secondary btn-sm">📋 复制总结</button>
                   <a id="btn-download-md" class="btn btn-ghost btn-sm" href="#" download>⬇️ 下载 .md</a>
                   <button id="btn-delete-archive" class="btn btn-danger btn-sm">🗑️ 删除</button>
                 </div>
               </div>
               <div id="reader-meta" class="reader-meta-chips"></div>
+              <div class="reader-mode-bar">
+                <button id="mode-tab-summary" class="mode-tab active" type="button">📰 精读总结</button>
+                <button id="mode-tab-source" class="mode-tab" type="button">💬 聊天原文</button>
+              </div>
               <div id="reader-toc" class="reader-toc hidden"></div>
             </div>
 
             <article id="reader-content" class="digest-article"></article>
+
+            <!-- 聊天原文精读视图 -->
+            <div id="reader-source-pane" class="source-pane hidden">
+              <div class="source-toolbar">
+                <input id="source-search-input" type="text" placeholder="🔍 在原文中搜索关键词（实时高亮）..." style="flex: 1; min-width: 200px;" />
+                <select id="source-sender-filter" style="max-width: 220px;">
+                  <option value="">全部群友</option>
+                </select>
+                <label class="checkbox-label small">
+                  <input id="source-hide-noise" type="checkbox" checked />
+                  <span>隐藏纯表情噪音</span>
+                </label>
+                <span id="source-match-stat" class="muted small"></span>
+              </div>
+              <div id="source-timeline" class="source-timeline"></div>
+            </div>
           </div>
         </div>
       </section>
