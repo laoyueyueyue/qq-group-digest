@@ -299,8 +299,8 @@ def parse_onebot_group_event(
             "source": "onebot",
         }
 
-    # 2) 普通群消息事件
-    if post_type != "message" or event.get("message_type") != "group":
+    # 2) 普通群消息事件（含自己发出的 message_sent 事件）
+    if post_type not in ("message", "message_sent") or event.get("message_type") != "group":
         return None
 
     sender = event.get("sender") or {}

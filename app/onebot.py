@@ -281,8 +281,8 @@ class OneBotHub:
         """供实时 WebSocket 与自动化测试复用的统一事件处理入口。"""
         post_type = event.get("post_type")
 
-        # 1) 白名单群消息 / 群文件静默入库（0 Token）
-        if (post_type == "message" and event.get("message_type") == "group") or (
+        # 1) 白名单群消息（含自己发出的 message_sent）/ 群文件静默入库（0 Token）
+        if (post_type in ("message", "message_sent") and event.get("message_type") == "group") or (
             post_type == "notice" and event.get("notice_type") == "group_upload"
         ):
             group_id = str(event.get("group_id") or "").strip()

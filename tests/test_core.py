@@ -179,6 +179,22 @@ def test_onebot_whitelist_and_safe_readonly_guard(tmp_path: Path):
         assert r2["action"] == "saved_group_msg"
         assert r2["inserted"] is True
 
+        # 自己发出的群消息 (message_sent) 也必须正确入库
+        r3 = await hub.handle_event(
+            {
+                "post_type": "message_sent",
+                "message_type": "group",
+                "group_id": 666,
+                "message_id": 3,
+                "user_id": 12345,
+                "time": int(time.time()),
+                "sender": {"nickname": "我自己"},
+                "message": [{"type": "text", "data": {"text": "我也来补充一条观点"}}],
+            }
+        )
+        assert r3["action"] == "saved_group_msg"
+        assert r3["inserted"] is True
+
         # 大号安全只读模式下，send_private_msg 必须被拦截返回 False
         sent = await hub.send_private_msg("12345", "测试自动回复")
         assert sent is False
@@ -188,7 +204,7 @@ def test_onebot_whitelist_and_safe_readonly_guard(tmp_path: Path):
         assert blocked is None
 
     asyncio.run(_run())
-    assert len(db.get_recent_messages("666")) == 1
+    assert len(db.get_recent_messages("666")) == 2
     assert len(db.get_recent_messages("999")) == 0
 
 
