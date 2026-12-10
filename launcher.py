@@ -48,13 +48,23 @@ def find_llbot_exe() -> Path | None:
     return None
 
 
+LLBOT_WEBUI_PORT = 3080
+
+
+def is_llbot_running() -> bool:
+    """只要 LLBot 的 WebUI 端口(3080)已监听，或桌面外壳进程在运行，即判定已启动。"""
+    if is_port_open("127.0.0.1", LLBOT_WEBUI_PORT):
+        return True
+    return is_process_running("LuckyLillia.exe")
+
+
 def launch_llbot_if_needed() -> None:
     exe = find_llbot_exe()
     if not exe:
         print("[提示] 未在同级目录找到 LuckyLilliaBot\\LuckyLillia.exe，跳过联动启动。")
         return
-    if is_process_running("LuckyLillia.exe"):
-        print("[提示] LuckyLillia 已在运行中，跳过重复启动。")
+    if is_llbot_running():
+        print("[提示] 检测到 LuckyLillia / LLBot (端口 3080) 已在后台运行，跳过重复启动。")
         return
     print(f"[联动] 正在启动 LuckyLillia: {exe}")
     subprocess.Popen(
