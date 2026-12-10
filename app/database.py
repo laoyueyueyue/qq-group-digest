@@ -76,6 +76,7 @@ class Database:
                     group_id TEXT NOT NULL,
                     group_name TEXT NOT NULL,
                     summary_date TEXT NOT NULL,
+                    range_mode TEXT NOT NULL DEFAULT 'incremental',
                     start_ts INTEGER NOT NULL,
                     end_ts INTEGER NOT NULL,
                     message_count INTEGER NOT NULL DEFAULT 0,
@@ -108,6 +109,10 @@ class Database:
                     ON token_usage(created_at DESC);
                 """
             )
+            # 无损迁移旧数据库：为历史 summaries 表补充 range_mode 列
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(summaries)").fetchall()}
+            if "range_mode" not in cols:
+                conn.execute("ALTER TABLE summaries ADD COLUMN range_mode TEXT NOT NULL DEFAULT 'incremental'")
 
     # ---------- 原始消息操作 ----------
 
@@ -279,6 +284,23 @@ class Database:
             deleted = cur.rowcount
         return deleted
 
+    def get_all_messages_for_export(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM messages ORDER BY group_id ASC, timestamp ASC, id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_earliest_message_ts(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT MIN(timestamp) FROM messages").fetchone()
+            return int(row[0]) if row and row[0] else 0
+
+    def get_total_message_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM messages").fetchone()
+            return int(row[0]) if row else 0
+
     def get_group_stats(self, group_id: str) -> Dict[str, Any]:
         now = datetime.now()
         today_start = int(datetime(now.year, now.month, now.day).timestamp())
@@ -340,6 +362,20 @@ class Database:
 
     # ---------- 总结归档索引 ----------
 
+    def find_summaries_by_mode(
+        self, group_id: str, summary_date: str, range_mode: str
+    ) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM summaries
+                WHERE group_id = ? AND summary_date = ? AND range_mode = ?
+                ORDER BY created_at DESC, id DESC
+                """,
+                (str(group_id), summary_date, range_mode),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def save_summary_record(
         self,
         group_id: str,
@@ -355,22 +391,24 @@ class Database:
         total_tokens: int,
         archive_path: str,
         content: str,
+        range_mode: str = "incremental",
     ) -> int:
         now = int(time.time())
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO summaries (
-                    group_id, group_name, summary_date, start_ts, end_ts,
+                    group_id, group_name, summary_date, range_mode, start_ts, end_ts,
                     message_count, cleaned_count, model,
                     prompt_tokens, completion_tokens, total_tokens,
                     archive_path, content, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(group_id),
                     group_name,
                     summary_date,
+                    range_mode,
                     int(start_ts),
                     int(end_ts),
                     int(message_count),
@@ -386,10 +424,56 @@ class Database:
             )
             return int(cur.lastrowid)
 
+    def update_summary_record(
+        self,
+        summary_id: int,
+        *,
+        group_name: str,
+        start_ts: int,
+        end_ts: int,
+        message_count: int,
+        cleaned_count: int,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        archive_path: str,
+        content: str,
+    ) -> int:
+        now = int(time.time())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE summaries
+                SET group_name = ?, start_ts = ?, end_ts = ?,
+                    message_count = ?, cleaned_count = ?, model = ?,
+                    prompt_tokens = ?, completion_tokens = ?, total_tokens = ?,
+                    archive_path = ?, content = ?, created_at = ?
+                WHERE id = ?
+                """,
+                (
+                    group_name,
+                    int(start_ts),
+                    int(end_ts),
+                    int(message_count),
+                    int(cleaned_count),
+                    model,
+                    int(prompt_tokens),
+                    int(completion_tokens),
+                    int(total_tokens),
+                    archive_path,
+                    content,
+                    now,
+                    int(summary_id),
+                ),
+            )
+        return int(summary_id)
+
     def list_summaries(
         self,
         group_id: Optional[str] = None,
         keyword: Optional[str] = None,
+        range_mode: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         clauses = []
@@ -397,6 +481,13 @@ class Database:
         if group_id:
             clauses.append("group_id = ?")
             params.append(str(group_id))
+        if range_mode:
+            rm = range_mode.strip().lower()
+            if rm == "other":
+                clauses.append("range_mode != 'today'")
+            elif rm != "all":
+                clauses.append("range_mode = ?")
+                params.append(rm)
         if keyword:
             clauses.append("(content LIKE ? OR group_name LIKE ? OR summary_date LIKE ?)")
             kw = f"%{keyword}%"

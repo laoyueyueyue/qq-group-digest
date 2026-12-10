@@ -40,8 +40,22 @@
             <p class="muted">采集阶段 0 Token 消耗，按需触发 DeepSeek 分段总结并永久存档为 Markdown。</p>
           </div>
           <div class="header-actions">
+            <a href="/api/backup/export?include_raw=true" class="btn btn-secondary" download>📦 打包备份 (.zip)</a>
             <button id="btn-cleanup-now" class="btn btn-ghost">🧹 清理过期记录</button>
             <button id="btn-refresh-dashboard" class="btn btn-ghost">🔄 刷新</button>
+          </div>
+        </div>
+
+        <!-- 15 天网盘备份提醒横幅（到期自动显示） -->
+        <div id="backup-banner" class="backup-banner hidden">
+          <div class="backup-banner-info">
+            <div class="backup-banner-title">📦 已满 <span id="backup-days-num">15</span> 天，建议打包上传网盘备份！</div>
+            <div id="backup-banner-desc" class="muted small"></div>
+          </div>
+          <div class="backup-banner-actions">
+            <a href="/api/backup/export?include_raw=true" class="btn btn-primary btn-sm" download>📦 一键打包下载 (.zip)</a>
+            <button id="btn-backup-mark-done" class="btn btn-secondary btn-sm">✅ 已上传网盘（重置倒计时）</button>
+            <button id="btn-backup-snooze" class="btn btn-ghost btn-sm">⏰ 明天提醒</button>
           </div>
         </div>
 
@@ -99,8 +113,17 @@
         <!-- 顶部紧凑归档筛选与切换条（不再占用左侧阅读宽度） -->
         <div class="archive-topbar">
           <div class="archive-filter-bar">
-            <select id="archive-filter-group" style="max-width: 210px;"></select>
-            <input id="archive-filter-keyword" type="text" placeholder="搜索总结内容 / 关键词..." style="max-width: 280px;" />
+            <select id="archive-filter-group" style="max-width: 190px;"></select>
+            <select id="archive-filter-mode" style="max-width: 175px;">
+              <option value="">全部类型</option>
+              <option value="today">☀️ 今天全天</option>
+              <option value="other">📂 其他（非今天全天）</option>
+              <option value="incremental">⚡ 增量总结</option>
+              <option value="yesterday">📅 昨天全天</option>
+              <option value="3days">🗓️ 最近 3 天</option>
+              <option value="7days">📆 最近 7 天</option>
+            </select>
+            <input id="archive-filter-keyword" type="text" placeholder="搜索总结内容 / 关键词..." style="max-width: 250px;" />
             <button id="btn-search-archives" class="btn btn-secondary btn-sm">🔍 搜索</button>
             <span id="archive-count-badge" class="muted small" style="margin-left: auto;">共 0 份归档</span>
             <button id="btn-toggle-archive-strip" class="btn btn-ghost btn-sm">收起列表 ▲</button>
@@ -356,13 +379,17 @@
           <div id="whitelist-editor" class="whitelist-editor"></div>
         </div>
 
-        <!-- 定时与保留策略 -->
+        <!-- 定时、保留策略与网盘备份提醒 -->
         <div class="card">
-          <h3>4. 数据保留期与定时自动总结</h3>
+          <h3>4. 数据保留期、定时总结与网盘备份提醒</h3>
           <div class="form-row">
             <div class="field">
-              <label>原始聊天记录保留天数（到期自动删除）</label>
+              <label>原始聊天记录保留天数（建议与备份周期一致）</label>
               <input id="cfg-sched-retention" type="number" min="1" max="90" />
+            </div>
+            <div class="field">
+              <label>网盘备份提醒周期（每隔多少天提醒）</label>
+              <input id="cfg-sched-backup-days" type="number" min="1" max="180" />
             </div>
             <div class="field">
               <label>每日自动清理时间（小时 0-23）</label>
@@ -377,10 +404,16 @@
               </div>
             </div>
           </div>
-          <label class="checkbox-label">
-            <input id="cfg-sched-auto-sum" type="checkbox" />
-            <span>开启每日定时自动总结（对勾选了“定时总结”的白名单群自动生成日报存档）</span>
-          </label>
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <label class="checkbox-label">
+              <input id="cfg-sched-backup-enabled" type="checkbox" />
+              <span>开启定时提醒打包上传网盘（到期在控制台弹出提醒，支持一键打包下载 .zip）</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="cfg-sched-auto-sum" type="checkbox" />
+              <span>开启每日定时自动总结（对勾选了“定时总结”的白名单群自动生成日报存档）</span>
+            </label>
+          </div>
         </div>
 
         <!-- Prompt 编辑 -->

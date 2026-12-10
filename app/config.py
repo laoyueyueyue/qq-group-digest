@@ -102,11 +102,15 @@ class OneBotConfig(BaseModel):
 
 
 class ScheduleConfig(BaseModel):
-    retention_days: int = Field(default=7, ge=1, le=90, description="原始聊天记录保留天数")
+    retention_days: int = Field(default=15, ge=1, le=90, description="原始聊天记录保留天数")
     cleanup_hour: int = Field(default=3, ge=0, le=23, description="每天自动清理过期记录的小时(0-23)")
     auto_summary_enabled: bool = Field(default=False, description="是否开启每日定时自动总结")
     auto_summary_hour: int = Field(default=23, ge=0, le=23, description="每日自动总结小时(0-23)")
     auto_summary_minute: int = Field(default=0, ge=0, le=59, description="每日自动总结分钟(0-59)")
+    backup_reminder_enabled: bool = Field(default=True, description="是否开启定时提醒打包上传网盘")
+    backup_reminder_days: int = Field(default=15, ge=1, le=180, description="每隔多少天提醒一次上传网盘")
+    last_backup_ts: int = Field(default=0, description="上次确认已上传网盘的时间戳（0 表示从首次使用开始计时）")
+    backup_snooze_until_ts: int = Field(default=0, description="稍后提醒截止时间戳")
 
 
 class AppConfig(BaseModel):

@@ -26,20 +26,23 @@ def write_archive_markdown(
     model: str,
     total_tokens: int,
     content: str,
+    range_mode: str = "incremental",
+    overwrite_daily: bool = False,
 ) -> Path:
     """
     将总结内容写入标准 Markdown 存档文件（兼容 Obsidian YAML Frontmatter）。
-    若当天已有存档，自动追加时间戳后缀，避免覆盖旧存档。
+    - 当 overwrite_daily=True（例如“今天全天”模式）时，覆盖更新当天的标准 YYYY-MM-DD.md 文件，避免重复碎片；
+    - 其他模式若当天已有同名文件，自动追加时间戳后缀独立保留。
     """
     folder = ARCHIVES_DIR / sanitize_name(f"{group_name}_{group_id}")
     folder.mkdir(parents=True, exist_ok=True)
 
     base_file = folder / f"{summary_date}.md"
-    if base_file.exists():
+    if overwrite_daily or not base_file.exists():
+        target_file = base_file
+    else:
         suffix = datetime.now().strftime("%H%M%S")
         target_file = folder / f"{summary_date}_{suffix}.md"
-    else:
-        target_file = base_file
 
     start_str = datetime.fromtimestamp(start_ts).strftime("%Y-%m-%d %H:%M") if start_ts else ""
     end_str = datetime.fromtimestamp(end_ts).strftime("%Y-%m-%d %H:%M") if end_ts else ""
@@ -51,6 +54,7 @@ def write_archive_markdown(
         f"group_id: \"{group_id}\"\n"
         f"group_name: \"{group_name}\"\n"
         f"date: \"{summary_date}\"\n"
+        f"range_mode: \"{range_mode}\"\n"
         f"time_range: \"{start_str} ~ {end_str}\"\n"
         f"raw_messages: {message_count}\n"
         f"cleaned_lines: {cleaned_count}\n"

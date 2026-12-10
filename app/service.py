@@ -26,6 +26,23 @@ class DigestService:
         self.llm = llm
         self.tasks: Dict[str, Dict[str, Any]] = {}
 
+    @staticmethod
+    def normalize_range_mode(range_mode: str = "incremental") -> str:
+        mode = (range_mode or "incremental").strip().lower()
+        if mode in ("incremental", "增量", "新消息"):
+            return "incremental"
+        if mode in ("today", "今天", "今日", "今天全天"):
+            return "today"
+        if mode in ("yesterday", "昨天", "昨日", "昨天全天"):
+            return "yesterday"
+        if mode in ("3days", "近3天", "最近3天", "三天"):
+            return "3days"
+        if mode in ("7days", "近7天", "最近7天", "一周", "本周"):
+            return "7days"
+        if mode == "custom":
+            return "custom"
+        return "today"
+
     def resolve_time_range(
         self,
         group_id: str,
@@ -40,8 +57,8 @@ class DigestService:
         now_ts = int(now.timestamp())
         today_start = int(datetime(now.year, now.month, now.day).timestamp())
 
-        mode = (range_mode or "incremental").strip().lower()
-        if mode in ("incremental", "增量", "新消息"):
+        mode = self.normalize_range_mode(range_mode)
+        if mode == "incremental":
             last_ts = self.db.get_last_summary_ts(group_id)
             if last_ts > 0 and last_ts < now_ts:
                 start_ts = last_ts + 1
@@ -51,7 +68,7 @@ class DigestService:
                 label = f"{now.strftime('%Y-%m-%d')} 00:00 ~ {now.strftime('%H:%M')} (今日)"
             return start_ts, now_ts, now.strftime("%Y-%m-%d"), label
 
-        if mode in ("today", "今天", "今日"):
+        if mode == "today":
             return (
                 today_start,
                 now_ts,
@@ -59,17 +76,17 @@ class DigestService:
                 f"{now.strftime('%Y-%m-%d')} 全天至今",
             )
 
-        if mode in ("yesterday", "昨天", "昨日"):
+        if mode == "yesterday":
             yday = now - timedelta(days=1)
             s = int(datetime(yday.year, yday.month, yday.day, 0, 0, 0).timestamp())
             e = int(datetime(yday.year, yday.month, yday.day, 23, 59, 59).timestamp())
             return s, e, yday.strftime("%Y-%m-%d"), f"{yday.strftime('%Y-%m-%d')} (昨天)"
 
-        if mode in ("3days", "近3天", "三天"):
+        if mode == "3days":
             s = now_ts - 3 * 86400
             return s, now_ts, now.strftime("%Y-%m-%d"), "最近 3 天"
 
-        if mode in ("7days", "近7天", "一周", "本周"):
+        if mode == "7days":
             s = now_ts - 7 * 86400
             return s, now_ts, now.strftime("%Y-%m-%d"), "最近 7 天"
 
@@ -186,6 +203,9 @@ class DigestService:
 
             actual_start = int(messages[0]["timestamp"])
             actual_end = int(messages[-1]["timestamp"])
+            norm_mode = self.normalize_range_mode(range_mode)
+            merge_today = norm_mode == "today"
+
             archive_file = write_archive_markdown(
                 group_id=group_id,
                 group_name=group_name,
@@ -197,23 +217,56 @@ class DigestService:
                 model=llm_res.model,
                 total_tokens=llm_res.total_tokens,
                 content=llm_res.content,
+                range_mode=norm_mode,
+                overwrite_daily=merge_today,
             )
 
-            summary_id = self.db.save_summary_record(
-                group_id=group_id,
-                group_name=group_name,
-                summary_date=summary_date,
-                start_ts=actual_start,
-                end_ts=actual_end,
-                message_count=len(messages),
-                cleaned_count=len(cleaned_lines),
-                model=llm_res.model,
-                prompt_tokens=llm_res.prompt_tokens,
-                completion_tokens=llm_res.completion_tokens,
-                total_tokens=llm_res.total_tokens,
-                archive_path=str(archive_file),
-                content=llm_res.content,
-            )
+            merged_existing = False
+            if merge_today:
+                existing_today = self.db.find_summaries_by_mode(group_id, summary_date, "today")
+                if existing_today:
+                    primary = existing_today[0]
+                    old_path = primary["archive_path"]
+                    summary_id = self.db.update_summary_record(
+                        primary["id"],
+                        group_name=group_name,
+                        start_ts=actual_start,
+                        end_ts=actual_end,
+                        message_count=len(messages),
+                        cleaned_count=len(cleaned_lines),
+                        model=llm_res.model,
+                        prompt_tokens=llm_res.prompt_tokens,
+                        completion_tokens=llm_res.completion_tokens,
+                        total_tokens=llm_res.total_tokens,
+                        archive_path=str(archive_file),
+                        content=llm_res.content,
+                    )
+                    if old_path and old_path != str(archive_file):
+                        delete_archive_file(old_path)
+                    # 若历史上同一天存在多条重复 today 记录，一并合并清理
+                    for dup in existing_today[1:]:
+                        self.db.delete_summary(dup["id"])
+                        if dup["archive_path"] != str(archive_file):
+                            delete_archive_file(dup["archive_path"])
+                    merged_existing = True
+
+            if not merged_existing:
+                summary_id = self.db.save_summary_record(
+                    group_id=group_id,
+                    group_name=group_name,
+                    summary_date=summary_date,
+                    start_ts=actual_start,
+                    end_ts=actual_end,
+                    message_count=len(messages),
+                    cleaned_count=len(cleaned_lines),
+                    model=llm_res.model,
+                    prompt_tokens=llm_res.prompt_tokens,
+                    completion_tokens=llm_res.completion_tokens,
+                    total_tokens=llm_res.total_tokens,
+                    archive_path=str(archive_file),
+                    content=llm_res.content,
+                    range_mode=norm_mode,
+                )
 
             if update_cursor:
                 self.db.update_last_summary_ts(group_id, actual_end)
@@ -224,6 +277,8 @@ class DigestService:
                 "group_id": group_id,
                 "group_name": group_name,
                 "summary_date": summary_date,
+                "range_mode": norm_mode,
+                "merged_today": merged_existing,
                 "time_range": label,
                 "raw_count": len(messages),
                 "cleaned_count": len(cleaned_lines),
@@ -235,12 +290,13 @@ class DigestService:
                 "archive_path": str(archive_file),
                 "content": llm_res.content,
             }
+            done_msg = "已合并更新今天全天总结归档！" if merged_existing else "总结完成并已永久归档！"
             self._update_task(
                 task_id,
                 stage="done",
                 current=1,
                 total=1,
-                message="总结完成并已永久归档！",
+                message=done_msg,
                 status="done",
                 result=result,
             )

@@ -1,21 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 import time
+import zipfile
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile, WebSocket
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from app.archive import sanitize_name
 from app.cleaner import _is_pure_noise
-from app.config import ARCHIVES_DIR, AVATARS_DIR, BASE_DIR, DEFAULT_SUMMARY_PROMPT, AppConfig, WhitelistGroup, config_manager
+from app.config import ARCHIVES_DIR, AVATARS_DIR, BASE_DIR, DATA_DIR, DB_PATH, DEFAULT_SUMMARY_PROMPT, AppConfig, WhitelistGroup, config_manager
 from app.database import db
 from app.llm import LLMClient
 from app.onebot import OneBotHub
@@ -87,6 +92,64 @@ class PullHistoryRequest(BaseModel):
     count: Optional[int] = None
 
 
+class BackupMarkDoneRequest(BaseModel):
+    cleanup_after: bool = False
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    for f in path.rglob("*"):
+        if f.is_file():
+            try:
+                total += f.stat().st_size
+            except Exception:
+                pass
+    return total
+
+
+def _compute_backup_status() -> Dict[str, Any]:
+    sched = config_manager.config.schedule
+    now = int(time.time())
+    interval_days = max(1, int(sched.backup_reminder_days))
+
+    # 基准时间：优先上次确认备份时间；若从未备份过，取最早消息时间或当前时间（首次使用先记起点，不立刻误报）
+    anchor = int(sched.last_backup_ts or 0)
+    if anchor <= 0:
+        earliest = db.get_earliest_message_ts()
+        anchor = earliest if earliest > 0 else now
+        if sched.last_backup_ts == 0:
+            sched.last_backup_ts = anchor
+            config_manager.save(config_manager.config)
+
+    elapsed_sec = max(0, now - anchor)
+    days_since = round(elapsed_sec / 86400.0, 1)
+    days_remaining = max(0, int((anchor + interval_days * 86400 - now + 86399) // 86400))
+    snoozed = now < int(sched.backup_snooze_until_ts or 0)
+    due = bool(sched.backup_reminder_enabled and not snoozed and elapsed_sec >= interval_days * 86400)
+
+    archives_bytes = _dir_size_bytes(ARCHIVES_DIR)
+    db_bytes = DB_PATH.stat().st_size if DB_PATH.exists() else 0
+    avatars_bytes = _dir_size_bytes(AVATARS_DIR)
+    total_bytes = archives_bytes + db_bytes + avatars_bytes
+
+    return {
+        "enabled": sched.backup_reminder_enabled,
+        "reminder_days": interval_days,
+        "last_backup_ts": anchor,
+        "days_since": days_since,
+        "days_remaining": days_remaining,
+        "due": due,
+        "snoozed": snoozed,
+        "archive_count": len(db.list_summaries(limit=10000)),
+        "raw_message_count": db.get_total_message_count(),
+        "storage_mb": round(total_bytes / (1024 * 1024), 2),
+        "archives_mb": round(archives_bytes / (1024 * 1024), 2),
+        "db_mb": round(db_bytes / (1024 * 1024), 2),
+    }
+
+
 # ---------- 页面入口 ----------
 
 @app.get("/", response_class=HTMLResponse)
@@ -122,6 +185,7 @@ async def get_dashboard():
         "retention_days": cfg.schedule.retention_days,
         "llm_model": cfg.llm.model,
         "llm_base_url": cfg.llm.base_url,
+        "backup": _compute_backup_status(),
     }
 
 
@@ -241,8 +305,18 @@ async def ask_group_question(req: QARequest):
 # ---------- 归档阅读与管理 API ----------
 
 @app.get("/api/archives")
-async def list_archives(group_id: Optional[str] = None, keyword: Optional[str] = None, limit: int = 100):
-    items = db.list_summaries(group_id=group_id or None, keyword=keyword or None, limit=limit)
+async def list_archives(
+    group_id: Optional[str] = None,
+    keyword: Optional[str] = None,
+    range_mode: Optional[str] = None,
+    limit: int = 100,
+):
+    items = db.list_summaries(
+        group_id=group_id or None,
+        keyword=keyword or None,
+        range_mode=range_mode or None,
+        limit=limit,
+    )
     return {"items": items}
 
 
@@ -397,6 +471,79 @@ async def pull_offline_history(req: PullHistoryRequest):
 async def manual_cleanup():
     deleted = digest_scheduler.run_cleanup()
     return {"ok": True, "deleted_messages": deleted, "retention_days": config_manager.config.schedule.retention_days}
+
+
+# ---------- 15 天网盘备份提醒与一键打包导出 ----------
+
+@app.get("/api/backup/status")
+async def get_backup_status():
+    return _compute_backup_status()
+
+
+@app.get("/api/backup/export")
+async def export_backup_zip(include_raw: bool = True):
+    """将全部 Markdown 归档与按群导出的原始聊天记录打包为 .zip，方便一键上传网盘。"""
+    buf = io.BytesIO()
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    cfg = config_manager.config
+
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        # 1) 打包 archives/ 全部 Markdown 日报
+        if ARCHIVES_DIR.exists():
+            for md_file in ARCHIVES_DIR.rglob("*.md"):
+                rel = md_file.relative_to(ARCHIVES_DIR)
+                zf.write(md_file, arcname=str(Path("archives") / rel))
+
+        # 2) 按群导出易读的原始聊天记录 .txt
+        if include_raw:
+            all_msgs = db.get_all_messages_for_export()
+            by_group: Dict[str, List[Dict[str, Any]]] = {}
+            for m in all_msgs:
+                by_group.setdefault(str(m["group_id"]), []).append(m)
+
+            for gid, msgs in by_group.items():
+                grp = cfg.get_group(gid)
+                gname = grp.name if grp else f"群{gid}"
+                lines = [f"# {gname} ({gid}) 原始聊天记录导出 - {today_str}", f"# 共 {len(msgs)} 条消息", ""]
+                for m in msgs:
+                    t_str = datetime.fromtimestamp(int(m["timestamp"])).strftime("%Y-%m-%d %H:%M:%S")
+                    sname = m.get("sender_name") or "群友"
+                    sid = m.get("sender_id") or ""
+                    lines.append(f"{t_str} {sname}({sid})")
+                    if m.get("reply_preview"):
+                        lines.append(f"[回复 {m['reply_preview']}]")
+                    lines.append(str(m.get("content") or ""))
+                    lines.append("")
+                safe_fname = sanitize_name(f"{gname}_{gid}") + ".txt"
+                zf.writestr(f"raw_messages/{safe_fname}", "\n".join(lines).encode("utf-8"))
+
+    buf.seek(0)
+    filename = f"QQ群聊备份_{today_str}.zip"
+    encoded_name = quote(filename)
+    headers = {
+        "Content-Disposition": f"attachment; filename=\"qq_digest_backup_{today_str}.zip\"; filename*=UTF-8''{encoded_name}"
+    }
+    return StreamingResponse(buf, media_type="application/zip", headers=headers)
+
+
+@app.post("/api/backup/mark-done")
+async def mark_backup_done(req: Optional[BackupMarkDoneRequest] = None):
+    cfg = config_manager.config
+    cfg.schedule.last_backup_ts = int(time.time())
+    cfg.schedule.backup_snooze_until_ts = 0
+    config_manager.save(cfg)
+    deleted = 0
+    if req and req.cleanup_after:
+        deleted = digest_scheduler.run_cleanup()
+    return {"ok": True, "deleted_messages": deleted, "backup": _compute_backup_status()}
+
+
+@app.post("/api/backup/snooze")
+async def snooze_backup_reminder():
+    cfg = config_manager.config
+    cfg.schedule.backup_snooze_until_ts = int(time.time()) + 86400
+    config_manager.save(cfg)
+    return {"ok": True, "backup": _compute_backup_status()}
 
 
 # ---------- 群友 QQ 头像本地缓存代理（走公开接口，不经协议端，0 风控） ----------

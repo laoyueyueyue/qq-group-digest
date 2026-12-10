@@ -355,7 +355,26 @@ async function loadDashboard() {
     sideRo.className = `pill ${ob.safe_readonly_mode ? "pill-safe" : "pill-warn"}`;
 
     document.getElementById("stat-groups").textContent = data.groups.length;
-    document.getElementById("stat-retention-sub").textContent = `原始记录保留 ${data.retention_days} 天自动删除`;
+    const bk = data.backup || null;
+    if (bk) {
+      const backupNote = bk.enabled
+        ? (bk.due ? "📦 已到期请备份网盘" : `网盘备份倒计时 ${bk.days_remaining} 天`)
+        : "网盘提醒已关闭";
+      document.getElementById("stat-retention-sub").textContent =
+        `本地占 ${bk.storage_mb}MB · 留 ${data.retention_days} 天 · ${backupNote}`;
+
+      const banner = document.getElementById("backup-banner");
+      if (bk.due) {
+        document.getElementById("backup-days-num").textContent = bk.reminder_days;
+        document.getElementById("backup-banner-desc").textContent =
+          `距上次备份已过 ${bk.days_since} 天 · 当前本地有 ${bk.archive_count} 份总结归档 + ${bk.raw_message_count} 条原始消息（共占 ${bk.storage_mb} MB），点击打包即可直接上传网盘保存。`;
+        banner.classList.remove("hidden");
+      } else {
+        banner.classList.add("hidden");
+      }
+    } else {
+      document.getElementById("stat-retention-sub").textContent = `原始记录保留 ${data.retention_days} 天自动删除`;
+    }
     document.getElementById("stat-tokens-today").textContent = data.tokens.today_tokens.toLocaleString();
     document.getElementById("stat-tokens-week").textContent = `近 7 天累计: ${data.tokens.week_tokens.toLocaleString()} (${data.tokens.week_calls} 次)`;
     document.getElementById("stat-model").textContent = data.llm_model;
@@ -695,6 +714,32 @@ document.getElementById("btn-cleanup-now").addEventListener("click", async () =>
 
 document.getElementById("btn-refresh-dashboard").addEventListener("click", loadDashboard);
 
+document.getElementById("btn-backup-mark-done").addEventListener("click", async () => {
+  try {
+    const alsoClean = confirm("是否顺手清理超过保留期的旧原始聊天记录以释放本地空间？\n（点击「确定」= 标记已备份并清理过期记录；点击「取消」= 仅标记已备份并重置 15 天倒计时）");
+    const res = await api("/api/backup/mark-done", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cleanup_after: alsoClean }),
+    });
+    const extra = alsoClean ? `，同时清理了 ${res.deleted_messages} 条过期消息` : "";
+    showToast(`已记录上传网盘，${res.backup.reminder_days} 天后再提醒你${extra}！`, "success");
+    loadDashboard();
+  } catch (err) {
+    showToast(`更新备份状态失败: ${err.message}`, "error");
+  }
+});
+
+document.getElementById("btn-backup-snooze").addEventListener("click", async () => {
+  try {
+    await api("/api/backup/snooze", { method: "POST" });
+    document.getElementById("backup-banner").classList.add("hidden");
+    showToast("好的，明天再提醒你打包上传网盘", "info");
+  } catch (err) {
+    showToast(`操作失败: ${err.message}`, "error");
+  }
+});
+
 // ---------- 2. 归档阅读 ----------
 
 function syncGroupSelectors() {
@@ -715,12 +760,27 @@ function syncGroupSelectors() {
   if (curQa) qaSel.value = curQa;
 }
 
+const MODE_LABELS = {
+  today: "今天全天",
+  incremental: "增量",
+  yesterday: "昨天全天",
+  "3days": "近3天",
+  "7days": "近7天",
+  custom: "自定义",
+};
+
+function getModeLabel(mode) {
+  return MODE_LABELS[mode] || mode || "增量";
+}
+
 async function loadArchives(selectId = null) {
   try {
     const gid = document.getElementById("archive-filter-group").value;
+    const rmode = document.getElementById("archive-filter-mode").value;
     const kw = document.getElementById("archive-filter-keyword").value.trim();
     const qs = new URLSearchParams();
     if (gid) qs.set("group_id", gid);
+    if (rmode) qs.set("range_mode", rmode);
     if (kw) qs.set("keyword", kw);
     const data = await api(`/api/archives?${qs.toString()}`);
 
@@ -732,16 +792,23 @@ async function loadArchives(selectId = null) {
       return;
     }
 
-    listEl.innerHTML = data.items.map((item) => `
-      <div class="archive-item ${currentArchive && currentArchive.id === item.id ? "active" : ""}" onclick="openArchive(${item.id})">
-        <div class="archive-item-title">${escapeHtml(item.group_name)} · ${escapeHtml(item.summary_date)}</div>
-        <div class="archive-item-meta">${item.message_count} 条消息 · ${item.total_tokens} Token · ${formatTime(item.created_at)}</div>
-      </div>
-    `).join("");
+    listEl.innerHTML = data.items.map((item) => {
+      const m = item.range_mode || "incremental";
+      const mCls = m === "today" ? "mode-today" : m === "incremental" ? "mode-incremental" : "";
+      return `
+        <div class="archive-item ${currentArchive && currentArchive.id === item.id ? "active" : ""}" onclick="openArchive(${item.id})">
+          <div class="archive-item-head">
+            <div class="archive-item-title">${escapeHtml(item.group_name)} · ${escapeHtml(item.summary_date)}</div>
+            <span class="mode-badge ${mCls}">${escapeHtml(getModeLabel(m))}</span>
+          </div>
+          <div class="archive-item-meta">${item.message_count} 条消息 · ${item.total_tokens} Token · ${formatTime(item.created_at)}</div>
+        </div>
+      `;
+    }).join("");
 
     if (selectId) {
       await openArchive(selectId);
-    } else if (!currentArchive && data.items.length) {
+    } else if ((!currentArchive || !data.items.some((x) => x.id === currentArchive.id)) && data.items.length) {
       await openArchive(data.items[0].id);
     }
   } catch (err) {
@@ -763,6 +830,7 @@ async function openArchive(id) {
     document.getElementById("archive-viewer").classList.remove("hidden");
     document.getElementById("reader-title").textContent = `${rec.group_name} · ${rec.summary_date}`;
     document.getElementById("reader-meta").innerHTML = `
+      <span class="meta-chip">🏷️ ${escapeHtml(getModeLabel(rec.range_mode || "incremental"))}</span>
       <span class="meta-chip">🕒 ${formatTime(rec.start_ts)} ~ ${formatTime(rec.end_ts)}</span>
       <span class="meta-chip clickable" onclick="switchReaderMode('source')" title="点击阅读这 ${rec.message_count} 条聊天原文">💬 原始 ${rec.message_count} 条（清洗后 ${rec.cleaned_count} 行）→ 看原文</span>
       <span class="meta-chip">🤖 ${escapeHtml(rec.model)}</span>
@@ -959,6 +1027,7 @@ document.getElementById("btn-reset-prompt").addEventListener("click", async () =
 
 document.getElementById("btn-search-archives").addEventListener("click", () => loadArchives());
 document.getElementById("archive-filter-group").addEventListener("change", () => loadArchives());
+document.getElementById("archive-filter-mode").addEventListener("change", () => loadArchives());
 document.getElementById("btn-copy-md").addEventListener("click", () => {
   if (currentArchive) copyText(currentArchive.content);
 });
@@ -1074,6 +1143,8 @@ async function loadSettings() {
     document.getElementById("cfg-ob-auto-pull").checked = cfg.onebot.auto_pull_history_on_connect;
 
     document.getElementById("cfg-sched-retention").value = cfg.schedule.retention_days;
+    document.getElementById("cfg-sched-backup-days").value = cfg.schedule.backup_reminder_days ?? 15;
+    document.getElementById("cfg-sched-backup-enabled").checked = cfg.schedule.backup_reminder_enabled ?? true;
     document.getElementById("cfg-sched-cleanup-hour").value = cfg.schedule.cleanup_hour;
     document.getElementById("cfg-sched-auto-sum").checked = cfg.schedule.auto_summary_enabled;
     document.getElementById("cfg-sched-sum-hour").value = cfg.schedule.auto_summary_hour;
@@ -1216,7 +1287,9 @@ document.getElementById("btn-save-config").addEventListener("click", async () =>
     },
     schedule: {
       ...currentConfig.schedule,
-      retention_days: Number(document.getElementById("cfg-sched-retention").value) || 7,
+      retention_days: Number(document.getElementById("cfg-sched-retention").value) || 15,
+      backup_reminder_days: Number(document.getElementById("cfg-sched-backup-days").value) || 15,
+      backup_reminder_enabled: document.getElementById("cfg-sched-backup-enabled").checked,
       cleanup_hour: Number(document.getElementById("cfg-sched-cleanup-hour").value) || 3,
       auto_summary_enabled: document.getElementById("cfg-sched-auto-sum").checked,
       auto_summary_hour: Number(document.getElementById("cfg-sched-sum-hour").value) || 23,

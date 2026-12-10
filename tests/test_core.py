@@ -240,6 +240,20 @@ def test_end_to_end_summary_with_mock_llm(tmp_path: Path, monkeypatch):
     source_msgs = db.get_messages(rec["group_id"], rec["start_ts"], rec["end_ts"])
     assert len(source_msgs) == res["raw_count"]
 
+    # 再次执行“今天全天”总结：应合并覆盖同一条 today 记录，不产生重复今天全天卡片
+    res_today2 = asyncio.run(svc.run_summary(gid, range_mode="today"))
+    assert res_today2["merged_today"] is True
+    assert res_today2["summary_id"] == res["summary_id"]
+    assert len(db.list_summaries(group_id=gid, range_mode="today")) == 1
+
+    # 执行“3days”其他模式：应独立保留，不与 today 合并，且可通过 other 筛选出来
+    res_3d = asyncio.run(svc.run_summary(gid, range_mode="3days"))
+    assert res_3d["merged_today"] is False
+    assert res_3d["summary_id"] != res["summary_id"]
+    assert len(db.list_summaries(group_id=gid, range_mode="today")) == 1
+    assert len(db.list_summaries(group_id=gid, range_mode="other")) == 1
+    assert len(db.list_summaries(group_id=gid)) == 2
+
 
 def test_fastapi_routes_smoke():
     from app.main import app
@@ -263,6 +277,16 @@ def test_fastapi_routes_smoke():
         # 头像接口非法参数安全校验
         r_bad_avatar = client.get("/api/avatar/not_a_qq")
         assert r_bad_avatar.status_code == 400
+
+        # 网盘备份状态与 ZIP 导出接口校验
+        r_bk = client.get("/api/backup/status")
+        assert r_bk.status_code == 200
+        assert "reminder_days" in r_bk.json()
+
+        r_zip = client.get("/api/backup/export?include_raw=true")
+        assert r_zip.status_code == 200
+        assert r_zip.headers["content-type"] == "application/zip"
+        assert r_zip.content[:2] == b"PK"
 
 
 def test_qq_face_parsing_and_noise_filtering():
