@@ -389,7 +389,7 @@ async def delete_archive(summary_id: int):
 
 @app.get("/api/groups/{group_id}/messages")
 async def preview_group_messages(group_id: str, limit: int = 200):
-    msgs = db.get_recent_messages(group_id, limit=min(500, max(1, limit)))
+    msgs = db.get_recent_messages(group_id, limit=min(3000, max(1, limit)))
     items = []
     for idx, m in enumerate(msgs, start=1):
         item = dict(m)
