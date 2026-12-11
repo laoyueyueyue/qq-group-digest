@@ -1,4 +1,23 @@
-# QQ 群聊智能总结助手（QQ Group Digest）
+# QQ Group Digest — QQ 群聊智能总结助手
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
+> **English Overview** | [中文详细文档](#中文文档)
+>
+> **QQ Group Digest** is a local-first, privacy-focused assistant for high-volume QQ group chats (built with **FastAPI**, **SQLite WAL**, **APScheduler**, **OneBot v11**, and a **zero-CDN Web UI**).
+>
+> - **Zero-Token Collection**: Silently archives whitelisted group messages into local SQLite (WAL mode) with zero LLM consumption during ingestion; also supports offline history backfill and manual `.txt` chat-log imports.
+> - **Read-Only Account Safety**: Enforces strict read-only protection by default so no automated messages are sent back to groups.
+> - **Map-Reduce LLM Summarization**: Pre-cleans noise (stickers, repetitive "+1" floods), segments long conversations by silence gaps/length, caches intermediate Map outputs to disk (`data/chunk_cache/`), and generates structured, Obsidian-compatible Markdown digests via any OpenAI-compatible API (e.g., local Magpie / DeepSeek).
+> - **Interactive Timeline & Q&A**: Includes an offline Web console with a rich chat timeline reader (search, sender filter, hourly jump bar), natural-language Q&A over recent history, and automated retention cleanup + backup reminders.
+>
+> **Quick Start (Windows / Python 3.10+)**: Run `start.bat` (auto-creates `.venv` and launches `http://127.0.0.1:8000`) and run tests with `pytest -v`. Licensed under the [MIT License](./LICENSE).
+
+---
+
+<a id="中文文档"></a>
+
+## 中文文档
 
 > **采集阶段 0 Token · 大号安全只读保护 · Magpie / DeepSeek 分段总结 · 7 天自动清理 · Markdown 永久归档**
 
@@ -125,3 +144,7 @@
 
 - 本工具仅供个人学习笔记整理与本地阅读使用，请勿将群友聊天记录与总结内容公开传播或用于商业/违规用途。
 - `data/` 与 `archives/` 已默认加入 `.gitignore`，请勿将其上传至公开代码仓库。
+
+## License
+
+This project is licensed under the [MIT License](./LICENSE).
