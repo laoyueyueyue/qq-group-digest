@@ -495,3 +495,100 @@ def test_sender_whitelist_api_endpoints(tmp_path: Path, monkeypatch):
         r_all = client.get(f"/api/groups/{gid}/messages?include_all=true")
         assert r_all.status_code == 200
         assert len(r_all.json()["items"]) == 2
+
+        # 5) 默认提示词接口同时返回 summary_prompt、map_prompt 和 style_presets
+        r_prompt = client.get("/api/config/default-prompt")
+        assert r_prompt.status_code == 200
+        p_data = r_prompt.json()
+        assert "不要输出一级标题" in p_data["summary_prompt"]
+        assert "问答因果" in p_data["map_prompt"]
+        assert any(item["key"] == "kol_qa" for item in p_data["style_presets"])
+
+
+def test_style_presets_and_auto_whitelist_prompt_injection():
+    # auto + 白名单 -> 自动注入核心人物 Q&A 语录指导
+    extra_auto_wl = LLMClient.build_extra_instructions(
+        custom_focus="关注宏观判断",
+        summary_style="auto",
+        allowed_senders_count=1,
+    )
+    assert "成员白名单模式自动适配" in extra_auto_wl
+    assert "Q（提问摘要）→ A（核心回答）" in extra_auto_wl
+    assert "关注宏观判断" in extra_auto_wl
+
+    # investment + 无白名单 -> 注入投研表格与周期风格
+    extra_inv = LLMClient.build_extra_instructions(
+        custom_focus="",
+        summary_style="investment",
+        allowed_senders_count=0,
+    )
+    assert "投研财经" in extra_inv
+    assert "Markdown 表格" in extra_inv
+    assert "成员白名单模式" not in extra_inv
+
+    # tech + 白名单 -> 同时注入技术风格与白名单回复说明
+    extra_tech_wl = LLMClient.build_extra_instructions(
+        custom_focus="",
+        summary_style="tech",
+        allowed_senders_count=2,
+    )
+    assert "技术 / AI 实战" in extra_tech_wl
+    assert "成员白名单模式说明" in extra_tech_wl
+
+
+def test_llm_sse_streaming_and_timeout_error_formatting(tmp_path: Path, monkeypatch):
+    import httpx
+    from app.config import LLMConfig
+    from app.llm import _format_request_error
+
+    # 1) ReadTimeout("") 不得为空字符串，必须给出清晰的中文超时原因
+    msg = _format_request_error(httpx.ReadTimeout(""), 300, "http://127.0.0.1:3425/v1")
+    assert "300 秒" in msg
+    assert "499" in msg
+
+    # 2) SSE 流式响应拼接与 usage 统计
+    db = Database(tmp_path / "sse.db")
+    llm = LLMClient(db)
+
+    class _FakeStreamResp:
+        status_code = 200
+        headers = {"content-type": "text/event-stream; charset=utf-8"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_lines(self):
+            yield 'data: {"model":"codex/gpt-6.3-astra","choices":[{"delta":{"content":"## 📊 今日概览\\n"}}]}'
+            yield 'data: {"model":"codex/gpt-6.3-astra","choices":[{"delta":{"content":"流式总结成功。"}}]}'
+            yield 'data: {"model":"codex/gpt-6.3-astra","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150}}'
+            yield "data: [DONE]"
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            assert json["stream"] is True
+            return _FakeStreamResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    res = asyncio.run(
+        llm.chat_completion(
+            cfg=LLMConfig(model="codex/gpt-6.3-astra", timeout_seconds=300),
+            messages=[{"role": "user", "content": "hi"}],
+            task_type="summary_direct",
+            group_id="g1",
+        )
+    )
+    assert res.content == "## 📊 今日概览\n流式总结成功。"
+    assert res.total_tokens == 150
+    assert res.model == "codex/gpt-6.3-astra"

@@ -20,7 +20,19 @@ from pydantic import BaseModel
 
 from app.archive import sanitize_name
 from app.cleaner import _is_pure_noise
-from app.config import ARCHIVES_DIR, AVATARS_DIR, BASE_DIR, DATA_DIR, DB_PATH, DEFAULT_SUMMARY_PROMPT, AppConfig, WhitelistGroup, config_manager
+from app.config import (
+    ARCHIVES_DIR,
+    AVATARS_DIR,
+    BASE_DIR,
+    DATA_DIR,
+    DB_PATH,
+    DEFAULT_MAP_PROMPT,
+    DEFAULT_SUMMARY_PROMPT,
+    SUMMARY_STYLE_PRESETS,
+    AppConfig,
+    WhitelistGroup,
+    config_manager,
+)
 from app.database import db
 from app.llm import LLMClient
 from app.onebot import OneBotHub
@@ -209,7 +221,13 @@ async def get_config():
 
 @app.get("/api/config/default-prompt")
 async def get_default_prompt():
-    return {"summary_prompt": DEFAULT_SUMMARY_PROMPT}
+    return {
+        "summary_prompt": DEFAULT_SUMMARY_PROMPT,
+        "map_prompt": DEFAULT_MAP_PROMPT,
+        "style_presets": [
+            {"key": k, "label": v["label"]} for k, v in SUMMARY_STYLE_PRESETS.items()
+        ],
+    }
 
 
 @app.put("/api/config")

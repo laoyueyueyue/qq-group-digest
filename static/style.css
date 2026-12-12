@@ -373,6 +373,13 @@ textarea { resize: vertical; line-height: 1.5; }
   color: #475569;
   white-space: nowrap;
 }
+.wl-row-senders .wl-style {
+  width: auto;
+  min-width: 215px;
+  max-width: 260px;
+  padding: 6px 9px;
+  font-size: 12.5px;
+}
 .wl-row-senders .wl-senders {
   flex: 1;
   min-width: 220px;

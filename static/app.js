@@ -39,6 +39,21 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+const STYLE_PRESET_OPTIONS = [
+  { key: "auto", label: "✨ 自动适配（白名单自动切语录Q&A）", short: "自动适配" },
+  { key: "general", label: "📰 内参通用（多人群聊）", short: "内参通用" },
+  { key: "investment", label: "📈 投研财经（标的/逻辑/表格）", short: "投研财经" },
+  { key: "tech", label: "💻 技术 / AI 实战（工具/方案/踩坑）", short: "技术AI" },
+  { key: "kol_qa", label: "🎯 大佬语录 / 单推 Q&A", short: "大佬语录Q&A" },
+];
+
+function getStyleShortLabel(styleKey, hasWhitelist) {
+  const key = styleKey || "auto";
+  if (key === "auto") return hasWhitelist ? "自动·语录Q&A" : "";
+  const found = STYLE_PRESET_OPTIONS.find((o) => o.key === key);
+  return found ? found.short : "";
+}
+
 function escapeJsArg(str) {
   return escapeHtml(String(str || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'"));
 }
@@ -430,6 +445,7 @@ function renderGroupCards(groups, onebotConnected) {
     const metricTitle = hasWl
       ? `成员白名单生效中（仅看 ${allowed.length} 人），已自动屏蔽 ${filteredDiff} 条非白名单消息`
       : "当前接收群内全员消息";
+    const styleShort = getStyleShortLabel(g.summary_style, hasWl);
     return `
     <div class="group-card">
       <div class="group-card-head">
@@ -458,7 +474,7 @@ function renderGroupCards(groups, onebotConnected) {
           <div class="metric-lbl">${hasWl ? `白名单库存 / ${g.archive_count}存档` : `库存消息 / ${g.archive_count}存档`}</div>
         </div>
       </div>
-      <div class="muted small">上次总结：${formatTime(g.last_summary_ts)}${hasWl ? ` · 🛡️ 已屏蔽非白名单` : ""}</div>
+      <div class="muted small">上次总结：${formatTime(g.last_summary_ts)}${styleShort ? ` · 🎨 ${escapeHtml(styleShort)}` : ""}${hasWl ? ` · 🛡️ 已屏蔽非白名单` : ""}</div>
       <div class="group-actions">
         <select id="range-${escapeHtml(g.group_id)}">
           <option value="incremental">增量（上次至今）</option>
@@ -1230,7 +1246,10 @@ document.getElementById("btn-reset-prompt").addEventListener("click", async () =
   try {
     const res = await api("/api/config/default-prompt");
     document.getElementById("cfg-summary-prompt").value = res.summary_prompt;
-    showToast("已填入最新内参风格排版 Prompt，记得点击右上角「保存全部设置」生效！", "success");
+    if (currentConfig && res.map_prompt) {
+      currentConfig.map_prompt = res.map_prompt;
+    }
+    showToast("已填入最新推荐内参模板（含分段提炼 Prompt），记得点击右上角「保存全部设置」生效！", "success");
   } catch (err) {
     showToast(`获取默认模板失败: ${err.message}`, "error");
   }
@@ -1343,6 +1362,7 @@ async function loadSettings() {
     document.getElementById("cfg-llm-chunk-chars").value = cfg.llm.chunk_max_chars;
     document.getElementById("cfg-llm-silence").value = cfg.llm.silence_split_minutes;
     document.getElementById("cfg-llm-temp").value = cfg.llm.temperature;
+    document.getElementById("cfg-llm-timeout").value = cfg.llm.timeout_seconds ?? 300;
     document.getElementById("cfg-llm-retries").value = cfg.llm.max_retries;
 
     document.getElementById("cfg-ob-readonly").checked = cfg.onebot.safe_readonly_mode;
@@ -1371,6 +1391,10 @@ async function loadSettings() {
 
 function buildWhitelistRowHtml(g = {}) {
   const sendersVal = (g.allowed_senders || []).join(", ");
+  const curStyle = g.summary_style || "auto";
+  const styleOptionsHtml = STYLE_PRESET_OPTIONS.map(
+    (opt) => `<option value="${opt.key}" ${opt.key === curStyle ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+  ).join("");
   return `
     <div class="wl-row">
       <div class="wl-row-main">
@@ -1382,6 +1406,8 @@ function buildWhitelistRowHtml(g = {}) {
         <button type="button" class="btn btn-danger btn-sm" onclick="this.closest('.wl-row').remove()">删除</button>
       </div>
       <div class="wl-row-senders">
+        <span class="wl-senders-label">🎨 风格：</span>
+        <select class="wl-style">${styleOptionsHtml}</select>
         <span class="wl-senders-label">👤 成员白名单：</span>
         <input type="text" class="wl-senders" placeholder="留空 = 接收全员；填 QQ 号或昵称（逗号隔开），屏蔽其他人但保留被引用摘要" value="${escapeHtml(sendersVal)}" />
         <button type="button" class="btn btn-secondary btn-sm" onclick="openMemberPickerForSettingsRow(this)">👥 从群成员勾选</button>
@@ -1703,10 +1729,12 @@ document.getElementById("btn-save-config").addEventListener("click", async () =>
     const name = r.querySelector(".wl-name").value.trim();
     if (!gid) continue;
     const sendersEl = r.querySelector(".wl-senders");
+    const styleEl = r.querySelector(".wl-style");
     groups.push({
       group_id: gid,
       name: name || `群${gid}`,
       custom_focus: r.querySelector(".wl-focus").value.trim(),
+      summary_style: styleEl ? styleEl.value : "auto",
       enabled: r.querySelector(".wl-enabled").checked,
       auto_summary: r.querySelector(".wl-auto").checked,
       allowed_senders: sendersEl ? parseSenderList(sendersEl.value) : [],
@@ -1726,6 +1754,7 @@ document.getElementById("btn-save-config").addEventListener("click", async () =>
       chunk_max_chars: Number(document.getElementById("cfg-llm-chunk-chars").value) || 12000,
       silence_split_minutes: Number(document.getElementById("cfg-llm-silence").value) || 20,
       temperature: Number(document.getElementById("cfg-llm-temp").value) || 0.3,
+      timeout_seconds: Number(document.getElementById("cfg-llm-timeout").value) || 300,
       max_retries: Number(document.getElementById("cfg-llm-retries").value) || 3,
     },
     onebot: {

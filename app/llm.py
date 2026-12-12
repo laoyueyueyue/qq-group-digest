@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import httpx
 
-from app.config import CACHE_DIR, LLMConfig
+from app.config import CACHE_DIR, SUMMARY_STYLE_PRESETS, LLMConfig
 from app.database import Database
 
 logger = logging.getLogger("qq_digest.llm")
@@ -40,6 +41,24 @@ def _build_headers(api_key: str) -> Dict[str, str]:
     if key:
         headers["Authorization"] = f"Bearer {key}"
     return headers
+
+
+def _format_request_error(exc: Exception, timeout_seconds: int, base_url: str) -> str:
+    """将 httpx / 网络异常转为可读中文错误，避免 ReadTimeout('') 等空字符串报错。"""
+    if isinstance(exc, httpx.ReadTimeout):
+        return (
+            f"等待模型响应超时（>{timeout_seconds} 秒无新数据返回，客户端已断开导致 Magpie 显示 499 已取消）；"
+            f"若使用深度思考/慢速模型，请在设置中调大「单次请求超时」秒数"
+        )
+    if isinstance(exc, httpx.ConnectTimeout):
+        return f"连接 Magpie 超时 ({base_url})，请确认 Magpie 服务已启动"
+    if isinstance(exc, httpx.ConnectError):
+        return f"无法连接到 Magpie ({base_url})，请确认 Magpie 已启动且端口正确"
+    if isinstance(exc, httpx.RemoteProtocolError):
+        detail = str(exc).strip()
+        return f"上游连接被中途断开 ({detail or 'RemoteProtocolError'})"
+    detail = str(exc).strip()
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
 class LLMClient:
@@ -97,46 +116,103 @@ class LLMClient:
         url = f"{base}/chat/completions"
         headers = _build_headers(cfg.api_key)
 
+        # 使用流式 SSE 接收，避免深度思考模型（如 gpt-6.3-astra / deepseek-reasoner）
+        # 生成耗时较长时因长时间无字节返回触发 ReadTimeout（Magpie 侧表现为 499 已取消）。
         body: Dict[str, Any] = {
             "model": cfg.model,
             "messages": messages,
             "temperature": cfg.temperature,
             "max_tokens": max_tokens_override or cfg.max_tokens,
-            "stream": False,
+            "stream": True,
         }
 
-        last_err: Optional[Exception] = None
+        read_timeout = max(30.0, float(cfg.timeout_seconds))
+        client_timeout = httpx.Timeout(connect=20.0, read=read_timeout, write=30.0, pool=20.0)
+
+        last_err_text = ""
         for attempt in range(1, cfg.max_retries + 1):
             t0 = time.perf_counter()
             try:
-                async with httpx.AsyncClient(timeout=float(cfg.timeout_seconds), trust_env=False) as client:
-                    resp = await client.post(url, headers=headers, json=body)
+                content_parts: List[str] = []
+                reasoning_parts: List[str] = []
+                prompt_tokens = 0
+                completion_tokens = 0
+                total_tokens = 0
+                used_model = cfg.model
+
+                async with httpx.AsyncClient(timeout=client_timeout, trust_env=False) as client:
+                    async with client.stream("POST", url, headers=headers, json=body) as resp:
+                        if resp.status_code in (429, 500, 502, 503, 504):
+                            raw_err = (await resp.aread()).decode("utf-8", errors="ignore")
+                            raise httpx.HTTPStatusError(
+                                f"上游返回状态码 {resp.status_code}: {raw_err[:300]}",
+                                request=resp.request,
+                                response=resp,
+                            )
+                        if resp.status_code >= 400:
+                            raw_err = (await resp.aread()).decode("utf-8", errors="ignore")
+                            raise RuntimeError(f"模型接口请求失败 (HTTP {resp.status_code}): {raw_err[:400]}")
+
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if "text/event-stream" in ctype:
+                            async for raw_line in resp.aiter_lines():
+                                line = raw_line.strip()
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                data_str = line[5:].strip()
+                                if data_str == "[DONE]":
+                                    break
+                                try:
+                                    chunk_obj = json.loads(data_str)
+                                except Exception:
+                                    continue
+
+                                if chunk_obj.get("model"):
+                                    used_model = str(chunk_obj["model"])
+                                usage = chunk_obj.get("usage")
+                                if isinstance(usage, dict):
+                                    if usage.get("prompt_tokens") is not None:
+                                        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                                    if usage.get("completion_tokens") is not None:
+                                        completion_tokens = int(usage.get("completion_tokens") or 0)
+                                    if usage.get("total_tokens") is not None:
+                                        total_tokens = int(usage.get("total_tokens") or 0)
+
+                                choices = chunk_obj.get("choices") or []
+                                if not choices:
+                                    continue
+                                delta = choices[0].get("delta") or choices[0].get("message") or {}
+                                if delta.get("content"):
+                                    content_parts.append(str(delta["content"]))
+                                if delta.get("reasoning_content"):
+                                    reasoning_parts.append(str(delta["reasoning_content"]))
+                        else:
+                            # 兼容部分忽略 stream=True、直接返回标准 JSON 的代理
+                            raw_bytes = await resp.aread()
+                            data = json.loads(raw_bytes.decode("utf-8"))
+                            choices = data.get("choices") or []
+                            if not choices:
+                                raise RuntimeError(f"模型未返回有效内容: {str(data)[:300]}")
+                            msg = choices[0].get("message") or {}
+                            if msg.get("content"):
+                                content_parts.append(str(msg["content"]))
+                            if msg.get("reasoning_content"):
+                                reasoning_parts.append(str(msg["reasoning_content"]))
+                            usage = data.get("usage") or {}
+                            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                            completion_tokens = int(usage.get("completion_tokens") or 0)
+                            total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+                            used_model = str(data.get("model") or cfg.model)
+
                 duration_ms = int((time.perf_counter() - t0) * 1000)
+                content = "".join(content_parts).strip()
+                if not content and reasoning_parts:
+                    content = "".join(reasoning_parts).strip()
+                if not content:
+                    raise httpx.RemoteProtocolError("模型返回内容为空（流式响应未包含有效正文）")
 
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    raise httpx.HTTPStatusError(
-                        f"上游返回状态码 {resp.status_code}: {resp.text[:300]}",
-                        request=resp.request,
-                        response=resp,
-                    )
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"模型接口请求失败 (HTTP {resp.status_code}): {resp.text[:400]}")
-
-                data = resp.json()
-                choices = data.get("choices") or []
-                if not choices:
-                    raise RuntimeError(f"模型未返回有效内容: {str(data)[:300]}")
-
-                msg = choices[0].get("message") or {}
-                content = str(msg.get("content") or "").strip()
-                if not content and msg.get("reasoning_content"):
-                    content = str(msg.get("reasoning_content")).strip()
-
-                usage = data.get("usage") or {}
-                prompt_tokens = int(usage.get("prompt_tokens") or 0)
-                completion_tokens = int(usage.get("completion_tokens") or 0)
-                total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
-                used_model = str(data.get("model") or cfg.model)
+                if total_tokens <= 0 and (prompt_tokens > 0 or completion_tokens > 0):
+                    total_tokens = prompt_tokens + completion_tokens
 
                 self.db.record_token_usage(
                     task_type=task_type,
@@ -157,13 +233,13 @@ class LLMClient:
                     duration_ms=duration_ms,
                 )
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
-                last_err = exc
+                last_err_text = _format_request_error(exc, int(read_timeout), base)
                 wait_sec = min(16, 2 ** attempt)
                 logger.warning(
                     "LLM 请求失败 (第 %d/%d 次): %s，%ds 后重试",
                     attempt,
                     cfg.max_retries,
-                    exc,
+                    last_err_text,
                     wait_sec,
                 )
                 if attempt < cfg.max_retries:
@@ -171,7 +247,41 @@ class LLMClient:
             except Exception:
                 raise
 
-        raise RuntimeError(f"连续 {cfg.max_retries} 次调用模型失败，请检查 Magpie 代理或网络状态：{last_err}")
+        raise RuntimeError(f"连续 {cfg.max_retries} 次调用模型失败：{last_err_text}")
+
+    @staticmethod
+    def build_extra_instructions(
+        custom_focus: str = "",
+        summary_style: str = "auto",
+        allowed_senders_count: int = 0,
+    ) -> str:
+        """组合群专属风格预设、成员白名单自动 Q&A 模式提示与专属关注点。"""
+        blocks: List[str] = []
+        style_key = (summary_style or "auto").strip().lower()
+        preset = SUMMARY_STYLE_PRESETS.get(style_key)
+
+        if preset and preset.get("prompt"):
+            blocks.append(f"### 本群专属总结风格要求（{preset['label']}）\n{preset['prompt']}")
+
+        if allowed_senders_count > 0:
+            if style_key == "auto":
+                # 开启成员白名单且处于自动适配模式时，自动切入「核心人物观点 / Q&A 语录」指导
+                kol_prompt = (SUMMARY_STYLE_PRESETS.get("kol_qa") or {}).get("prompt", "")
+                blocks.append(
+                    f"### 成员白名单模式自动适配（仅聚焦 {allowed_senders_count} 位核心发言人）\n"
+                    f"当前记录已按成员白名单过滤，并保留了核心发言人引用回复他人的原文摘要。\n{kol_prompt}"
+                )
+            elif style_key != "kol_qa":
+                blocks.append(
+                    f"### 成员白名单模式说明（仅聚焦 {allowed_senders_count} 位核心发言人）\n"
+                    "当前记录已按成员白名单过滤，并保留了引用回复他人的原文摘要；"
+                    "遇到 `(回复「某某: ...」)` 时请清晰还原 Q&A 因果，不要虚构多方群友辩论或硬凑闲聊板块。"
+                )
+
+        if custom_focus and custom_focus.strip():
+            blocks.append(f"### 本群专属关注重点\n{custom_focus.strip()}")
+
+        return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
 
     async def summarize_chunks(
         self,
@@ -183,6 +293,8 @@ class LLMClient:
         summary_prompt: str,
         map_prompt: str,
         custom_focus: str = "",
+        summary_style: str = "auto",
+        allowed_senders_count: int = 0,
         on_progress: Optional[ProgressCallback] = None,
     ) -> LLMResult:
         """
@@ -190,7 +302,11 @@ class LLMClient:
         - 1 个片段：直接一次生成完整结构化日报
         - 多个片段：采用带本地断点缓存的 Map-Reduce 提炼再合并去重
         """
-        focus_note = f"\n\n### 本群专属关注重点\n{custom_focus.strip()}" if custom_focus.strip() else ""
+        focus_note = self.build_extra_instructions(
+            custom_focus=custom_focus,
+            summary_style=summary_style,
+            allowed_senders_count=allowed_senders_count,
+        )
         total_prompt = 0
         total_completion = 0
         total_tokens = 0
@@ -200,7 +316,7 @@ class LLMClient:
         # 单段直接总结
         if len(chunks) == 1:
             if on_progress:
-                on_progress("summarizing", 1, 1, "正在调用 DeepSeek 生成结构化总结...")
+                on_progress("summarizing", 1, 1, "正在调用模型生成结构化总结...")
             user_content = (
                 f"群聊名称：{group_name}\n"
                 f"时间范围：{time_range_label}\n"
@@ -225,7 +341,7 @@ class LLMClient:
 
         for idx, chunk in enumerate(chunks, start=1):
             cache_key = hashlib.sha1(
-                f"{cfg.model}|{map_prompt}|{custom_focus}|{chunk}".encode("utf-8")
+                f"{cfg.model}|{map_prompt}|{summary_style}|{int(allowed_senders_count > 0)}|{custom_focus}|{chunk}".encode("utf-8")
             ).hexdigest()
             cache_file = CACHE_DIR / f"{cache_key}.txt"
 
@@ -271,9 +387,9 @@ class LLMClient:
         reduce_user = (
             f"群聊名称：{group_name}\n"
             f"时间范围：{time_range_label}\n"
-            f"说明：当天聊天记录较长，已拆分为 {len(chunks)} 个片段并预先提炼成以下笔记。\n"
-            f"请你**按主题合并去重**（跨片段的同一话题请整合在一起，不要按时间片段机械罗列），"
-            f"保留最精华的观点、工具链接和群友原话引用，输出最终的完整日报：\n\n"
+            f"以下为按时间顺序预先整理出的群聊素材（共 {len(chunks)} 段）。\n"
+            f"请你**按主题合并去重**（跨段同一话题请整合成一个主题，不要按时间片段机械罗列），"
+            f"直接输出面向读者的最终精读简报（**不要**在正文中提及“分段/笔记/原始消息总数未提供”等内部整理过程，也不要输出 `#` 一级标题）：\n\n"
             f"{combined_notes}"
         )
         final_res = await self.chat_completion(

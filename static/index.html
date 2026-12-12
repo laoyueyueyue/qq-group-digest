@@ -317,6 +317,10 @@
               <input id="cfg-llm-temp" type="number" step="0.1" min="0" max="2" />
             </div>
             <div class="field">
+              <label>单次请求超时（秒）</label>
+              <input id="cfg-llm-timeout" type="number" min="15" max="900" />
+            </div>
+            <div class="field">
               <label>失败重试次数</label>
               <input id="cfg-llm-retries" type="number" min="1" max="6" />
             </div>

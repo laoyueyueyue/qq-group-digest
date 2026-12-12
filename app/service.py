@@ -156,6 +156,7 @@ class DigestService:
         grp = cfg.get_group(group_id)
         group_name = grp.name if grp else f"群{group_id}"
         custom_focus = grp.custom_focus if grp else ""
+        summary_style = grp.summary_style if grp else "auto"
         allowed_senders = cfg.get_allowed_senders(group_id)
 
         try:
@@ -204,6 +205,8 @@ class DigestService:
                 summary_prompt=cfg.summary_prompt,
                 map_prompt=cfg.map_prompt,
                 custom_focus=custom_focus,
+                summary_style=summary_style,
+                allowed_senders_count=len(allowed_senders),
                 on_progress=on_progress,
             )
 
