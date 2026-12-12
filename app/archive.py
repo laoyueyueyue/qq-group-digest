@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Optional
@@ -8,6 +9,11 @@ from app.config import ARCHIVES_DIR
 from app.tz import DEFAULT_TIMEZONE, fmt_ts, now_in_tz
 
 INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def _yaml_quote(value: str) -> str:
+    """安全转义 YAML 双引号字符串，防止群名或模型名含引号/反斜杠破坏 Obsidian Frontmatter。"""
+    return json.dumps(str(value or ""), ensure_ascii=False)
 
 
 def sanitize_name(name: str) -> str:
@@ -47,6 +53,10 @@ def write_archive_markdown(
     else:
         suffix = now.strftime("%H%M%S")
         target_file = folder / f"{summary_date}_{suffix}.md"
+        seq = 1
+        while target_file.exists():
+            target_file = folder / f"{summary_date}_{suffix}_{seq}.md"
+            seq += 1
 
     start_str = fmt_ts(start_ts, "%Y-%m-%d %H:%M", tz_name) if start_ts else ""
     end_str = fmt_ts(end_ts, "%Y-%m-%d %H:%M", tz_name) if end_ts else ""
@@ -54,20 +64,20 @@ def write_archive_markdown(
 
     frontmatter = (
         "---\n"
-        f"title: \"{group_name} 群聊总结 ({summary_date})\"\n"
-        f"group_id: \"{group_id}\"\n"
-        f"group_name: \"{group_name}\"\n"
-        f"date: \"{summary_date}\"\n"
-        f"range_mode: \"{range_mode}\"\n"
-        f"time_range: \"{start_str} ~ {end_str}\"\n"
+        f"title: {_yaml_quote(f'{group_name} 群聊总结 ({summary_date})')}\n"
+        f"group_id: {_yaml_quote(group_id)}\n"
+        f"group_name: {_yaml_quote(group_name)}\n"
+        f"date: {_yaml_quote(summary_date)}\n"
+        f"range_mode: {_yaml_quote(range_mode)}\n"
+        f"time_range: {_yaml_quote(f'{start_str} ~ {end_str}')}\n"
         f"raw_messages: {message_count}\n"
         f"cleaned_lines: {cleaned_count}\n"
-        f"model: \"{model}\"\n"
+        f"model: {_yaml_quote(model)}\n"
         f"tokens_used: {total_tokens}\n"
-        f"created_at: \"{created_str}\"\n"
+        f"created_at: {_yaml_quote(created_str)}\n"
         "tags:\n"
         "  - QQ群总结\n"
-        f"  - \"{group_name}\"\n"
+        f"  - {_yaml_quote(group_name)}\n"
         "---\n\n"
     )
 

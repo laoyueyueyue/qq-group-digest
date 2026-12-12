@@ -4,14 +4,14 @@
 
 > **English Overview** | [中文详细文档](#中文文档)
 >
-> **QQ Group Digest** is a local-first, privacy-focused assistant for high-volume QQ group chats (built with **FastAPI**, **SQLite WAL**, **APScheduler**, **OneBot v11**, and a **zero-CDN Web UI**).
+> **QQ Group Digest (v2.0)** is a local-first, privacy-focused assistant for high-volume QQ group chats — built with **FastAPI**, **SQLite WAL + FTS5**, **APScheduler**, **OneBot v11**, and a **Vue 3 + Vite offline SPA** (zero external CDN, zero Node.js required at daily runtime).
 >
-> - **Zero-Token Collection**: Silently archives whitelisted group messages into local SQLite (WAL mode) with zero LLM consumption during ingestion; also supports offline history backfill and manual `.txt` chat-log imports.
-> - **Read-Only Account Safety**: Enforces strict read-only protection by default so no automated messages are sent back to groups.
-> - **Map-Reduce LLM Summarization**: Pre-cleans noise (stickers, repetitive "+1" floods), segments long conversations by silence gaps/length, caches intermediate Map outputs to disk (`data/chunk_cache/`), and generates structured, Obsidian-compatible Markdown digests via any OpenAI-compatible API (e.g., local Magpie / DeepSeek).
-> - **Interactive Timeline & Q&A**: Includes an offline Web console with a rich chat timeline reader (search, sender filter, hourly jump bar), natural-language Q&A over recent history, and automated retention cleanup + backup reminders.
+> - **Zero-Token Collection**: Silently archives whitelisted group messages into local SQLite (WAL + FTS5 trigram full-text index) with zero LLM consumption during ingestion; supports paginated offline catch-up (up to 5,000 messages), timeline gap backfill, per-group sender whitelists (with on-demand QQ member roster sync), and manual `.txt` imports.
+> - **Read-Only Account Safety**: Enforces strict read-only protection by default so no automated messages are ever sent back to QQ groups.
+> - **Dual-Model Map-Reduce Summarization**: Pre-cleans noise (stickers, repetitive "+1" floods), segments long chats by silence gaps/length, caches Map outputs to disk (`data/chunk_cache/`), supports separate fast Map models & flagship Reduce models, hardens mid-stream SSE retries, and writes Obsidian-compatible Markdown digests.
+> - **Quote-to-Ask, Multi-Turn Q&A & History Library**: Highlight any passage (or click any topic/follow-up question card) in a summary to open a persistent multi-turn SSE Q&A drawer with per-turn model switching; browse, filter, pin, search, and export all past Q&A threads in the dedicated **Q&A History Library**, plus cross-group FTS5 search.
 >
-> **Quick Start (Windows / Python 3.10+)**: Run `start.bat` (auto-creates `.venv` and launches `http://127.0.0.1:8000`) and run tests with `pytest -v`. Licensed under the [MIT License](./LICENSE).
+> **Quick Start (Windows / Python 3.10+)**: Double-click `start.bat` (auto-creates `.venv` and opens `http://127.0.0.1:8000`; prebuilt `static/dist/` runs offline without Node.js). Run tests with `.\.venv\Scripts\python.exe -m pytest -v`. Licensed under the [MIT License](./LICENSE).
 
 ---
 
@@ -19,9 +19,9 @@
 
 ## 中文文档
 
-> **采集阶段 0 Token · 大号安全只读保护 · Magpie / DeepSeek 分段总结 · 7 天自动清理 · Markdown 永久归档**
+> **采集阶段 0 Token · 大号安全只读保护 · 双模型 Map-Reduce 分段总结 · 划词引用多轮追问 & 历史提问库 · 跨群 FTS5 检索 · 离线零 CDN**
 
-专为每日上千条消息的高活跃 QQ 群打造的 Windows 本地效率工具。无需云服务器、无需 Docker，在个人电脑上即可全自动静默收集白名单群聊消息；需要回顾时一键调用 **Magpie 代理（如 WorkBuddy DeepSeek 额度）** 或任意 OpenAI 兼容接口，把水群闲聊一句带过，将高价值知识、工具链接、实操经验详细提炼并**适当引用群友原话**，永久存档为 Obsidian 兼容的 Markdown 日报。
+专为每日上千条消息的高活跃 QQ 群打造的 Windows 本地效率工具。无需云服务器、无需 Docker，在个人电脑上即可全自动静默收集白名单群聊消息；需要回顾时一键调用 **Magpie 代理（如 WorkBuddy DeepSeek / Codex / Claude 等）** 或任意 OpenAI 兼容接口，把水群闲聊一句带过，将高价值知识、工具链接、实操经验详细提炼并**适当引用群友原话**，永久存档为 Obsidian 兼容的 Markdown 日报；还可以直接在日报里**划词引用 / 一键追问**，沉淀为可分类、可检索的个人知识库。
 
 ---
 
@@ -31,14 +31,15 @@
 [官方 Windows QQ（扫码登录，日常照常聊天）]
         │  通过 Lucky Lillia Bot (Native 桥接官方 QQ，不输密码、不顶号)
         ▼  OneBot v11 反向 WebSocket (ws://127.0.0.1:8000/onebot/v11/ws)
-[本地 Python 后端 (FastAPI + SQLite WAL + APScheduler)]
-   ├── 白名单静默采集（0 实时 Token，解析引用回复 / 分享卡片链接 / 群文件）
-   ├── 离线消息补抓（关机期间漏掉的消息开机一键补齐，自动去重）
-   ├── 原始记录 7 天自动清理（每天凌晨清理过期数据）
-   ├── 规则预清洗（去纯表情噪音 + 折叠刷屏复读机 + 按冷场与字数智能切段）
-   ├── DeepSeek 分段总结引擎（Map-Reduce + 磁盘断点缓存 + Token 统计）
-   ├── 永久 Markdown 归档（archives/<群名>/<YYYY-MM-DD>.md，兼容 Obsidian）
-   └── 本地离线 Web 控制台（日报阅读 / 一键总结 / 7天记录问答 / 零风控 TXT 导入）
+[本地 Python 后端 (FastAPI + SQLite WAL/FTS5 + APScheduler + 统一 TaskManager)]
+   ├── 白名单静默采集（0 实时 Token，解析引用回复 / 分享卡片链接 / 群文件 / QQ 表情）
+   ├── 成员白名单过滤（支持按需只读同步 QQ 完整群名册，自动保留被引用原话摘要）
+   ├── 离线分页补抓与断层回补（最高 5000 条，温和节流防风控，自动去重）
+   ├── 规则预清洗 + 独立时区自然日/自然周切分（默认 Asia/Shanghai，跨时区出差不乱套）
+   ├── 双模型 Map-Reduce 引擎（Map 快模型 + Reduce 旗舰模型 + 磁盘断点缓存 + SSE 断流自动重试）
+   ├── 永久 Markdown 归档（archives/<群名>/<YYYY-MM-DD>.md，兼容 Obsidian YAML）
+   ├── 多轮流式问答 & 历史提问库（划词引用追问 / 按轮切模型 / 跨群 FTS5 检索 / Markdown 导出）
+   └── 离线 Vue 3 + Vite Web 控制台（预编译至 static/dist/，0 外部 CDN，日常运行无需 Node）
 ```
 
 ---
@@ -46,17 +47,21 @@
 ## 核心特性
 
 1. **采集与总结完全解耦（0 实时 Token 消耗）**
-   - 白名单群消息静默写入本地 SQLite（WAL 并发模式），不消耗任何 AI 额度；
-   - 仅当你主动触发总结、定时总结或提问时才调用大模型。
+   - 白名单群消息静默写入本地 SQLite（WAL 并发模式 + FTS5 trigram 全文索引），不消耗任何 AI 额度；
+   - 仅当你主动触发总结、定时总结或发起追问时才调用大模型。
 2. **专为「只有大号在群里」设计的双保险防风控**
-   - **硬核只读保护（默认开启）**：代码层面不提供任何向群发消息的接口；开启「大号安全只读模式」后同时拦截所有私聊外发，确保 0 自动外发行为。
+   - **硬核只读保护（默认开启）**：代码层面永久禁止向任何群发送消息；开启「大号安全只读模式」后同时拦截所有私聊外发，确保 0 自动外发行为。
+   - **按群成员白名单 + 完整群名册按需同步**：可只看群内核心大佬发言（自动保留其引用回复的原话上下文）；弹窗支持按需调用 OneBot 只读接口 `get_group_member_list` 同步群成员，也能搜不到时一键直接加入 QQ 号。
    - **零风控手动导入（方案 B）**：不想挂任何协议插件时，可直接上传 QQ 导出的 `.txt` 或粘贴聊天记录，同样享受全套清洗、分段总结和归档。
-3. **长对话高质量总结（Map-Reduce + 断点缓存）**
-   - 预清洗阶段自动过滤纯表情噪音、合并连续刷屏复读机、还原引用回复原话与分享卡片链接；
-   - 日均上千条消息自动按冷场间隔与字数切段，每段提炼结果落盘缓存（`data/chunk_cache/`），防止代理超时重试重复烧积分；最终按**主题聚类去重**输出结构化日报。
-4. **双端交互 + 7 天自然语言问答**
-   - **本地 Web 面板**（纯原生前端，0 外部 CDN 依赖，离线秒开）：内置日报 Markdown 阅读器、全文搜索、一键拉取 Magpie 模型列表、可视化 Prompt 调教、7 天原始记录 AI 问答、以及模拟群聊一键体验。
-   - **可选 QQ 私聊指令**（关闭只读模式且配置管理员 QQ 后生效）：支持 `总结 群名 [今天|昨天|近3天|增量]`、`问 群名 问题`、`补抓 群名`、`状态`。
+3. **高质量长对话总结（双模型 Map-Reduce + 断点缓存 + 断流容错）**
+   - 支持 **双模型路由**（Map 分段提炼用快模型省 80%+ 旗舰额度，Reduce 终稿合并用主模型）；支持按群配置风格预设（自动 / 投研财经 / 技术实战 / 大佬语录 / 综合）；
+   - 每段提炼结果落盘缓存（`data/chunk_cache/`），支持任务中途安全取消并保留缓存；内置重复总结防呆提醒；
+   - 传输层针对 Magpie / WorkBuddy 等上游偶发 `ECONNRESET` 断流进行了 SSE 错误包识别与中途断流自动重试加固。
+4. **划词引用追问、多轮问答历史库与跨群检索（v2.0 新增）**
+   - **引用即提问**：阅读日报时选中任意片段，或直接点击「❓ 待跟进的好问题」及话题卡片上的 **「💬 追问」**，立刻在右侧抽屉引用上下文并选择模型流式回答（支持深度思考折叠展示与每轮自由切换模型）。
+   - **历史提问库（左侧菜单「🗂️ 历史提问库」）**：打开任意日报会自动展示关联过的历史追问；也可在全局历史库中按**分类、标签、来源类型、群聊、模型、置顶**多维筛选、全文搜索、继续多轮追问或一键导出 `.md`。
+   - **跨群 FTS5 检索**：支持在单群、多选群或全部群中同时检索聊天记录、历史日报与问答记录。
+5. **可选 QQ 私聊指令**（关闭只读模式且配置管理员 QQ 后生效）：支持 `总结 群名 [今天|昨天|近3天|增量]`、`问 群名 问题`、`补抓 群名`、`状态`。
 
 ---
 
@@ -115,29 +120,57 @@
 
 ```text
 ├── app/
-│   ├── main.py          # FastAPI 主入口、REST API 与 OneBot 反向 WS 端点
-│   ├── onebot.py        # OneBot v11 双模式接入、白名单过滤、大号只读硬拦截、离线补抓
-│   ├── parser.py        # OneBot 消息段解析（引用/卡片/文件）与 QQ 导出 TXT 解析
-│   ├── cleaner.py       # 预清洗（去表情噪音、折叠复读机）与冷场/字数智能分段
-│   ├── llm.py           # Magpie / OpenAI 兼容客户端、Map-Reduce 断点缓存、Token 统计
-│   ├── service.py       # 总结、7天检索问答、手动导入核心业务编排
-│   ├── database.py      # SQLite (WAL) 存储与 7 天自动清理
-│   ├── archive.py       # 标准 Markdown 永久归档（YAML Frontmatter）
-│   ├── scheduler.py     # APScheduler 定时清理与可选定时自动总结
-│   ├── config.py        # Pydantic 配置持久化与默认 Prompt
-│   └── sample_data.py   # 内置模拟群聊数据生成器
-├── static/              # 纯原生离线 Web 控制台（index.html / style.css / app.js）
-├── tests/               # pytest 自动化测试套件
-├── start.bat            # 单启总结助手
-├── start_all.bat        # 一键联动启动总结助手 + LuckyLilliaBot（防重复启动）
-├── NAPCAT_GUIDE.md      # Windows 零基础接入 QQ (Lucky Lillia Bot) 指南
-└── requirements.txt     # Python 依赖
+│   ├── main.py              # ASGI 启动入口（委托给 factory.create_app）
+│   ├── factory.py           # FastAPI 应用工厂、生命周期与路由注册
+│   ├── container.py         # 依赖注入容器（集中装配配置/存储/服务/协议端）
+│   ├── paths.py             # 统一运行时路径管理（支持测试全隔离）
+│   ├── api/                 # 按业务域拆分的 REST / SSE 路由（dashboard/groups/summaries/archives/qa/search/settings/onebot/backup/media/meta/pages）
+│   ├── services/            # 领域服务（TaskManager、QaService、SearchService、GroupService、BackupService、AvatarService）
+│   ├── storage/             # SQLite WAL 连接池、版本化迁移（v1→v3 + FTS5）与 5 个独立 Repository
+│   ├── llm/                 # 纯 HTTP/SSE 传输层（断流自动重试）、分段缓存、Map-Reduce 管线与门面客户端
+│   ├── onebot/              # OneBot v11 传输与只读护栏、分页补抓引擎、私聊指令路由、完整群成员同步
+│   ├── parsers/             # QQ 表情映射、OneBot 消息段解析与导出 TXT 解析
+│   ├── prompts/             # 总结风格预设与问答系统 Prompt 模板
+│   ├── service.py           # 总结编排、重叠预检与手动导入核心服务
+│   ├── database.py          # 存储层统一兼容门面
+│   ├── archive.py           # Obsidian 兼容 Markdown 永久归档（安全 YAML 转义）
+│   ├── cleaner.py           # 预清洗（去表情噪音、折叠复读机）与冷场/字数智能分段
+│   ├── scheduler.py         # APScheduler 定时清理与可选定时自动总结
+│   ├── config.py            # Pydantic 配置模型与线程安全原子持久化
+│   ├── tz.py                # 独立时区工具（默认 Asia/Shanghai）
+│   └── sample_data.py       # 内置模拟群聊数据生成器
+├── frontend/                # Vue 3 + Vite 离线 SPA 前端源码（开发修改处）
+│   ├── src/views/           # 6 大视图（控制台 / 历史归档 / 历史提问库 / 跨群检索与问答 / 导入 / 系统设置）
+│   ├── src/components/      # 复用组件（ChatTimeline、QaThreadPanel、QuoteAskDrawer、MemberPickerModal 等）
+│   └── src/core/            # API 封装、状态管理、Markdown 渲染与时区工具
+├── static/dist/             # Vite 预编译离线静态产物（日常 start.bat 直接托管，无需 Node）
+├── tests/                   # 按模块拆分的 pytest 自动化测试套件（100% tmp_path 隔离）
+├── start.bat                # 单启总结助手
+├── start_all.bat            # 一键联动启动总结助手 + LuckyLilliaBot（防重复启动）
+├── NAPCAT_GUIDE.md          # Windows 零基础接入 QQ (Lucky Lillia Bot) 指南
+└── requirements.txt         # Python 依赖
 ```
 
-## 运行测试
+## 开发与测试
+
+### 运行后端单元测试
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
+```
+
+### 前端开发与重新打包（仅修改 `frontend/` 源码时需要，日常使用无需 Node.js）
+
+```powershell
+# 进入前端目录安装依赖（首次）
+cd frontend
+npm.cmd install
+
+# 本地热更新开发（自动代理 /api 到 127.0.0.1:8000）
+npm.cmd run dev
+
+# 打包输出到 static/dist/（供 start.bat 离线直接加载）
+npm.cmd run build
 ```
 
 ## 隐私与免责声明

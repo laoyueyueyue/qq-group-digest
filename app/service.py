@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -12,6 +11,7 @@ from app.config import ConfigManager, WhitelistGroup
 from app.database import Database
 from app.llm import LLMClient
 from app.parser import parse_imported_text
+from app.services.qa_service import extract_qa_keywords
 from app.services.task_manager import TaskCancelledError, TaskManager
 from app.tz import day_bounds_ts, fmt_ts, now_in_tz, parse_date_bounds_ts
 
@@ -504,10 +504,7 @@ class DigestService:
         group_name = grp.name if grp else f"群{group_id}"
         allowed_senders = cfg.get_allowed_senders(group_id)
 
-        # 简单分词提取关键词（中英文词块）
-        raw_tokens = re.findall(r"[A-Za-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,}", question)
-        stop_words = {"什么", "怎么", "哪个", "哪些", "一下", "前几天", "昨天", "今天", "群里", "有人", "提到", "那个", "关于", "请问", "可以", "有没有"}
-        keywords = [w for w in raw_tokens if w.lower() not in stop_words]
+        keywords = extract_qa_keywords(question)
 
         retention = cfg.schedule.retention_days
         matched = self.db.search_messages(
@@ -578,13 +575,13 @@ class DigestService:
     ) -> Dict[str, Any]:
         gid = str(group_id).strip()
         gname = (group_name or "").strip() or f"群{gid}"
-        # 若该群尚未在白名单中，自动加入配置方便统一管理与阅读
+        # 若该群尚未在白名单中，原子增量加入配置方便统一管理与阅读
         cfg = self.cfg_mgr.config
         if not cfg.get_group(gid):
-            cfg.whitelist_groups.append(
-                WhitelistGroup(group_id=gid, name=gname, enabled=True, auto_summary=False)
-            )
-            self.cfg_mgr.save(cfg)
+            new_groups = [g.model_dump() for g in cfg.whitelist_groups] + [
+                WhitelistGroup(group_id=gid, name=gname, enabled=True, auto_summary=False).model_dump()
+            ]
+            cfg = self.cfg_mgr.update_partial({"whitelist_groups": new_groups})
 
         parsed = parse_imported_text(
             raw_text, group_id=gid, default_date=default_date, tz_name=cfg.timezone

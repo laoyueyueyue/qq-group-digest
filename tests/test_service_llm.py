@@ -552,3 +552,56 @@ def test_llm_transport_midstream_retry_and_sse_error_detection(monkeypatch):
         )
     assert bad_attempts["count"] == 1
     assert "invalid model parameter" in str(bad_exc.value)
+
+
+def test_archive_yaml_escaping_and_unique_filename(tmp_path: Path):
+    from app.archive import write_archive_markdown
+
+    p1 = write_archive_markdown(
+        group_id="g_esc",
+        group_name='AI "实战"\\群',
+        summary_date="2026-12-12",
+        start_ts=1765500000,
+        end_ts=1765503600,
+        message_count=5,
+        cleaned_count=4,
+        model="workbuddy/deepseek-v4.1-flash",
+        total_tokens=100,
+        content="正文1",
+        range_mode="incremental",
+        overwrite_daily=False,
+        archives_dir=tmp_path,
+    )
+    p2 = write_archive_markdown(
+        group_id="g_esc",
+        group_name='AI "实战"\\群',
+        summary_date="2026-12-12",
+        start_ts=1765503601,
+        end_ts=1765507200,
+        message_count=6,
+        cleaned_count=5,
+        model="workbuddy/deepseek-v4.1-flash",
+        total_tokens=120,
+        content="正文2",
+        range_mode="incremental",
+        overwrite_daily=False,
+        archives_dir=tmp_path,
+    )
+    p3 = write_archive_markdown(
+        group_id="g_esc",
+        group_name='AI "实战"\\群',
+        summary_date="2026-12-12",
+        start_ts=1765507201,
+        end_ts=1765509000,
+        message_count=7,
+        cleaned_count=6,
+        model="workbuddy/deepseek-v4.1-flash",
+        total_tokens=140,
+        content="正文3",
+        range_mode="incremental",
+        overwrite_daily=False,
+        archives_dir=tmp_path,
+    )
+    assert len({p1, p2, p3}) == 3  # 同秒内多次非全天归档绝不互相覆盖
+    text = p1.read_text(encoding="utf-8")
+    assert 'group_name: "AI \\"实战\\"\\\\群"' in text

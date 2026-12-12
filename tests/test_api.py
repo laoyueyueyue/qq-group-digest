@@ -382,3 +382,53 @@ def test_cross_group_fts5_search_and_archive_qa_count_badge(api_env, tmp_path: P
     r_multi = client.get("/api/search", params={"q": "东瑞 腾讯", "scope": "messages", "group_ids": "g_pig,g_tech"})
     assert r_multi.status_code == 200
     assert len(r_multi.json()["messages"]) == 2
+
+
+def test_sync_group_members_from_onebot_merges_silent_members(api_env, monkeypatch):
+    client, container = api_env
+    gid = "980927602"
+    container.config_manager.save(
+        AppConfig(whitelist_groups=[WhitelistGroup(group_id=gid, name="测试群", enabled=True)])
+    )
+    now = int(time.time())
+    container.db.save_message(gid, "m1", "1001", "老发言人", "我已经发过言了", now - 60)
+
+    # 1) 未连接 OneBot 时应返回友好 400 提示
+    r_unconn = client.post(f"/api/groups/{gid}/members/sync")
+    assert r_unconn.status_code == 400
+    assert "尚未连接" in r_unconn.json()["detail"]
+
+    # 2) 模拟 OneBot 已连接并返回包含未发言成员 3575521470 的完整群名册
+    monkeypatch.setattr(type(container.onebot_hub.transport), "is_connected", property(lambda self: True))
+
+    async def fake_call_action(action, params, timeout=15.0):
+        assert action == "get_group_member_list"
+        assert params["group_id"] == 980927602
+        return {
+            "status": "ok",
+            "data": [
+                {"user_id": 1001, "card": "老发言人-群名片", "nickname": "老王", "role": "admin", "last_sent_time": now - 60},
+                {"user_id": 3575521470, "card": "潜水大佬", "nickname": "阿杰", "role": "member", "last_sent_time": 0},
+            ],
+        }
+
+    monkeypatch.setattr(container.onebot_hub, "call_action", fake_call_action)
+
+    r_sync = client.post(f"/api/groups/{gid}/members/sync")
+    assert r_sync.status_code == 200
+    sdata = r_sync.json()
+    assert sdata["ok"] is True
+    assert sdata["qq_roster_synced"] is True
+    assert sdata["qq_member_count"] == 2
+    ids = [m["sender_id"] for m in sdata["members"]]
+    assert ids == ["1001", "3575521470"]  # 本地发过言的排在前面，潜水成员也能搜到
+    silent = sdata["members"][1]
+    assert silent["sender_name"] == "潜水大佬"
+    assert silent["nickname"] == "阿杰"
+    assert silent["msg_count"] == 0
+
+    # 3) 再次打开 GET /members 应自动复用已同步的群名册缓存
+    r_list = client.get(f"/api/groups/{gid}/members")
+    assert r_list.status_code == 200
+    assert r_list.json()["qq_roster_synced"] is True
+    assert len(r_list.json()["members"]) == 2

@@ -52,8 +52,25 @@ async def list_group_members(
     limit: int = 300,
     container: AppContainer = Depends(get_container),
 ):
-    """列出该群历史发过言的所有成员（不受成员白名单过滤），供配置成员白名单时勾选。"""
+    """列出该群历史发过言的所有成员（若已同步 QQ 完整群成员名册则自动合并），供配置成员白名单时勾选。"""
     return container.group_service.list_members(group_id, limit=limit)
+
+
+@router.post("/groups/{group_id}/members/sync")
+async def sync_group_members(
+    group_id: str,
+    no_cache: bool = False,
+    container: AppContainer = Depends(get_container),
+):
+    """按需通过 OneBot 只读接口同步 QQ 完整群成员名册（用于搜索未发过言的群友）。"""
+    res = await container.group_service.sync_members_from_onebot(
+        group_id,
+        container.onebot_hub,
+        no_cache=no_cache,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error") or "同步 QQ 群成员失败")
+    return res
 
 
 @router.put("/groups/{group_id}/allowed-senders")

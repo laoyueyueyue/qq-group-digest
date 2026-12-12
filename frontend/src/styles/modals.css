@@ -120,9 +120,33 @@
 .mp-member-item.selected { background: #eff6ff; border-color: #93c5fd; }
 .mp-member-item input[type="checkbox"] { width: auto; flex-shrink: 0; }
 .mp-member-info { flex: 1; min-width: 0; }
-.mp-member-name { font-weight: 600; font-size: 13.5px; color: #0f172a; }
+.mp-member-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 13.5px;
+  color: #0f172a;
+}
+.mp-role-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  line-height: 1.4;
+}
+.mp-role-tag.owner { background: #fef3c7; color: #b45309; border: 1px solid #fcd34d; }
+.mp-role-tag.admin { background: #dbeafe; color: #1d4ed8; border: 1px solid #93c5fd; }
 .mp-member-sub { font-size: 12px; color: var(--muted); font-family: monospace; }
 .mp-member-stats { text-align: right; font-size: 12px; color: #475569; flex-shrink: 0; }
+.mp-empty-box { padding: 32px 16px; }
+.mp-empty-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
 .mp-footer {
   display: flex;
   justify-content: space-between;

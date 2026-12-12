@@ -8,6 +8,7 @@ import { getAvatarStyle, parseSenderList } from "@/core/utils";
 const mp = computed(() => store.memberPicker);
 
 const loading = ref(false);
+const syncing = ref(false);
 const saving = ref(false);
 const errorMsg = ref("");
 const members = ref([]);
@@ -15,6 +16,9 @@ const selected = ref(new Set());
 const searchKw = ref("");
 const manualInput = ref("");
 const failedAvatars = ref(new Set());
+const qqRosterSynced = ref(false);
+const qqMemberCount = ref(0);
+const localMemberCount = ref(0);
 
 watch(
   () => mp.value.open,
@@ -24,11 +28,17 @@ watch(
     manualInput.value = "";
     errorMsg.value = "";
     members.value = [];
+    qqRosterSynced.value = false;
+    qqMemberCount.value = 0;
+    localMemberCount.value = 0;
     selected.value = new Set(mp.value.initialSelected || []);
     loading.value = true;
     try {
       const res = await api(`/api/groups/${encodeURIComponent(mp.value.groupId)}/members`);
       members.value = res.members || [];
+      qqRosterSynced.value = !!res.qq_roster_synced;
+      qqMemberCount.value = Number(res.qq_member_count || 0);
+      localMemberCount.value = Number(res.local_member_count || members.value.length);
       if (
         mp.value.mode === "dashboard" &&
         (!mp.value.initialSelected || mp.value.initialSelected.length === 0) &&
@@ -60,9 +70,46 @@ const filteredMembers = computed(() => {
   return members.value.filter(
     (m) =>
       String(m.sender_name || "").toLowerCase().includes(kw) ||
-      String(m.sender_id || "").toLowerCase().includes(kw)
+      String(m.sender_id || "").toLowerCase().includes(kw) ||
+      String(m.nickname || "").toLowerCase().includes(kw) ||
+      String(m.card || "").toLowerCase().includes(kw)
   );
 });
+
+async function syncFromQQ(forceRefresh = false) {
+  if (syncing.value) return;
+  syncing.value = true;
+  try {
+    const query = forceRefresh ? "?no_cache=true" : "";
+    const res = await apiJson(
+      `/api/groups/${encodeURIComponent(mp.value.groupId)}/members/sync${query}`,
+      "POST",
+      {}
+    );
+    members.value = res.members || [];
+    qqRosterSynced.value = !!res.qq_roster_synced;
+    qqMemberCount.value = Number(res.qq_member_count || 0);
+    localMemberCount.value = Number(res.local_member_count || 0);
+    showToast(
+      `已同步 QQ 完整群成员（共 ${qqMemberCount.value} 人），现在可直接搜索未发过言的群友`,
+      "success"
+    );
+  } catch (err) {
+    showToast(err.message || "同步 QQ 群成员失败", "error");
+  } finally {
+    syncing.value = false;
+  }
+}
+
+function addKeywordDirectly() {
+  const vals = parseSenderList(searchKw.value);
+  if (!vals.length) return;
+  const next = new Set(selected.value);
+  for (const v of vals) next.add(v);
+  selected.value = next;
+  showToast(`已将「${vals.join("、")}」加入待保存白名单`, "success");
+  searchKw.value = "";
+}
 
 function isChecked(m) {
   if (m.sender_id && selected.value.has(m.sender_id)) return true;
@@ -159,13 +206,13 @@ function onAvatarError(qq) {
         <button type="button" class="btn btn-ghost btn-sm" @click="close">✕ 关闭</button>
       </div>
       <div class="mp-hint">
-        🛡️ 勾选后，该群在<strong>统计、原消息预览、AI 总结、问答与导出</strong>中仅保留所选成员的消息；当白名单成员<strong>引用回复</strong>其他人时，会自动保留被回复的原文摘要。留空则默认接收全员。
+        🛡️ 勾选后，该群在<strong>统计、原消息预览、AI 总结、问答与导出</strong>中仅保留所选成员的消息；当白名单成员<strong>引用回复</strong>其他人时，会自动保留被回复的原文摘要。列表默认展示本地已有发言记录的群友，如需查找未发过言的群友，可直接手动输入 QQ 号添加，或点击「同步 QQ 完整群成员」。
       </div>
       <div class="mp-toolbar">
         <input
           v-model="searchKw"
           type="text"
-          placeholder="🔍 搜索群友昵称或 QQ 号..."
+          placeholder="🔍 搜索群名片 / QQ 昵称 / QQ 号..."
           style="flex: 1; min-width: 170px;"
         />
         <div class="mp-manual-add">
@@ -177,6 +224,21 @@ function onAvatarError(qq) {
           />
           <button type="button" class="btn btn-secondary btn-sm" @click="addManual">+ 添加</button>
         </div>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          :disabled="syncing || loading"
+          :title="qqRosterSynced ? '强制刷新最新 QQ 群成员名册' : '通过 OneBot 只读接口拉取当前 QQ 群完整成员名册'"
+          @click="syncFromQQ(qqRosterSynced)"
+        >
+          {{
+            syncing
+              ? "⏳ 同步中..."
+              : qqRosterSynced
+                ? `🔄 刷新 QQ 成员 (${qqMemberCount}人)`
+                : "🔄 同步 QQ 完整群成员"
+          }}
+        </button>
         <button type="button" class="btn btn-ghost btn-sm" @click="clearAll">清空（接收全员）</button>
       </div>
 
@@ -195,14 +257,47 @@ function onAvatarError(qq) {
         <div v-else-if="errorMsg" class="empty-state" style="padding: 36px 0;">
           ❌ 读取成员列表失败：{{ errorMsg }}
         </div>
-        <div v-else-if="!filteredMembers.length" class="empty-state" style="padding: 36px 16px;">
+        <div v-else-if="!filteredMembers.length" class="empty-state mp-empty-box">
           <div style="font-size: 28px; margin-bottom: 6px;">👥</div>
-          <div>
-            {{
-              members.length
-                ? "没有匹配该关键词的群友"
-                : "该群暂无已采集的发言记录，你可以先在上方手动添加 QQ 号或昵称"
-            }}
+          <div v-if="searchKw.trim()">
+            <div>
+              {{
+                qqRosterSynced
+                  ? `已同步的 QQ 群成员（共 ${qqMemberCount} 人）中未找到「${searchKw.trim()}」`
+                  : `本地已有发言记录中未找到「${searchKw.trim()}」（可能近期未发言或尚未补抓历史消息）`
+              }}
+            </div>
+            <div class="mp-empty-actions">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                @click="addKeywordDirectly"
+              >
+                ➕ 将「{{ searchKw.trim() }}」直接加入白名单
+              </button>
+              <button
+                v-if="!qqRosterSynced"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="syncing"
+                @click="syncFromQQ(false)"
+              >
+                {{ syncing ? "⏳ 同步中..." : "🔄 同步 QQ 完整群成员再找" }}
+              </button>
+            </div>
+          </div>
+          <div v-else>
+            <div>该群暂无已采集的发言记录，你可以手动添加 QQ 号或直接从 QQ 同步完整群成员</div>
+            <div class="mp-empty-actions">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="syncing"
+                @click="syncFromQQ(false)"
+              >
+                {{ syncing ? "⏳ 同步中..." : "🔄 同步 QQ 完整群成员" }}
+              </button>
+            </div>
           </div>
         </div>
         <label
@@ -238,16 +333,34 @@ function onAvatarError(qq) {
             />
           </div>
           <div class="mp-member-info">
-            <div class="mp-member-name">{{ m.sender_name }}</div>
+            <div class="mp-member-name">
+              <span>{{ m.sender_name }}</span>
+              <span v-if="m.role === 'owner'" class="mp-role-tag owner">群主</span>
+              <span v-else-if="m.role === 'admin'" class="mp-role-tag admin">管理员</span>
+            </div>
             <div class="mp-member-sub">
-              {{ m.sender_id ? `QQ: ${m.sender_id}` : "无 QQ 号（按昵称匹配）" }}
+              {{
+                m.sender_id
+                  ? m.nickname && m.card && m.nickname !== m.card
+                    ? `QQ: ${m.sender_id} · 昵称: ${m.nickname}`
+                    : `QQ: ${m.sender_id}`
+                  : "无 QQ 号（按昵称匹配）"
+              }}
             </div>
           </div>
           <div class="mp-member-stats">
-            <div><strong>{{ m.msg_count }}</strong> 条消息</div>
-            <div class="muted" style="font-size: 11px;">
-              最近 {{ formatTime(m.last_ts, store.activeTimeZone) }}
-            </div>
+            <template v-if="m.msg_count > 0">
+              <div><strong>{{ m.msg_count }}</strong> 条消息</div>
+              <div class="muted" style="font-size: 11px;">
+                最近 {{ formatTime(m.last_ts, store.activeTimeZone) }}
+              </div>
+            </template>
+            <template v-else>
+              <div class="muted">QQ 群名册</div>
+              <div class="muted" style="font-size: 11px;">
+                {{ m.last_ts > 0 ? `上次 ${formatTime(m.last_ts, store.activeTimeZone)}` : "本地暂无发言" }}
+              </div>
+            </template>
           </div>
         </label>
       </div>

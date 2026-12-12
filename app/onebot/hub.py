@@ -151,6 +151,64 @@ class OneBotHub:
     async def pull_all_whitelisted_history(self, task_id: Optional[str] = None) -> List[Dict[str, Any]]:
         return await self.puller.pull_all_whitelisted_history(task_id=task_id)
 
+    async def fetch_group_member_list(self, group_id: str, no_cache: bool = False) -> Dict[str, Any]:
+        """按需通过 OneBot 只读接口拉取 QQ 完整群成员名册（仅手动点击触发，不发送任何消息）。"""
+        gid = str(group_id).strip()
+        if not self.is_connected:
+            return {
+                "ok": False,
+                "error": "OneBot 协议端尚未连接，无法拉取 QQ 完整群成员（你仍可直接手动添加 QQ 号）",
+                "members": [],
+            }
+        if not gid.isdigit():
+            return {
+                "ok": False,
+                "error": "该群号不是纯数字 QQ 群号（如手动导入群），不支持从 QQ 拉取群成员",
+                "members": [],
+            }
+
+        resp = await self.call_action(
+            "get_group_member_list",
+            {"group_id": int(gid), "no_cache": bool(no_cache)},
+            timeout=20.0,
+        )
+        if not resp or resp.get("status") == "failed":
+            msg = str((resp or {}).get("message") or (resp or {}).get("wording") or "协议端未返回成员列表")
+            return {"ok": False, "error": f"拉取 QQ 群成员失败：{msg}", "members": []}
+
+        raw_list = resp.get("data")
+        if not isinstance(raw_list, list):
+            return {"ok": False, "error": "协议端返回的群成员数据格式异常", "members": []}
+
+        members: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("user_id") or "").strip()
+            if not uid or uid in seen_ids:
+                continue
+            seen_ids.add(uid)
+            card = str(item.get("card") or "").strip()
+            nickname = str(item.get("nickname") or "").strip()
+            display_name = card or nickname or uid
+            role = str(item.get("role") or "member").strip().lower()
+            try:
+                last_sent_time = int(item.get("last_sent_time") or 0)
+            except (TypeError, ValueError):
+                last_sent_time = 0
+            members.append(
+                {
+                    "sender_id": uid,
+                    "sender_name": display_name,
+                    "card": card,
+                    "nickname": nickname,
+                    "role": role,
+                    "last_sent_time": last_sent_time,
+                }
+            )
+        return {"ok": True, "members": members}
+
     # ---------- 事件分发 ----------
 
     async def handle_event(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
