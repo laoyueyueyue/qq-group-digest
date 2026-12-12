@@ -8,6 +8,8 @@ let sourceSortOrder = "asc"; // "asc" | "desc"
 let modalSortOrder = "asc"; // "asc" | "desc"
 let readerViewMode = "summary"; // "summary" | "source"
 let activePollTimer = null;
+let activePullTaskId = null;
+let activePullPollTimer = null;
 
 // ---------- 工具函数 ----------
 
@@ -385,6 +387,9 @@ async function loadDashboard() {
     sideOb.textContent = ob.connected ? "🟢 OneBot: 已连接" : "⚪ OneBot: 未连接";
     sideOb.className = `pill ${ob.connected ? "pill-safe" : "pill-muted"}`;
 
+    const pullAllBtn = document.getElementById("btn-pull-all");
+    if (pullAllBtn) pullAllBtn.classList.toggle("hidden", !ob.connected);
+
     const sideRo = document.getElementById("side-readonly-badge");
     sideRo.textContent = ob.safe_readonly_mode ? "🛡️ 大号只读保护: 开启" : "💬 私聊自动回复: 开启";
     sideRo.className = `pill ${ob.safe_readonly_mode ? "pill-safe" : "pill-warn"}`;
@@ -510,6 +515,8 @@ async function startSummary(groupId, overrideRange = null) {
 
 function showTaskBanner(taskId) {
   const banner = document.getElementById("task-banner");
+  const cancelBtn = document.getElementById("btn-cancel-pull");
+  if (cancelBtn) cancelBtn.classList.add("hidden");
   banner.classList.remove("hidden");
   if (activePollTimer) clearInterval(activePollTimer);
 
@@ -547,23 +554,140 @@ function showTaskBanner(taskId) {
   activePollTimer = setInterval(poll, 1200);
 }
 
-async function pullHistory(groupId) {
+async function startPullTask(endpoint, body, { onDone = null, showInModal = false } = {}) {
   try {
-    showToast("正在向 OneBot 协议端补抓离线历史消息...");
-    const res = await api("/api/onebot/pull-history", {
+    const res = await api(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ group_id: groupId }),
+      body: JSON.stringify(body || {}),
     });
-    if (res.ok) {
-      showToast(`补抓成功：拉取 ${res.fetched} 条，新增入库 ${res.inserted} 条`, "success");
-      loadDashboard();
-    } else {
+    if (!res.ok) {
       showToast(res.message || "补抓失败", "error");
+      return;
     }
+    if (!res.task_id) {
+      showToast(res.message || `补抓完成：新增 ${res.inserted || 0} 条`, "success");
+      await loadDashboard();
+      if (onDone) await onDone(res);
+      return;
+    }
+
+    activePullTaskId = res.task_id;
+    const banner = document.getElementById("task-banner");
+    const cancelBtn = document.getElementById("btn-cancel-pull");
+    const modalBanner = document.getElementById("modal-pull-banner");
+    const modalMsg = document.getElementById("modal-pull-msg");
+
+    banner.classList.remove("hidden");
+    if (cancelBtn) cancelBtn.classList.remove("hidden");
+    if (showInModal && modalBanner) {
+      modalBanner.classList.remove("hidden");
+      modalMsg.textContent = "正在启动分页补抓断层消息...";
+    }
+
+    if (activePullPollTimer) clearInterval(activePullPollTimer);
+    const poll = async () => {
+      try {
+        const t = await api(`/api/onebot/pull-tasks/${res.task_id}`);
+        const modeLabel = t.mode === "gap" ? "断层回填" : t.mode === "all" ? "全部群离线补抓" : "智能分页补抓";
+        document.getElementById("task-banner-title").textContent = `📥 正在${modeLabel}「${t.group_name}」`;
+        document.getElementById("task-banner-step").textContent = `第 ${t.pages || 0} 页 · 新增 ${t.inserted || 0} 条`;
+        document.getElementById("task-banner-msg").textContent = t.message || "";
+        const cap = Math.max(1, Number(t.max_count || 5000));
+        const pct = t.status === "done" ? 100 : Math.min(94, Math.max(10, Math.round(((t.fetched || 0) / cap) * 100)));
+        document.getElementById("task-progress-fill").style.width = `${pct}%`;
+
+        if (showInModal && modalMsg) {
+          modalMsg.textContent = `📥 ${t.message || "正在补抓..."}`;
+        }
+
+        if (t.status === "done") {
+          clearInterval(activePullPollTimer);
+          activePullPollTimer = null;
+          activePullTaskId = null;
+          if (cancelBtn) cancelBtn.classList.add("hidden");
+          if (modalBanner) modalBanner.classList.add("hidden");
+          showToast(t.message || `补抓完成：新增 ${t.inserted} 条`, "success");
+          await loadDashboard();
+          if (onDone) await onDone(t);
+          setTimeout(() => {
+            if (!activePullTaskId) banner.classList.add("hidden");
+          }, 4000);
+        } else if (t.status === "failed") {
+          clearInterval(activePullPollTimer);
+          activePullPollTimer = null;
+          activePullTaskId = null;
+          if (cancelBtn) cancelBtn.classList.add("hidden");
+          if (modalBanner) modalBanner.classList.add("hidden");
+          showToast(`补抓失败: ${t.error || t.message}`, "error");
+        }
+      } catch (err) {
+        clearInterval(activePullPollTimer);
+        activePullPollTimer = null;
+        activePullTaskId = null;
+        if (cancelBtn) cancelBtn.classList.add("hidden");
+        if (modalBanner) modalBanner.classList.add("hidden");
+        showToast(`查询补抓进度失败: ${err.message}`, "error");
+      }
+    };
+    poll();
+    activePullPollTimer = setInterval(poll, 1000);
   } catch (err) {
-    showToast(`补抓失败: ${err.message}`, "error");
+    showToast(`触发补抓失败: ${err.message}`, "error");
   }
+}
+
+async function cancelActivePullTask() {
+  if (!activePullTaskId) return;
+  try {
+    await api(`/api/onebot/pull-tasks/${activePullTaskId}/cancel`, { method: "POST" });
+    showToast("已发送停止指令，当前页完成后将保存全部已抓取消息", "info");
+  } catch (err) {
+    showToast(`停止失败: ${err.message}`, "error");
+  }
+}
+
+async function pullHistory(groupId) {
+  await startPullTask("/api/onebot/pull-history", {
+    group_id: groupId,
+    stop_on_overlap: true,
+    async_mode: true,
+  });
+}
+
+async function pullGapFromTimeline(groupId, anchorMessageId, gapStartTs, gapEndTs, sourceContext = "modal") {
+  const minutes = Math.max(1, Math.round((gapEndTs - gapStartTs) / 60));
+  showToast(`开始回填约 ${minutes} 分钟断层（温和节流分页，最多 5000 条）...`, "info");
+  await startPullTask(
+    "/api/onebot/pull-history",
+    {
+      group_id: groupId,
+      anchor_message_id: anchorMessageId || null,
+      target_start_ts: gapStartTs,
+      target_end_ts: gapEndTs,
+      stop_on_overlap: false,
+      async_mode: true,
+    },
+    {
+      showInModal: sourceContext === "modal",
+      onDone: async (task) => {
+        if (sourceContext === "modal" && currentModalGroup && currentModalGroup.groupId === groupId) {
+          // 若新增了很多消息，自动拉大预览上限以便立刻看到补回的断层
+          const limitSel = document.getElementById("modal-msg-limit");
+          if ((task.inserted || 0) > 150 && Number(limitSel.value) < 1000) {
+            limitSel.value = "1000";
+          }
+          await previewGroupMessages(
+            currentModalGroup.groupId,
+            currentModalGroup.groupName,
+            document.getElementById("modal-include-all").checked
+          );
+        } else if (sourceContext === "archive" && currentArchive) {
+          await ensureAndRenderSource(true);
+        }
+      },
+    }
+  );
 }
 
 function isClientNoiseFallback(m) {
@@ -585,7 +709,7 @@ function buildSenderCounts(items) {
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 }
 
-function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, senderClickFn, sortOrder = "asc", idPrefix = "src" }) {
+function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, senderClickFn, sortOrder = "asc", idPrefix = "src", groupId = "", gapContext = "" }) {
   const filtered = (items || []).filter((m) => {
     if (hideNoise && isClientNoiseFallback(m)) return false;
     if (senderFilter && m.sender_name !== senderFilter) return false;
@@ -631,7 +755,11 @@ function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, sender
 
   const blocks = [];
   let prevTs = 0;
+  let prevMsg = null;
   let currentGroup = null;
+  const canFillGap = Boolean(
+    groupId && /^\d+$/.test(String(groupId)) && currentDashboard && currentDashboard.onebot && currentDashboard.onebot.connected
+  );
 
   for (const m of ordered) {
     const gap = prevTs ? Math.abs(m.timestamp - prevTs) : 999999;
@@ -643,7 +771,14 @@ function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, sender
       const label = prevTs
         ? `${formatTime(m.timestamp)} · 间隔 ${Math.round(gap / 60)} 分钟`
         : `${formatTime(m.timestamp)} · ${sortOrder === "desc" ? "最新消息" : "讨论开始"}`;
-      blocks.push({ kind: "divider", label });
+      let gapFill = null;
+      if (canFillGap && prevMsg && gap >= 1800) {
+        const gapStartTs = Math.min(prevMsg.timestamp, m.timestamp);
+        const gapEndTs = Math.max(prevMsg.timestamp, m.timestamp);
+        const anchorMsgId = m.timestamp >= prevMsg.timestamp ? (m.message_id || "") : (prevMsg.message_id || "");
+        gapFill = { groupId: String(groupId), anchorMsgId: String(anchorMsgId), gapStartTs, gapEndTs, gapContext };
+      }
+      blocks.push({ kind: "divider", label, gapFill });
     }
 
     const canMerge =
@@ -666,6 +801,7 @@ function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, sender
       };
     }
     prevTs = m.timestamp;
+    prevMsg = m;
   }
   if (currentGroup) blocks.push({ kind: "group", data: currentGroup });
 
@@ -673,7 +809,12 @@ function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, sender
 
   const html = blocks.map((blk) => {
     if (blk.kind === "divider") {
-      return `<div class="chat-time-divider"><span class="chat-time-pill">${escapeHtml(blk.label)}</span></div>`;
+      let gapBtnHtml = "";
+      if (blk.gapFill) {
+        const gf = blk.gapFill;
+        gapBtnHtml = `<button type="button" class="gap-fill-btn" onclick="pullGapFromTimeline('${escapeJsArg(gf.groupId)}', '${escapeJsArg(gf.anchorMsgId)}', ${gf.gapStartTs}, ${gf.gapEndTs}, '${escapeJsArg(gf.gapContext)}')" title="从该断层处向前分页补抓离线期间漏掉的消息（最多 5000 条）">📥 补抓此断层</button>`;
+      }
+      return `<div class="chat-time-divider"><span class="chat-time-pill">${escapeHtml(blk.label)}</span>${gapBtnHtml}</div>`;
     }
     const g = blk.data;
     const pal = getAvatarStyle(g.sender_name);
@@ -833,6 +974,8 @@ function renderModalTimeline() {
     senderClickFn: "filterModalBySender",
     sortOrder: modalSortOrder,
     idPrefix: "mdl",
+    groupId: currentModalGroup.groupId,
+    gapContext: "modal",
   });
   statEl.textContent = `显示 ${rendered.count} / ${items.length} 条`;
   body.innerHTML = rendered.html;
@@ -897,6 +1040,9 @@ document.getElementById("btn-cleanup-now").addEventListener("click", async () =>
 });
 
 document.getElementById("btn-refresh-dashboard").addEventListener("click", loadDashboard);
+document.getElementById("btn-pull-all").addEventListener("click", () => {
+  startPullTask("/api/onebot/pull-all", {});
+});
 
 document.getElementById("btn-backup-mark-done").addEventListener("click", async () => {
   try {
@@ -1182,6 +1328,8 @@ function renderSourceTimeline() {
     senderClickFn: "filterBySender",
     sortOrder: sourceSortOrder,
     idPrefix: "src",
+    groupId: data.group_id || "",
+    gapContext: "archive",
   });
   statEl.textContent = `显示 ${rendered.count} / ${data.actual_count} 条`;
   timeline.innerHTML = rendered.html;
@@ -1371,6 +1519,8 @@ async function loadSettings() {
     document.getElementById("cfg-ob-token").value = cfg.onebot.access_token;
     document.getElementById("cfg-ob-admins").value = (cfg.onebot.admin_qqs || []).join(",");
     document.getElementById("cfg-ob-pull-count").value = cfg.onebot.pull_history_count;
+    document.getElementById("cfg-ob-pull-max").value = cfg.onebot.pull_max_count ?? 5000;
+    document.getElementById("cfg-ob-pull-delay").value = cfg.onebot.pull_page_delay_sec ?? 1.2;
     document.getElementById("cfg-ob-auto-pull").checked = cfg.onebot.auto_pull_history_on_connect;
 
     document.getElementById("cfg-sched-retention").value = cfg.schedule.retention_days;
@@ -1765,6 +1915,8 @@ document.getElementById("btn-save-config").addEventListener("click", async () =>
       access_token: document.getElementById("cfg-ob-token").value.trim(),
       admin_qqs: adminList,
       pull_history_count: Number(document.getElementById("cfg-ob-pull-count").value) || 80,
+      pull_max_count: Number(document.getElementById("cfg-ob-pull-max").value) || 5000,
+      pull_page_delay_sec: Number(document.getElementById("cfg-ob-pull-delay").value) || 1.2,
       auto_pull_history_on_connect: document.getElementById("cfg-ob-auto-pull").checked,
     },
     schedule: {

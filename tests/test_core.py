@@ -592,3 +592,111 @@ def test_llm_sse_streaming_and_timeout_error_formatting(tmp_path: Path, monkeypa
     assert res.content == "## 📊 今日概览\n流式总结成功。"
     assert res.total_tokens == 150
     assert res.model == "codex/gpt-6.3-astra"
+
+
+def test_onebot_paginated_catchup_and_gap_backfill(tmp_path: Path, monkeypatch):
+    cfg_mgr = ConfigManager(tmp_path / "pull_cfg.json")
+    gid = "962918336"
+    cfg = AppConfig(whitelist_groups=[WhitelistGroup(group_id=gid, name="大群测试", enabled=True)])
+    cfg.onebot.pull_history_count = 20
+    cfg.onebot.pull_max_count = 5000
+    cfg.onebot.pull_page_delay_sec = 0.5
+    cfg_mgr.save(cfg)
+
+    db = Database(tmp_path / "pull.db")
+    llm = LLMClient(db)
+    svc = DigestService(cfg_mgr, db, llm)
+    hub = OneBotHub(cfg_mgr, db, svc)
+    hub._forward_ws = object()  # 模拟已连接状态
+
+    # 避免测试等待 sleep
+    async def fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr("app.onebot.asyncio.sleep", fast_sleep)
+
+    # 构造 60 条历史消息（seq 101..160，时间间隔 60s）
+    base_ts = int(time.time()) - 7200
+    all_remote = [
+        {
+            "message_id": 10000 + i,
+            "message_seq": 100 + i,
+            "user_id": 50000 + (i % 5),
+            "time": base_ts + i * 60,
+            "sender": {"nickname": f"群友{i % 5}"},
+            "message": [{"type": "text", "data": {"text": f"历史消息 #{i}"}}],
+        }
+        for i in range(1, 61)
+    ]
+
+    # 预先写入 seq 101..120（旧记录）以及 seq 156..160（刚上线收到的 5 条实时消息）
+    # 中间 seq 121..155 是关机漏掉的断层！
+    for m in all_remote[:20] + all_remote[55:]:
+        db.save_message(
+            gid,
+            str(m["message_id"]),
+            str(m["user_id"]),
+            m["sender"]["nickname"],
+            m["message"][0]["data"]["text"],
+            m["time"],
+        )
+
+    async def fake_call_action(action, params, timeout=15.0):
+        if action == "get_msg":
+            mid = int(params["message_id"])
+            for m in all_remote:
+                if m["message_id"] == mid:
+                    return {"status": "ok", "data": m}
+            return {"status": "failed"}
+        if action == "get_group_msg_history":
+            cnt = int(params.get("count", 20))
+            seq = params.get("message_seq")
+            if seq is None:
+                # 返回最新 cnt 条
+                chunk = all_remote[-cnt:]
+            else:
+                seq_int = int(seq)
+                # 模拟协议端包含边界消息的向前翻页
+                older = [m for m in all_remote if m["message_seq"] <= seq_int]
+                chunk = older[-cnt:]
+            return {"status": "ok", "data": {"messages": chunk}}
+        return None
+
+    monkeypatch.setattr(hub, "call_action", fake_call_action)
+
+    # 场景 1：智能分页续抓（从最新往前翻，跨过刚收到的 5 条，直到撞上 seq 101..120 整页重叠自动停止）
+    res_catchup = asyncio.run(hub.pull_group_history(gid, count=20, max_count=5000, stop_on_overlap=True))
+    assert res_catchup["ok"] is True
+    assert res_catchup["inserted"] == 35  # 精准补齐 seq 121..155
+    assert res_catchup["stop_reason"] == "overlapped_existing"
+    assert len(db.get_recent_messages(gid, limit=100)) == 60
+
+    # 场景 2：精准断层回填（清掉中间 seq 121..145，锚定 seq 146 的 message_id，目标回到 seq 120 时间戳）
+    db2 = Database(tmp_path / "gap.db")
+    hub.db = db2
+    for m in all_remote[:20] + all_remote[45:]:
+        db2.save_message(
+            gid,
+            str(m["message_id"]),
+            str(m["user_id"]),
+            m["sender"]["nickname"],
+            m["message"][0]["data"]["text"],
+            m["time"],
+        )
+    anchor_mid = str(all_remote[45]["message_id"])  # seq 146
+    gap_start_ts = all_remote[19]["time"]  # seq 120
+
+    res_gap = asyncio.run(
+        hub.pull_group_history(
+            gid,
+            count=20,
+            max_count=5000,
+            anchor_message_id=anchor_mid,
+            target_start_ts=gap_start_ts,
+            stop_on_overlap=False,
+        )
+    )
+    assert res_gap["ok"] is True
+    assert res_gap["inserted"] == 25  # 精准回填 seq 121..145
+    assert res_gap["stop_reason"] == "reached_target_start"
+    assert len(db2.get_recent_messages(gid, limit=100)) == 60

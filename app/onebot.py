@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import uuid
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import websockets
@@ -36,6 +37,8 @@ class OneBotHub:
         self._forward_ws: Optional[Any] = None
         self._forward_task: Optional[asyncio.Task] = None
         self._pending_actions: Dict[str, asyncio.Future] = {}
+        self.pull_tasks: Dict[str, Dict[str, Any]] = {}
+        self._pull_cancel_flags: Dict[str, bool] = {}
 
         self.bot_self_id: str = ""
         self.connected_mode: str = ""
@@ -203,58 +206,343 @@ class OneBotHub:
         )
         return bool(resp and resp.get("status") == "ok")
 
-    # ---------- 离线消息补抓 ----------
+    # ---------- 离线消息智能分页补抓与断层回填 ----------
 
-    async def pull_group_history(self, group_id: str, count: Optional[int] = None) -> Dict[str, Any]:
+    @staticmethod
+    def _to_int_or_str(val: Any) -> Any:
+        s = str(val).strip()
+        if s and (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+            return int(s)
+        return s
+
+    @staticmethod
+    def _fmt_short_ts(ts: int) -> str:
+        if not ts:
+            return "--"
+        return datetime.fromtimestamp(int(ts)).strftime("%m-%d %H:%M")
+
+    def create_pull_task(self, group_id: str, group_name: str, mode: str = "catchup") -> str:
+        task_id = f"pull_{uuid.uuid4().hex[:10]}"
+        self.pull_tasks[task_id] = {
+            "task_id": task_id,
+            "group_id": str(group_id),
+            "group_name": group_name,
+            "mode": mode,
+            "status": "running",
+            "pages": 0,
+            "fetched": 0,
+            "inserted": 0,
+            "skipped_duplicate": 0,
+            "max_count": int(self.cfg_mgr.config.onebot.pull_max_count or 5000),
+            "earliest_ts": 0,
+            "message": f"正在准备补抓「{group_name}」离线消息...",
+            "result": None,
+            "error": None,
+            "created_at": int(time.time()),
+        }
+        self._pull_cancel_flags[task_id] = False
+        return task_id
+
+    def cancel_pull_task(self, task_id: str) -> bool:
+        if task_id not in self.pull_tasks:
+            return False
+        self._pull_cancel_flags[task_id] = True
+        t = self.pull_tasks[task_id]
+        if t["status"] == "running":
+            t["message"] = "正在安全停止补抓（已抓取到的消息均已保存）..."
+        return True
+
+    def _update_pull_task(self, task_id: Optional[str], **kwargs: Any) -> None:
+        if not task_id or task_id not in self.pull_tasks:
+            return
+        self.pull_tasks[task_id].update(kwargs)
+
+    async def _resolve_anchor_cursors(self, anchor_message_id: Optional[str]) -> tuple[Any, Any]:
+        """将断层锚点 message_id 解析为 (首选 message_seq, 备用 message_id)。"""
+        if not anchor_message_id:
+            return None, None
+        raw_val = self._to_int_or_str(anchor_message_id)
+        resp = await self.call_action("get_msg", {"message_id": raw_val}, timeout=8.0)
+        if resp and resp.get("status") == "ok":
+            data = resp.get("data") or {}
+            seq = data.get("message_seq")
+            if seq is not None and str(seq).strip() not in ("", "0"):
+                seq_val = self._to_int_or_str(seq)
+                alt = raw_val if str(raw_val) != str(seq_val) else None
+                return seq_val, alt
+        return raw_val, None
+
+    async def pull_group_history(
+        self,
+        group_id: str,
+        count: Optional[int] = None,
+        max_count: Optional[int] = None,
+        anchor_message_id: Optional[str] = None,
+        target_start_ts: Optional[int] = None,
+        target_end_ts: Optional[int] = None,
+        stop_on_overlap: bool = True,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        智能分页补抓离线消息 / 断层精准回填：
+        - 按 message_seq 自动向前翻页，每页温和节流保护大号
+        - 最高支持补抓 5000 条
+        - 普通补抓（stop_on_overlap=True）：遇到整页均已存在数据库时自动停止
+        - 断层回填（提供 anchor_message_id / target_start_ts）：从断层后锚点向前翻页，直到覆盖 target_start_ts
+        """
         if not self.is_connected:
-            return {"ok": False, "message": "OneBot 尚未连接，无法补抓离线消息", "inserted": 0}
+            res = {"ok": False, "message": "OneBot 尚未连接，无法补抓离线消息", "inserted": 0}
+            self._update_pull_task(task_id, status="failed", error=res["message"], message=res["message"], result=res)
+            return res
 
-        n = count or self.cfg_mgr.config.onebot.pull_history_count
+        ob_cfg = self.cfg_mgr.config.onebot
+        page_size = min(200, max(20, int(count or ob_cfg.pull_history_count or 80)))
+        cap = min(5000, max(page_size, int(max_count or ob_cfg.pull_max_count or 5000)))
+        delay_sec = max(0.5, float(ob_cfg.pull_page_delay_sec or 1.2))
         gid_val: Any = int(group_id) if str(group_id).isdigit() else str(group_id)
-        resp = await self.call_action(
-            "get_group_msg_history",
-            {"group_id": gid_val, "count": int(n)},
-            timeout=20.0,
-        )
-        if not resp or resp.get("status") != "ok":
-            return {"ok": False, "message": f"协议端返回失败: {resp}", "inserted": 0}
 
-        raw_msgs = (resp.get("data") or {}).get("messages") or []
-        parsed_list: List[Dict[str, Any]] = []
+        self._update_pull_task(task_id, max_count=cap)
+
+        next_cursor: Any = None
+        alt_cursor: Any = None
+        if anchor_message_id:
+            self._update_pull_task(task_id, message="正在定位断层锚点消息，准备向前翻页回填...")
+            next_cursor, alt_cursor = await self._resolve_anchor_cursors(anchor_message_id)
+
+        seen_ids: set[str] = set()
         batch_by_id: Dict[str, Dict[str, Any]] = {}
+        used_cursors: set[str] = set()
 
         def _lookup(gid: str, mid: str) -> Optional[Dict[str, Any]]:
             return batch_by_id.get(str(mid)) or self.db.get_message_by_id(gid, mid)
 
-        for m in raw_msgs:
-            # 补全群消息事件结构便于统一解析
-            event_like = dict(m)
-            event_like.setdefault("post_type", "message")
-            event_like.setdefault("message_type", "group")
-            event_like.setdefault("group_id", group_id)
-            parsed = parse_onebot_group_event(event_like, lookup_message=_lookup)
-            if parsed:
-                parsed["source"] = "onebot_history"
-                parsed_list.append(parsed)
-                batch_by_id[str(parsed["message_id"])] = parsed
+        pages = 0
+        total_fetched = 0
+        total_inserted = 0
+        total_skipped = 0
+        earliest_ts = 0
+        latest_ts = 0
+        stop_reason = "reached_cap"
 
-        inserted, skipped = self.db.save_messages_bulk(parsed_list)
-        return {
-            "ok": True,
-            "group_id": str(group_id),
-            "fetched": len(raw_msgs),
-            "inserted": inserted,
-            "skipped_duplicate": skipped,
-        }
+        try:
+            while total_fetched < cap:
+                if task_id and self._pull_cancel_flags.get(task_id):
+                    stop_reason = "cancelled"
+                    break
 
-    async def pull_all_whitelisted_history(self) -> List[Dict[str, Any]]:
-        results = []
-        for g in self.cfg_mgr.config.whitelist_groups:
-            if g.enabled and g.group_id.isdigit():
-                res = await self.pull_group_history(g.group_id)
-                results.append(res)
-                # 温和节流，避免短时间连发请求触发风控
-                await asyncio.sleep(1.5)
+                req_count = min(page_size, cap - total_fetched)
+                params: Dict[str, Any] = {"group_id": gid_val, "count": int(req_count)}
+                if next_cursor is not None:
+                    params["message_seq"] = next_cursor
+                    used_cursors.add(str(next_cursor))
+
+                resp = await self.call_action("get_group_msg_history", params, timeout=25.0)
+                if not resp or resp.get("status") != "ok":
+                    # 首次传入锚点失败时尝试备用游标或降级从最新向前翻页
+                    if pages == 0 and alt_cursor is not None:
+                        next_cursor, alt_cursor = alt_cursor, None
+                        continue
+                    if pages == 0 and next_cursor is not None:
+                        next_cursor = None
+                        continue
+                    if pages == 0:
+                        err_msg = f"协议端返回失败: {resp}"
+                        res = {"ok": False, "message": err_msg, "inserted": 0}
+                        self._update_pull_task(task_id, status="failed", error=err_msg, message=err_msg, result=res)
+                        return res
+                    stop_reason = "api_error"
+                    break
+
+                raw_msgs = (resp.get("data") or {}).get("messages") or []
+                if not raw_msgs:
+                    stop_reason = "no_more_history"
+                    break
+
+                # 按时间升序排列，确保同页内引用回复能即时解析
+                raw_sorted = sorted(
+                    raw_msgs,
+                    key=lambda m: (
+                        int(m.get("time") or 0),
+                        int(m.get("message_seq") or 0) if str(m.get("message_seq") or "").lstrip("-").isdigit() else 0,
+                    ),
+                )
+
+                unseen_raw: List[Dict[str, Any]] = []
+                for m in raw_sorted:
+                    mid_str = str(m.get("message_id") or "").strip()
+                    if not mid_str:
+                        mid_str = f"raw_{m.get('time')}_{m.get('user_id')}_{len(seen_ids)}"
+                    if mid_str not in seen_ids:
+                        seen_ids.add(mid_str)
+                        unseen_raw.append(m)
+
+                if not unseen_raw:
+                    # 协议端翻页返回完全重复页：若还有备用游标则切换重试一次，否则说明已到历史尽头
+                    if alt_cursor is not None and str(alt_cursor) not in used_cursors:
+                        next_cursor, alt_cursor = alt_cursor, None
+                        continue
+                    stop_reason = "reached_history_end"
+                    break
+
+                parsed_page: List[Dict[str, Any]] = []
+                page_min_ts = 0
+                page_max_ts = 0
+                for m in unseen_raw:
+                    event_like = dict(m)
+                    event_like.setdefault("post_type", "message")
+                    event_like.setdefault("message_type", "group")
+                    event_like.setdefault("group_id", group_id)
+                    parsed = parse_onebot_group_event(event_like, lookup_message=_lookup)
+                    if parsed:
+                        parsed["source"] = "onebot_history"
+                        parsed_page.append(parsed)
+                        batch_by_id[str(parsed["message_id"])] = parsed
+                        ts_val = int(parsed["timestamp"] or 0)
+                        if ts_val > 0:
+                            page_min_ts = ts_val if page_min_ts == 0 else min(page_min_ts, ts_val)
+                            page_max_ts = max(page_max_ts, ts_val)
+
+                inserted, skipped = self.db.save_messages_bulk(parsed_page)
+                pages += 1
+                total_fetched += len(unseen_raw)
+                total_inserted += inserted
+                total_skipped += skipped
+                if page_min_ts > 0:
+                    earliest_ts = page_min_ts if earliest_ts == 0 else min(earliest_ts, page_min_ts)
+                if page_max_ts > 0:
+                    latest_ts = max(latest_ts, page_max_ts)
+
+                self._update_pull_task(
+                    task_id,
+                    pages=pages,
+                    fetched=total_fetched,
+                    inserted=total_inserted,
+                    skipped_duplicate=total_skipped,
+                    earliest_ts=earliest_ts,
+                    message=(
+                        f"第 {pages} 页 · 已拉取 {total_fetched}/{cap} 条 · 新增入库 {total_inserted} 条 · "
+                        f"已回溯至 {self._fmt_short_ts(earliest_ts)}"
+                    ),
+                )
+
+                # 停止条件 1：断层回填已覆盖到目标起点时间
+                if target_start_ts and page_min_ts > 0 and page_min_ts <= int(target_start_ts):
+                    stop_reason = "reached_target_start"
+                    break
+
+                # 停止条件 2：普通续抓模式，整页均已在数据库中，说明离线断层已接上
+                if stop_on_overlap and not target_start_ts and len(parsed_page) > 0 and inserted == 0:
+                    stop_reason = "overlapped_existing"
+                    break
+
+                # 计算下一页向前翻页的游标（取本页最早一条消息）
+                oldest = raw_sorted[0]
+                cand_seq = oldest.get("message_seq")
+                cand_mid = oldest.get("message_id")
+                primary_next = None
+                backup_next = None
+
+                if cand_seq is not None and str(cand_seq).strip() not in ("", "0"):
+                    primary_next = self._to_int_or_str(cand_seq)
+                if cand_mid is not None and str(cand_mid).strip() not in ("", "0"):
+                    mid_norm = self._to_int_or_str(cand_mid)
+                    if primary_next is None:
+                        primary_next = mid_norm
+                    elif str(mid_norm) != str(primary_next):
+                        backup_next = mid_norm
+
+                if primary_next is None or (str(primary_next) in used_cursors and (backup_next is None or str(backup_next) in used_cursors)):
+                    stop_reason = "reached_history_end"
+                    break
+
+                if str(primary_next) in used_cursors and backup_next is not None:
+                    next_cursor = backup_next
+                    alt_cursor = None
+                else:
+                    next_cursor = primary_next
+                    alt_cursor = backup_next
+
+                if total_fetched < cap:
+                    await asyncio.sleep(delay_sec)
+
+            reason_labels = {
+                "overlapped_existing": "已与本地已有记录无缝衔接",
+                "reached_target_start": "已完整覆盖断层起始时间",
+                "reached_history_end": "已到达协议端可提供的最早记录",
+                "no_more_history": "协议端无更多历史记录",
+                "reached_cap": f"已达到单次上限 {cap} 条",
+                "cancelled": "已手动停止（此前抓取的消息已保存）",
+                "api_error": "后续翻页接口返回异常，已保留前序结果",
+            }
+            reason_text = reason_labels.get(stop_reason, stop_reason)
+            summary_msg = (
+                f"补抓完成（共 {pages} 页）：拉取 {total_fetched} 条，新增入库 {total_inserted} 条"
+                f"（跳过重复 {total_skipped} 条）· {reason_text}"
+            )
+            result = {
+                "ok": True,
+                "group_id": str(group_id),
+                "pages": pages,
+                "fetched": total_fetched,
+                "inserted": total_inserted,
+                "skipped_duplicate": total_skipped,
+                "earliest_ts": earliest_ts,
+                "latest_ts": latest_ts,
+                "stop_reason": stop_reason,
+                "message": summary_msg,
+            }
+            self._update_pull_task(
+                task_id,
+                status="done",
+                pages=pages,
+                fetched=total_fetched,
+                inserted=total_inserted,
+                skipped_duplicate=total_skipped,
+                earliest_ts=earliest_ts,
+                message=summary_msg,
+                result=result,
+            )
+            return result
+        except Exception as exc:
+            logger.exception("分页补抓离线消息失败: %s", exc)
+            err_msg = f"补抓异常: {exc}"
+            res = {"ok": False, "message": err_msg, "inserted": total_inserted, "fetched": total_fetched}
+            self._update_pull_task(task_id, status="failed", error=err_msg, message=err_msg, result=res)
+            return res
+        finally:
+            if task_id:
+                self._pull_cancel_flags.pop(task_id, None)
+
+    async def pull_all_whitelisted_history(self, task_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        targets = [g for g in self.cfg_mgr.config.whitelist_groups if g.enabled and g.group_id.isdigit()]
+        results: List[Dict[str, Any]] = []
+        total_inserted = 0
+        total_fetched = 0
+        for idx, g in enumerate(targets, start=1):
+            if task_id and self._pull_cancel_flags.get(task_id):
+                break
+            self._update_pull_task(
+                task_id,
+                message=f"[{idx}/{len(targets)}] 正在补抓「{g.name}」离线消息...",
+            )
+            res = await self.pull_group_history(g.group_id, stop_on_overlap=True)
+            results.append(res)
+            total_inserted += int(res.get("inserted") or 0)
+            total_fetched += int(res.get("fetched") or 0)
+            if idx < len(targets):
+                await asyncio.sleep(2.0)
+
+        done_msg = f"全部群补抓完成（共 {len(results)} 个群）：累计拉取 {total_fetched} 条，新增入库 {total_inserted} 条"
+        self._update_pull_task(
+            task_id,
+            status="done",
+            fetched=total_fetched,
+            inserted=total_inserted,
+            message=done_msg,
+            result={"ok": True, "groups": results, "fetched": total_fetched, "inserted": total_inserted, "message": done_msg},
+        )
+        if task_id:
+            self._pull_cancel_flags.pop(task_id, None)
         return results
 
     # ---------- 事件分发 ----------

@@ -40,6 +40,7 @@
             <p class="muted">采集阶段 0 Token 消耗，按需触发 DeepSeek 分段总结并永久存档为 Markdown。</p>
           </div>
           <div class="header-actions">
+            <button id="btn-pull-all" type="button" class="btn btn-secondary hidden" title="对全部监听群分页补抓关机离线期间漏掉的消息">📥 补抓全部离线</button>
             <a href="/api/backup/export?include_raw=true" class="btn btn-secondary" download>📦 打包备份 (.zip)</a>
             <button id="btn-cleanup-now" class="btn btn-ghost">🧹 清理过期记录</button>
             <button id="btn-refresh-dashboard" class="btn btn-ghost">🔄 刷新</button>
@@ -85,7 +86,10 @@
         <div id="task-banner" class="task-banner hidden">
           <div class="task-banner-top">
             <strong id="task-banner-title">正在生成总结...</strong>
-            <span id="task-banner-step" class="muted">准备中</span>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span id="task-banner-step" class="muted">准备中</span>
+              <button id="btn-cancel-pull" type="button" class="btn btn-danger btn-sm hidden" onclick="cancelActivePullTask()">⏹️ 停止补抓</button>
+            </div>
           </div>
           <div class="progress-bar"><div id="task-progress-fill" class="progress-fill"></div></div>
           <div id="task-banner-msg" class="task-banner-msg"></div>
@@ -374,14 +378,22 @@
               <label>管理员 QQ 号（多个用英文逗号隔开，仅允许这些人私聊发指令）</label>
               <input id="cfg-ob-admins" type="text" placeholder="例如：12345678,87654321" />
             </div>
-            <div class="field" style="max-width: 220px;">
-              <label>离线补抓单次条数</label>
-              <input id="cfg-ob-pull-count" type="number" min="10" max="500" />
+            <div class="field" style="max-width: 155px;">
+              <label>分页每页条数</label>
+              <input id="cfg-ob-pull-count" type="number" min="20" max="200" />
+            </div>
+            <div class="field" style="max-width: 175px;">
+              <label>单次补抓上限（条）</label>
+              <input id="cfg-ob-pull-max" type="number" min="80" max="5000" />
+            </div>
+            <div class="field" style="max-width: 155px;">
+              <label>每页节流间隔（秒）</label>
+              <input id="cfg-ob-pull-delay" type="number" step="0.1" min="0.5" max="10" />
             </div>
           </div>
           <label class="checkbox-label">
             <input id="cfg-ob-auto-pull" type="checkbox" />
-            <span>连接上 NapCatQQ 时自动补抓一次离线群消息（大号保守起见建议手动点补抓）</span>
+            <span>连接上 LLBot / NapCatQQ 时自动分页补抓离线消息（温和节流，撞上已有记录自动停止）</span>
           </label>
         </div>
 
@@ -486,6 +498,10 @@
         </label>
         <span id="modal-match-stat" class="muted small"></span>
         <div id="modal-hour-bar" class="hour-jump-bar hidden"></div>
+      </div>
+      <div id="modal-pull-banner" class="modal-pull-banner hidden">
+        <span id="modal-pull-msg">正在补抓断层消息...</span>
+        <button type="button" class="btn btn-danger btn-sm" onclick="cancelActivePullTask()">⏹️ 停止</button>
       </div>
       <div id="modal-messages-body" class="modal-body modal-timeline-body"></div>
     </div>
