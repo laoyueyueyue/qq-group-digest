@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from app.config import DB_PATH
+from app.tz import DEFAULT_TIMEZONE, now_in_tz
 
 
 class Database:
@@ -368,10 +369,13 @@ class Database:
             return int(row[0]) if row else 0
 
     def get_group_stats(
-        self, group_id: str, allowed_senders: Optional[List[str]] = None
+        self,
+        group_id: str,
+        allowed_senders: Optional[List[str]] = None,
+        tz_name: Optional[str] = DEFAULT_TIMEZONE,
     ) -> Dict[str, Any]:
-        now = datetime.now()
-        today_start = int(datetime(now.year, now.month, now.day).timestamp())
+        now = now_in_tz(tz_name)
+        today_start = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
         cursor = self.get_last_summary_ts(group_id)
         sender_sql, sender_params = self._sender_filter_clause(allowed_senders)
         extra_where = f" AND {sender_sql}" if sender_sql else ""
@@ -401,6 +405,16 @@ class Database:
                 "SELECT COUNT(*) FROM summaries WHERE group_id = ?",
                 (str(group_id),),
             ).fetchone()[0]
+            latest_arc = conn.execute(
+                """
+                SELECT id, summary_date, range_mode, created_at
+                FROM summaries
+                WHERE group_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (str(group_id),),
+            ).fetchone()
         return {
             "group_id": str(group_id),
             "total_messages_7d": total,
@@ -411,6 +425,9 @@ class Database:
             "last_message_ts": last_msg_ts,
             "last_summary_ts": cursor,
             "archive_count": archive_cnt,
+            "latest_summary_id": int(latest_arc["id"]) if latest_arc else None,
+            "latest_summary_date": str(latest_arc["summary_date"]) if latest_arc else "",
+            "latest_summary_mode": str(latest_arc["range_mode"]) if latest_arc else "",
         }
 
     def get_group_members(self, group_id: str, limit: int = 300) -> List[Dict[str, Any]]:
@@ -490,6 +507,23 @@ class Database:
                 ORDER BY created_at DESC, id DESC
                 """,
                 (str(group_id), summary_date, range_mode),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def find_overlapping_summaries(
+        self, group_id: str, start_ts: int, end_ts: int
+    ) -> List[Dict[str, Any]]:
+        """查找该群与 [start_ts, end_ts] 时间区间有交集的已有归档，用于防重复总结提醒。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, group_id, group_name, summary_date, range_mode,
+                       start_ts, end_ts, message_count, total_tokens, created_at
+                FROM summaries
+                WHERE group_id = ? AND start_ts <= ? AND end_ts >= ?
+                ORDER BY start_ts ASC, id DESC
+                """,
+                (str(group_id), int(end_ts), int(start_ts)),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -663,9 +697,9 @@ class Database:
                 ),
             )
 
-    def get_token_stats(self) -> Dict[str, Any]:
-        now = datetime.now()
-        today_start = int(datetime(now.year, now.month, now.day).timestamp())
+    def get_token_stats(self, tz_name: Optional[str] = DEFAULT_TIMEZONE) -> Dict[str, Any]:
+        now = now_in_tz(tz_name)
+        today_start = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
         week_start = int((now - timedelta(days=7)).timestamp())
         with self._connect() as conn:
             today = conn.execute(
@@ -679,6 +713,26 @@ class Database:
             all_time = conn.execute(
                 "SELECT COALESCE(SUM(total_tokens), 0), COUNT(*) FROM token_usage"
             ).fetchone()
+            today_models = conn.execute(
+                """
+                SELECT model, COALESCE(SUM(total_tokens), 0) AS tokens, COUNT(*) AS calls
+                FROM token_usage
+                WHERE created_at >= ?
+                GROUP BY model
+                ORDER BY tokens DESC
+                """,
+                (today_start,),
+            ).fetchall()
+            week_models = conn.execute(
+                """
+                SELECT model, COALESCE(SUM(total_tokens), 0) AS tokens, COUNT(*) AS calls
+                FROM token_usage
+                WHERE created_at >= ?
+                GROUP BY model
+                ORDER BY tokens DESC
+                """,
+                (week_start,),
+            ).fetchall()
         return {
             "today_tokens": int(today[0]),
             "today_calls": int(today[1]),
@@ -686,6 +740,14 @@ class Database:
             "week_calls": int(week[1]),
             "total_tokens": int(all_time[0]),
             "total_calls": int(all_time[1]),
+            "today_by_model": [
+                {"model": str(r["model"] or "未知"), "tokens": int(r["tokens"]), "calls": int(r["calls"])}
+                for r in today_models
+            ],
+            "week_by_model": [
+                {"model": str(r["model"] or "未知"), "tokens": int(r["tokens"]), "calls": int(r["calls"])}
+                for r in week_models
+            ],
         }
 
 

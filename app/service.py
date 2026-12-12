@@ -4,7 +4,7 @@ import logging
 import re
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.archive import delete_archive_file, write_archive_markdown
@@ -13,6 +13,7 @@ from app.config import ConfigManager, WhitelistGroup
 from app.database import Database
 from app.llm import LLMClient
 from app.parser import parse_imported_text
+from app.tz import day_bounds_ts, fmt_ts, now_in_tz, parse_date_bounds_ts
 
 logger = logging.getLogger("qq_digest.service")
 
@@ -29,17 +30,21 @@ class DigestService:
     @staticmethod
     def normalize_range_mode(range_mode: str = "incremental") -> str:
         mode = (range_mode or "incremental").strip().lower()
-        if mode in ("incremental", "增量", "新消息"):
+        if mode in ("incremental", "增量", "新消息", "未读"):
             return "incremental"
         if mode in ("today", "今天", "今日", "今天全天"):
             return "today"
         if mode in ("yesterday", "昨天", "昨日", "昨天全天"):
             return "yesterday"
+        if mode in ("this_week", "本周", "本周汇总", "这周"):
+            return "this_week"
+        if mode in ("last_week", "上周", "上周周报"):
+            return "last_week"
         if mode in ("3days", "近3天", "最近3天", "三天"):
             return "3days"
-        if mode in ("7days", "近7天", "最近7天", "一周", "本周"):
+        if mode in ("7days", "近7天", "最近7天", "一周"):
             return "7days"
-        if mode == "custom":
+        if mode in ("custom", "自定义"):
             return "custom"
         return "today"
 
@@ -51,18 +56,19 @@ class DigestService:
         end_date: Optional[str] = None,
     ) -> Tuple[int, int, str, str]:
         """
-        返回 (start_ts, end_ts, summary_date_str, human_label)
+        返回 (start_ts, end_ts, summary_date_str, human_label)，严格按配置的独立时区切分自然日/自然周。
         """
-        now = datetime.now()
+        tz_name = self.cfg_mgr.config.timezone
+        now = now_in_tz(tz_name)
         now_ts = int(now.timestamp())
-        today_start = int(datetime(now.year, now.month, now.day).timestamp())
+        today_start, _ = day_bounds_ts(now)
 
         mode = self.normalize_range_mode(range_mode)
         if mode == "incremental":
             last_ts = self.db.get_last_summary_ts(group_id)
             if last_ts > 0 and last_ts < now_ts:
                 start_ts = last_ts + 1
-                label = f"{datetime.fromtimestamp(start_ts).strftime('%m-%d %H:%M')} ~ {now.strftime('%m-%d %H:%M')} (增量)"
+                label = f"{fmt_ts(start_ts, '%m-%d %H:%M', tz_name)} ~ {now.strftime('%m-%d %H:%M')} (增量)"
             else:
                 start_ts = today_start
                 label = f"{now.strftime('%Y-%m-%d')} 00:00 ~ {now.strftime('%H:%M')} (今日)"
@@ -78,9 +84,31 @@ class DigestService:
 
         if mode == "yesterday":
             yday = now - timedelta(days=1)
-            s = int(datetime(yday.year, yday.month, yday.day, 0, 0, 0).timestamp())
-            e = int(datetime(yday.year, yday.month, yday.day, 23, 59, 59).timestamp())
+            s, e = day_bounds_ts(yday)
             return s, e, yday.strftime("%Y-%m-%d"), f"{yday.strftime('%Y-%m-%d')} (昨天)"
+
+        if mode == "this_week":
+            monday = now - timedelta(days=now.weekday())
+            s, _ = day_bounds_ts(monday)
+            return (
+                s,
+                now_ts,
+                now.strftime("%Y-%m-%d"),
+                f"{monday.strftime('%Y-%m-%d')} ~ {now.strftime('%Y-%m-%d')} (本周)",
+            )
+
+        if mode == "last_week":
+            this_monday = now - timedelta(days=now.weekday())
+            last_monday = this_monday - timedelta(days=7)
+            last_sunday = this_monday - timedelta(days=1)
+            s, _ = day_bounds_ts(last_monday)
+            _, e = day_bounds_ts(last_sunday)
+            return (
+                s,
+                e,
+                last_sunday.strftime("%Y-%m-%d"),
+                f"{last_monday.strftime('%Y-%m-%d')} ~ {last_sunday.strftime('%Y-%m-%d')} (上周)",
+            )
 
         if mode == "3days":
             s = now_ts - 3 * 86400
@@ -91,14 +119,96 @@ class DigestService:
             return s, now_ts, now.strftime("%Y-%m-%d"), "最近 7 天"
 
         if mode == "custom" and start_date:
-            s_dt = datetime.strptime(start_date, "%Y-%m-%d")
-            e_dt = datetime.strptime(end_date or start_date, "%Y-%m-%d")
-            s = int(datetime(s_dt.year, s_dt.month, s_dt.day, 0, 0, 0).timestamp())
-            e = int(datetime(e_dt.year, e_dt.month, e_dt.day, 23, 59, 59).timestamp())
-            return s, e, e_dt.strftime("%Y-%m-%d"), f"{start_date} ~ {end_date or start_date}"
+            s, e, s_str, e_str = parse_date_bounds_ts(start_date, end_date, tz_name=tz_name)
+            return s, e, e_str, f"{s_str} ~ {e_str}"
 
         # 默认今天
         return today_start, now_ts, now.strftime("%Y-%m-%d"), f"{now.strftime('%Y-%m-%d')} 全天至今"
+
+    def check_summary_overlap(
+        self,
+        group_id: str,
+        range_mode: str = "incremental",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """总结前预检：统计目标区间消息数、未读增量数以及与已有归档的重叠情况，避免重复烧 Token。"""
+        cfg = self.cfg_mgr.config
+        grp = cfg.get_group(group_id)
+        group_name = grp.name if grp else f"群{group_id}"
+        allowed_senders = cfg.get_allowed_senders(group_id)
+        norm_mode = self.normalize_range_mode(range_mode)
+
+        start_ts, end_ts, summary_date, label = self.resolve_time_range(
+            group_id, norm_mode, start_date, end_date
+        )
+        messages = self.db.get_messages(
+            group_id, start_ts, end_ts, allowed_senders=allowed_senders
+        )
+        stats = self.db.get_group_stats(
+            group_id, allowed_senders=allowed_senders, tz_name=cfg.timezone
+        )
+        pending_messages = int(stats.get("pending_messages") or 0)
+
+        overlaps = self.db.find_overlapping_summaries(group_id, start_ts, end_ts)
+        # 过滤掉极微小的边界碰擦，仅保留真正覆盖该区间的归档
+        significant = []
+        for ov in overlaps:
+            ov_s = max(start_ts, int(ov["start_ts"]))
+            ov_e = min(end_ts, int(ov["end_ts"]))
+            if ov_e >= ov_s:
+                significant.append(ov)
+
+        # 判断是否需要弹出防呆提醒：
+        # 1) 增量模式绝不重叠，不打扰；
+        # 2) 今天全天且有新消息时，会智能覆盖更新今日日报，仅当没有新消息时才提醒避免空耗；
+        # 3) 昨天 / 本周 / 上周 / 自定义 / 近3天 / 近7天：只要区间内已有归档即提醒。
+        should_warn = False
+        warning_reason = ""
+        if norm_mode == "incremental":
+            should_warn = False
+        elif norm_mode == "today":
+            has_today_arc = any(o.get("range_mode") == "today" and o.get("summary_date") == summary_date for o in significant)
+            if has_today_arc and pending_messages == 0 and len(messages) > 0:
+                should_warn = True
+                warning_reason = "今天已生成过全天日报，且目前没有新的未读消息，重新生成会重复消耗 Token。"
+        elif significant and len(messages) > 0:
+            should_warn = True
+            dates = list(dict.fromkeys(str(o["summary_date"]) for o in significant))
+            dates_preview = "、".join(dates[:4]) + (" 等" if len(dates) > 4 else "")
+            if pending_messages > 0:
+                warning_reason = (
+                    f"所选范围【{label}】内已有 {len(significant)} 份历史归档（涉及 {dates_preview}）。"
+                    f"直接总结会重新处理全部 {len(messages)} 条消息；建议改用「增量」只总结未读的 {pending_messages} 条新消息以节省 Token。"
+                )
+            else:
+                warning_reason = (
+                    f"所选范围【{label}】内已有 {len(significant)} 份历史归档（涉及 {dates_preview}），"
+                    f"且当前暂无新的未读消息。重新总结将再次消耗 Token。"
+                )
+
+        return {
+            "group_id": str(group_id),
+            "group_name": group_name,
+            "range_mode": norm_mode,
+            "time_range": label,
+            "message_count": len(messages),
+            "pending_messages": pending_messages,
+            "has_overlap": bool(significant),
+            "should_warn": should_warn,
+            "warning_reason": warning_reason,
+            "overlap_items": [
+                {
+                    "id": o["id"],
+                    "summary_date": o["summary_date"],
+                    "range_mode": o.get("range_mode") or "incremental",
+                    "message_count": o["message_count"],
+                    "start_ts": o["start_ts"],
+                    "end_ts": o["end_ts"],
+                }
+                for o in significant[:8]
+            ],
+        }
 
     def create_task(self, group_id: str, group_name: str, range_mode: str) -> str:
         task_id = uuid.uuid4().hex[:12]
@@ -181,7 +291,7 @@ class DigestService:
                 total=1,
                 message=f"已读取 {len(messages)} 条消息，正在去噪与折叠复读...",
             )
-            cleaned_lines, clean_stats = clean_messages(messages)
+            cleaned_lines, clean_stats = clean_messages(messages, tz_name=cfg.timezone)
             if not cleaned_lines:
                 msg = f"「{group_name}」的 {len(messages)} 条消息全部为纯表情或噪音，无实质内容可总结。"
                 self._update_task(task_id, stage="empty", current=1, total=1, message=msg, status="done", result={"empty": True, "message": msg})
@@ -228,6 +338,7 @@ class DigestService:
                 content=llm_res.content,
                 range_mode=norm_mode,
                 overwrite_daily=merge_today,
+                tz_name=cfg.timezone,
             )
 
             merged_existing = False
@@ -367,7 +478,7 @@ class DigestService:
                 "model": cfg.llm.model,
             }
 
-        cleaned_lines, _ = clean_messages(matched)
+        cleaned_lines, _ = clean_messages(matched, tz_name=cfg.timezone)
         # 限制问答上下文长度，优先保留最新
         context_lines: List[str] = []
         acc_len = 0

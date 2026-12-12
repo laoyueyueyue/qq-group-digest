@@ -39,6 +39,7 @@ from app.onebot import OneBotHub
 from app.sample_data import generate_demo_messages
 from app.scheduler import DigestScheduler
 from app.service import DigestService
+from app.tz import fmt_ts, now_in_tz
 
 logging.basicConfig(
     level=logging.INFO,
@@ -116,6 +117,10 @@ class BackupMarkDoneRequest(BaseModel):
 
 class AllowedSendersUpdateRequest(BaseModel):
     allowed_senders: List[str] = []
+
+
+class GroupReorderRequest(BaseModel):
+    group_ids: List[str] = []
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -206,15 +211,33 @@ async def get_dashboard():
     groups = []
     for g in cfg.whitelist_groups:
         allowed = g.normalized_allowed_senders()
-        st = db.get_group_stats(g.group_id, allowed_senders=allowed)
+        st = db.get_group_stats(g.group_id, allowed_senders=allowed, tz_name=cfg.timezone)
         groups.append({**g.model_dump(), "allowed_senders": allowed, **st})
+    recent_raw = db.list_summaries(limit=4)
+    recent_archives = [
+        {
+            "id": r["id"],
+            "group_id": r["group_id"],
+            "group_name": r["group_name"],
+            "summary_date": r["summary_date"],
+            "range_mode": r.get("range_mode") or "incremental",
+            "message_count": r["message_count"],
+            "total_tokens": r["total_tokens"],
+            "model": r["model"],
+            "created_at": r["created_at"],
+        }
+        for r in recent_raw
+    ]
     return {
         "onebot": onebot_hub.get_status(),
-        "tokens": db.get_token_stats(),
+        "tokens": db.get_token_stats(tz_name=cfg.timezone),
         "groups": groups,
+        "recent_archives": recent_archives,
         "archives_dir": str(ARCHIVES_DIR),
         "retention_days": cfg.schedule.retention_days,
+        "timezone": cfg.timezone,
         "llm_model": cfg.llm.model,
+        "llm_map_model": cfg.llm.map_model,
         "llm_base_url": cfg.llm.base_url,
         "backup": _compute_backup_status(),
     }
@@ -284,6 +307,19 @@ async def test_llm_connection(req: Optional[LLMProbeRequest] = None):
 
 
 # ---------- 总结任务 API ----------
+
+@app.post("/api/summarize/check")
+async def check_summarize_overlap(req: SummarizeRequest):
+    try:
+        return digest_service.check_summary_overlap(
+            group_id=req.group_id,
+            range_mode=req.range_mode,
+            start_date=req.start_date,
+            end_date=req.end_date,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"日期格式错误（请使用 YYYY-MM-DD）：{exc}")
+
 
 @app.post("/api/summarize")
 async def trigger_summarize(req: SummarizeRequest, background_tasks: BackgroundTasks):
@@ -472,6 +508,27 @@ async def list_group_members(group_id: str, limit: int = 300):
     }
 
 
+@app.put("/api/groups/reorder")
+async def reorder_whitelist_groups(req: GroupReorderRequest):
+    """保存控制台群卡片自定义拖动排序。"""
+    cfg = config_manager.config
+    by_id = {g.group_id: g for g in cfg.whitelist_groups}
+    ordered = []
+    seen = set()
+    for gid in req.group_ids or []:
+        key = str(gid).strip()
+        if key in by_id and key not in seen:
+            ordered.append(by_id[key])
+            seen.add(key)
+    for g in cfg.whitelist_groups:
+        if g.group_id not in seen:
+            ordered.append(g)
+            seen.add(g.group_id)
+    cfg.whitelist_groups = ordered
+    config_manager.save(cfg)
+    return {"ok": True, "order": [g.group_id for g in ordered]}
+
+
 @app.put("/api/groups/{group_id}/allowed-senders")
 async def update_group_allowed_senders(group_id: str, req: AllowedSendersUpdateRequest):
     """快捷更新单个群聊的成员白名单并立即生效。"""
@@ -495,7 +552,7 @@ async def update_group_allowed_senders(group_id: str, req: AllowedSendersUpdateR
         "group_id": grp.group_id,
         "group_name": grp.name,
         "allowed_senders": cleaned,
-        "stats": db.get_group_stats(grp.group_id, allowed_senders=cleaned),
+        "stats": db.get_group_stats(grp.group_id, allowed_senders=cleaned, tz_name=cfg.timezone),
     }
 
 
@@ -646,8 +703,8 @@ async def get_backup_status():
 async def export_backup_zip(include_raw: bool = True):
     """将全部 Markdown 归档与按群导出的原始聊天记录打包为 .zip，方便一键上传网盘。"""
     buf = io.BytesIO()
-    today_str = datetime.now().strftime("%Y-%m-%d")
     cfg = config_manager.config
+    today_str = now_in_tz(cfg.timezone).strftime("%Y-%m-%d")
 
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         # 1) 打包 archives/ 全部 Markdown 日报
@@ -681,7 +738,7 @@ async def export_backup_zip(include_raw: bool = True):
                     lines.append(wl_note)
                 lines.append("")
                 for m in export_msgs:
-                    t_str = datetime.fromtimestamp(int(m["timestamp"])).strftime("%Y-%m-%d %H:%M:%S")
+                    t_str = fmt_ts(int(m["timestamp"]), "%Y-%m-%d %H:%M:%S", cfg.timezone)
                     sname = m.get("sender_name") or "群友"
                     sid = m.get("sender_id") or ""
                     lines.append(f"{t_str} {sname}({sid})")

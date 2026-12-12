@@ -28,6 +28,7 @@
       <div class="sidebar-footer">
         <div id="side-onebot-badge" class="pill pill-muted">OneBot: 检测中...</div>
         <div id="side-readonly-badge" class="pill pill-safe">🛡️ 大号只读保护</div>
+        <div id="side-tz-badge" class="pill pill-info" title="可在「系统设置」中切换工作时区，无需修改电脑系统时间">🕒 北京时间 (UTC+8)</div>
       </div>
     </aside>
 
@@ -62,24 +63,46 @@
 
         <div class="stats-grid">
           <div class="stat-card">
-            <div class="stat-label">QQ / OneBot 状态</div>
+            <div class="stat-card-top">
+              <div class="stat-label">QQ / OneBot 状态</div>
+              <span class="stat-icon stat-icon-green">📡</span>
+            </div>
             <div id="stat-onebot" class="stat-value">未连接</div>
-            <div id="stat-onebot-sub" class="stat-sub">支持 NapCatQQ 或手动导入</div>
+            <div id="stat-onebot-sub" class="stat-sub">支持 LLBot / NapCatQQ 或手动导入</div>
           </div>
           <div class="stat-card">
-            <div class="stat-label">白名单群聊</div>
+            <div class="stat-card-top">
+              <div class="stat-label">白名单群聊</div>
+              <span class="stat-icon stat-icon-blue">💬</span>
+            </div>
             <div id="stat-groups" class="stat-value">0</div>
-            <div id="stat-retention-sub" class="stat-sub">原始消息保留 7 天自动清理</div>
+            <div id="stat-retention-sub" class="stat-sub">原始消息保留 15 天自动清理</div>
           </div>
           <div class="stat-card">
-            <div class="stat-label">今日 Token 消耗</div>
+            <div class="stat-card-top">
+              <div class="stat-label">今日 Token 消耗</div>
+              <span class="stat-icon stat-icon-amber">⚡</span>
+            </div>
             <div id="stat-tokens-today" class="stat-value">0</div>
             <div id="stat-tokens-week" class="stat-sub">近 7 天累计: 0</div>
+            <div id="stat-tokens-models" class="stat-sub-models hidden"></div>
           </div>
           <div class="stat-card">
-            <div class="stat-label">当前总结模型</div>
-            <div id="stat-model" class="stat-value stat-value-sm">-</div>
-            <div id="stat-base-url" class="stat-sub">-</div>
+            <div class="stat-card-top">
+              <div class="stat-label">当前总结模型</div>
+              <span class="stat-icon stat-icon-violet">🤖</span>
+            </div>
+            <div class="model-dual-box">
+              <div class="model-dual-row">
+                <span class="model-role-tag tag-main">终稿</span>
+                <span id="stat-model" class="model-dual-name">-</span>
+              </div>
+              <div class="model-dual-row">
+                <span class="model-role-tag tag-map">Map</span>
+                <span id="stat-map-model" class="model-dual-sub">未配置（点设置启用双模型）</span>
+              </div>
+            </div>
+            <div id="stat-base-url" class="stat-sub" style="margin-top: 4px;">-</div>
           </div>
         </div>
 
@@ -96,10 +119,29 @@
         </div>
 
         <div class="section-head">
-          <h2>白名单群聊</h2>
-          <button class="btn btn-ghost btn-sm" onclick="switchTab('settings')">+ 管理白名单群</button>
+          <div class="section-head-left">
+            <h2>白名单群聊</h2>
+            <span id="group-drag-tip" class="muted small">可按住卡片左上角 ⋮⋮ 拖动排序</span>
+          </div>
+          <div class="section-head-right">
+            <div id="group-sort-tabs" class="sort-segmented" role="tablist">
+              <button type="button" class="sort-seg-btn active" data-sort="custom">☰ 自定义</button>
+              <button type="button" class="sort-seg-btn" data-sort="pending">🔥 待总结</button>
+              <button type="button" class="sort-seg-btn" data-sort="active">🕒 最近活跃</button>
+            </div>
+            <button class="btn btn-ghost btn-sm" onclick="switchTab('settings')">+ 管理白名单群</button>
+          </div>
         </div>
         <div id="group-cards" class="group-grid"></div>
+
+        <!-- 最近生成日报速览 -->
+        <div id="recent-archives-section" class="recent-archives-section hidden">
+          <div class="section-head">
+            <h2>🕒 最近生成日报</h2>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="switchTab('archives')">查看全部归档 →</button>
+          </div>
+          <div id="recent-archives-grid" class="recent-archives-grid"></div>
+        </div>
       </section>
 
       <!-- 2. 日报归档阅读 -->
@@ -124,8 +166,9 @@
               <option value="other">📂 其他（非今天全天）</option>
               <option value="incremental">⚡ 增量总结</option>
               <option value="yesterday">📅 昨天全天</option>
-              <option value="3days">🗓️ 最近 3 天</option>
-              <option value="7days">📆 最近 7 天</option>
+              <option value="this_week">🗓️ 本周汇总</option>
+              <option value="last_week">📆 上周周报</option>
+              <option value="custom">🔎 自定义日期</option>
             </select>
             <input id="archive-filter-keyword" type="text" placeholder="搜索总结内容 / 关键词..." style="max-width: 250px;" />
             <button id="btn-search-archives" class="btn btn-secondary btn-sm">🔍 搜索</button>
@@ -297,7 +340,7 @@
           </div>
           <div class="form-row">
             <div class="field flex-1">
-              <label>模型名称（点击右侧按钮自动从 Magpie 拉取 WorkBuddy DeepSeek 模型）</label>
+              <label>主模型 / 终稿模型（负责单段总结、Reduce 合并终稿与 7 天问答）</label>
               <div class="input-with-btn">
                 <input id="cfg-llm-model" type="text" list="fetched-models-datalist" />
                 <datalist id="fetched-models-datalist"></datalist>
@@ -305,6 +348,16 @@
                 <button id="btn-test-llm" type="button" class="btn btn-ghost">⚡ 测试连接</button>
               </div>
               <div id="fetched-models-chips" class="chips-wrap"></div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field flex-1">
+              <label>Map 分段提炼模型（可选，留空 = 与主模型一致；推荐填 <code>deepseek-chat</code> 等便宜快模型，长群聊可省 80%+ 旗舰额度）</label>
+              <div class="input-with-btn">
+                <input id="cfg-llm-map-model" type="text" list="fetched-models-datalist" placeholder="留空表示与主模型相同（推荐填入 DeepSeek 等快模型负责分段提炼）" />
+                <button id="btn-clear-map-model" type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('cfg-llm-map-model').value=''">清空</button>
+              </div>
+              <div id="fetched-map-models-chips" class="chips-wrap"></div>
             </div>
           </div>
           <div class="form-row">
@@ -406,9 +459,23 @@
           <div id="whitelist-editor" class="whitelist-editor"></div>
         </div>
 
-        <!-- 定时、保留策略与网盘备份提醒 -->
+        <!-- 时区、定时、保留策略与网盘备份提醒 -->
         <div class="card">
-          <h3>4. 数据保留期、定时总结与网盘备份提醒</h3>
+          <h3>4. 工作时区、数据保留期、定时总结与网盘备份提醒</h3>
+          <div class="form-row">
+            <div class="field flex-1">
+              <label>独立工作与显示时区（电脑在美区/海外办公时，选北京时间即可，无需修改系统时间）</label>
+              <select id="cfg-timezone">
+                <option value="Asia/Shanghai">🇨🇳 北京时间 (Asia/Shanghai · UTC+8) — 推荐</option>
+                <option value="local">💻 跟随电脑系统时区</option>
+                <option value="America/New_York">🇺🇸 美东时间 (America/New_York)</option>
+                <option value="America/Los_Angeles">🇺🇸 美西时间 (America/Los_Angeles)</option>
+                <option value="Europe/London">🇬🇧 伦敦时间 (Europe/London)</option>
+                <option value="Asia/Tokyo">🇯🇵 东京时间 (Asia/Tokyo · UTC+9)</option>
+                <option value="UTC">🌐 协调世界时 (UTC)</option>
+              </select>
+            </div>
+          </div>
           <div class="form-row">
             <div class="field">
               <label>原始聊天记录保留天数（建议与备份周期一致）</label>
@@ -533,6 +600,28 @@
         <div class="reader-actions">
           <button type="button" class="btn btn-ghost btn-sm" onclick="closeMemberPicker()">取消</button>
           <button id="mp-confirm-btn" type="button" class="btn btn-primary btn-sm">💾 保存并立即生效</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 重复总结防呆提醒弹窗 -->
+  <div id="modal-overlap-guard" class="modal hidden">
+    <div class="modal-backdrop" onclick="closeOverlapGuard()"></div>
+    <div class="modal-dialog modal-dialog-og">
+      <div class="modal-header">
+        <h3>⚠️ 检测到重叠归档 · 防重复消耗 Token</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeOverlapGuard()">✕ 关闭</button>
+      </div>
+      <div class="modal-body og-body">
+        <div id="og-reason" class="og-reason"></div>
+        <div id="og-list" class="og-list"></div>
+      </div>
+      <div class="mp-footer">
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeOverlapGuard()">取消</button>
+        <div class="reader-actions">
+          <button id="og-btn-proceed" type="button" class="btn btn-secondary btn-sm">🔄 仍按原范围总结</button>
+          <button id="og-btn-incremental" type="button" class="btn btn-primary btn-sm">⚡ 改用增量（只总结未读）</button>
         </div>
       </div>
     </div>

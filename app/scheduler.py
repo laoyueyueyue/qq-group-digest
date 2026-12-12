@@ -8,6 +8,7 @@ from apscheduler.triggers.cron import CronTrigger
 from app.config import CACHE_DIR, ConfigManager
 from app.database import Database
 from app.service import DigestService
+from app.tz import resolve_tz
 
 logger = logging.getLogger("qq_digest.scheduler")
 
@@ -38,11 +39,12 @@ class DigestScheduler:
             return
         self.scheduler.remove_all_jobs()
         sched = self.cfg_mgr.config.schedule
+        tz = resolve_tz(self.cfg_mgr.config.timezone)
 
-        # 1) 每日清理 7 天前原始聊天记录 + 过期分段缓存
+        # 1) 每日清理过期原始聊天记录 + 过期分段缓存
         self.scheduler.add_job(
             self.run_cleanup,
-            CronTrigger(hour=sched.cleanup_hour, minute=10),
+            CronTrigger(hour=sched.cleanup_hour, minute=10, timezone=tz),
             id="daily_cleanup",
             replace_existing=True,
         )
@@ -51,14 +53,15 @@ class DigestScheduler:
         if sched.auto_summary_enabled:
             self.scheduler.add_job(
                 self.run_auto_summaries,
-                CronTrigger(hour=sched.auto_summary_hour, minute=sched.auto_summary_minute),
+                CronTrigger(hour=sched.auto_summary_hour, minute=sched.auto_summary_minute, timezone=tz),
                 id="daily_auto_summary",
                 replace_existing=True,
             )
             logger.info(
-                "已开启每日定时自动总结：%02d:%02d",
+                "已开启每日定时自动总结：%02d:%02d (%s)",
                 sched.auto_summary_hour,
                 sched.auto_summary_minute,
+                self.cfg_mgr.config.timezone,
             )
 
     def run_cleanup(self) -> int:

@@ -700,3 +700,218 @@ def test_onebot_paginated_catchup_and_gap_backfill(tmp_path: Path, monkeypatch):
     assert res_gap["inserted"] == 25  # 精准回填 seq 121..145
     assert res_gap["stop_reason"] == "reached_target_start"
     assert len(db2.get_recent_messages(gid, limit=100)) == 60
+
+
+def test_dual_model_map_reduce_routing_and_per_model_token_stats(tmp_path: Path, monkeypatch):
+    from app.config import LLMConfig
+
+    db = Database(tmp_path / "dual.db")
+    llm = LLMClient(db)
+    monkeypatch.setattr("app.llm.CACHE_DIR", tmp_path / "dual_cache")
+
+    recorded_calls = []
+
+    async def fake_chat_completion(cfg, messages, task_type="summary", group_id="", max_tokens_override=None):
+        recorded_calls.append((task_type, cfg.model))
+        tok = 500 if task_type == "summary_map" else 1200
+        db.record_token_usage(task_type, group_id, cfg.model, tok - 100, 100, tok, 50)
+        return LLMResult(
+            content=f"output from {cfg.model} ({task_type})",
+            model=cfg.model,
+            prompt_tokens=tok - 100,
+            completion_tokens=100,
+            total_tokens=tok,
+            duration_ms=50,
+        )
+
+    monkeypatch.setattr(llm, "chat_completion", fake_chat_completion)
+
+    cfg = LLMConfig(model="codex/gpt-6.3-astra", map_model="deepseek-chat")
+    res = asyncio.run(
+        llm.summarize_chunks(
+            cfg=cfg,
+            group_id="g_dual",
+            group_name="双模型测试群",
+            time_range_label="今天",
+            chunks=["第一段聊天记录", "第二段聊天记录"],
+            summary_prompt="最终总结",
+            map_prompt="分段提炼",
+        )
+    )
+
+    assert recorded_calls == [
+        ("summary_map", "deepseek-chat"),
+        ("summary_map", "deepseek-chat"),
+        ("summary_reduce", "codex/gpt-6.3-astra"),
+    ]
+    assert "codex/gpt-6.3-astra" in res.model
+    assert "deepseek-chat" in res.model
+
+    stats = db.get_token_stats()
+    assert stats["today_tokens"] == 2200
+    by_model = {item["model"]: item for item in stats["today_by_model"]}
+    assert by_model["deepseek-chat"]["tokens"] == 1000
+    assert by_model["deepseek-chat"]["calls"] == 2
+    assert by_model["codex/gpt-6.3-astra"]["tokens"] == 1200
+    assert by_model["codex/gpt-6.3-astra"]["calls"] == 1
+
+
+def test_group_reorder_and_dashboard_recent_archives(tmp_path: Path, monkeypatch):
+    import app.main as main_mod
+
+    test_cfg_mgr = ConfigManager(tmp_path / "reorder_cfg.json")
+    test_cfg_mgr.save(
+        AppConfig(
+            whitelist_groups=[
+                WhitelistGroup(group_id="g1", name="群一", enabled=True),
+                WhitelistGroup(group_id="g2", name="群二", enabled=True),
+                WhitelistGroup(group_id="g3", name="群三", enabled=True),
+            ]
+        )
+    )
+    test_db = Database(tmp_path / "reorder.db")
+    now = int(time.time())
+    sid = test_db.save_summary_record(
+        group_id="g2",
+        group_name="群二",
+        summary_date="2026-12-12",
+        start_ts=now - 3600,
+        end_ts=now,
+        message_count=50,
+        cleaned_count=40,
+        model="mock-model",
+        prompt_tokens=100,
+        completion_tokens=50,
+        total_tokens=150,
+        archive_path=str(tmp_path / "a.md"),
+        content="## 📊 今日概览\n测试。",
+        range_mode="today",
+    )
+
+    monkeypatch.setattr(main_mod, "config_manager", test_cfg_mgr)
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with TestClient(main_mod.app) as client:
+        # 1) 拖动排序：把 g3 放到第一位，g1 放到最后
+        r_re = client.put("/api/groups/reorder", json={"group_ids": ["g3", "g2", "g1"]})
+        assert r_re.status_code == 200
+        assert r_re.json()["order"] == ["g3", "g2", "g1"]
+
+        # 2) 验证持久化与仪表盘返回顺序、latest_summary_id、recent_archives
+        r_dash = client.get("/api/dashboard")
+        assert r_dash.status_code == 200
+        dash = r_dash.json()
+        assert [g["group_id"] for g in dash["groups"]] == ["g3", "g2", "g1"]
+        g2_card = next(g for g in dash["groups"] if g["group_id"] == "g2")
+        assert g2_card["latest_summary_id"] == sid
+        assert g2_card["latest_summary_date"] == "2026-12-12"
+        assert len(dash["recent_archives"]) == 1
+        assert dash["recent_archives"][0]["id"] == sid
+
+
+def test_natural_week_modes_and_overlap_guard(tmp_path: Path, monkeypatch):
+    from datetime import datetime
+    import app.main as main_mod
+
+    test_cfg_mgr = ConfigManager(tmp_path / "ov_cfg.json")
+    gid = "ov_group"
+    test_cfg_mgr.save(
+        AppConfig(whitelist_groups=[WhitelistGroup(group_id=gid, name="重叠检测群", enabled=True)])
+    )
+    test_db = Database(tmp_path / "ov.db")
+    test_llm = LLMClient(test_db)
+    test_svc = DigestService(test_cfg_mgr, test_db, test_llm)
+
+    # 1) 验证本周 / 上周时间区间边界严格落在所配置时区（北京时间）的自然周周一 00:00 ~ 周日 23:59:59
+    from app.tz import dt_from_ts
+
+    s_tw, e_tw, _, lbl_tw = test_svc.resolve_time_range(gid, "this_week")
+    assert dt_from_ts(s_tw, "Asia/Shanghai").weekday() == 0
+    assert dt_from_ts(s_tw, "Asia/Shanghai").hour == 0
+    assert "本周" in lbl_tw and e_tw >= s_tw
+
+    s_lw, e_lw, _, lbl_lw = test_svc.resolve_time_range(gid, "last_week")
+    assert dt_from_ts(s_lw, "Asia/Shanghai").weekday() == 0
+    assert dt_from_ts(e_lw, "Asia/Shanghai").weekday() == 6
+    assert "上周" in lbl_lw and e_lw > s_lw and e_lw < s_tw
+
+    # 2) 验证重叠防呆检测：写入昨天已总结消息 + 今天新未读消息
+    now = int(time.time())
+    yday_ts = now - 86400
+    yday_str = datetime.fromtimestamp(yday_ts).strftime("%Y-%m-%d")
+    today_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+
+    test_db.save_message(gid, "m_old", "u1", "老王", "昨天的重要观点", yday_ts)
+    test_db.save_message(gid, "m_new", "u2", "阿泽", "今天的未读新观点", now - 10)
+    test_db.save_summary_record(
+        group_id=gid,
+        group_name="重叠检测群",
+        summary_date=yday_str,
+        start_ts=yday_ts - 600,
+        end_ts=yday_ts + 600,
+        message_count=1,
+        cleaned_count=1,
+        model="mock",
+        prompt_tokens=10,
+        completion_tokens=10,
+        total_tokens=20,
+        archive_path=str(tmp_path / "yday.md"),
+        content="昨日归档",
+        range_mode="today",
+    )
+    test_db.update_last_summary_ts(gid, yday_ts + 600)
+
+    monkeypatch.setattr(main_mod, "config_manager", test_cfg_mgr)
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(main_mod, "digest_service", test_svc)
+
+    with TestClient(main_mod.app) as client:
+        # 自定义包含昨天和今天 -> 应触发重叠防呆提醒，且提示有 1 条未读增量
+        r_chk = client.post(
+            "/api/summarize/check",
+            json={
+                "group_id": gid,
+                "range_mode": "custom",
+                "start_date": yday_str,
+                "end_date": today_str,
+            },
+        )
+        assert r_chk.status_code == 200
+        data = r_chk.json()
+        assert data["should_warn"] is True
+        assert data["has_overlap"] is True
+        assert data["message_count"] == 2
+        assert data["pending_messages"] == 1
+        assert len(data["overlap_items"]) == 1
+
+        # 改用 incremental -> 不应弹窗打扰
+        r_inc = client.post(
+            "/api/summarize/check",
+            json={"group_id": gid, "range_mode": "incremental"},
+        )
+        assert r_inc.status_code == 200
+        assert r_inc.json()["should_warn"] is False
+        assert r_inc.json()["message_count"] == 1
+
+
+def test_independent_timezone_beijing_vs_us_eastern():
+    from datetime import datetime, timezone
+    from app.tz import fmt_ts, parse_date_bounds_ts
+
+    # 2026-12-11 06:35:00 UTC == 北京时间 14:35 == 美东标准时间 01:35
+    utc_ts = int(datetime(2026, 12, 11, 6, 35, 0, tzinfo=timezone.utc).timestamp())
+    assert fmt_ts(utc_ts, "%H:%M", "Asia/Shanghai") == "14:35"
+    assert fmt_ts(utc_ts, "%H:%M", "America/New_York") == "01:35"
+
+    # 清洗喂给 LLM 的聊天记录行必须严格按所选时区输出 [HH:MM]
+    sample = [{"sender_name": "大佬", "content": "尾盘注意观察量能", "timestamp": utc_ts}]
+    lines_bj, _ = clean_messages(sample, tz_name="Asia/Shanghai")
+    lines_ny, _ = clean_messages(sample, tz_name="America/New_York")
+    assert lines_bj[0].text.startswith("[14:35] 大佬:")
+    assert lines_ny[0].text.startswith("[01:35] 大佬:")
+
+    # 按天切分边界：同一自然日北京时间起点比美东时间早 13 小时
+    s_bj, e_bj, _, _ = parse_date_bounds_ts("2026-12-11", "2026-12-11", tz_name="Asia/Shanghai")
+    s_ny, _, _, _ = parse_date_bounds_ts("2026-12-11", "2026-12-11", tz_name="America/New_York")
+    assert s_ny - s_bj == 13 * 3600
+    assert e_bj - s_bj == 86399

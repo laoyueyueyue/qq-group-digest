@@ -316,7 +316,7 @@ class LLMClient:
         # 单段直接总结
         if len(chunks) == 1:
             if on_progress:
-                on_progress("summarizing", 1, 1, "正在调用模型生成结构化总结...")
+                on_progress("summarizing", 1, 1, f"正在调用 {cfg.model} 生成结构化总结...")
             user_content = (
                 f"群聊名称：{group_name}\n"
                 f"时间范围：{time_range_label}\n"
@@ -334,14 +334,16 @@ class LLMClient:
             )
             return res
 
-        # 多段 Map-Reduce（带分段磁盘缓存，避免中途代理超时重跑浪费额度）
+        # 多段 Map-Reduce（支持双模型分工：Map 用便宜快模型干粗活，Reduce 用主模型写终稿）
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         partials: List[str] = []
         total_steps = len(chunks) + 1
+        effective_map_model = (cfg.map_model or "").strip() or cfg.model
+        map_cfg = cfg.model_copy(update={"model": effective_map_model})
 
         for idx, chunk in enumerate(chunks, start=1):
             cache_key = hashlib.sha1(
-                f"{cfg.model}|{map_prompt}|{summary_style}|{int(allowed_senders_count > 0)}|{custom_focus}|{chunk}".encode("utf-8")
+                f"{map_cfg.model}|{map_prompt}|{summary_style}|{int(allowed_senders_count > 0)}|{custom_focus}|{chunk}".encode("utf-8")
             ).hexdigest()
             cache_file = CACHE_DIR / f"{cache_key}.txt"
 
@@ -352,7 +354,7 @@ class LLMClient:
                 continue
 
             if on_progress:
-                on_progress("map", idx, total_steps, f"正在提炼第 {idx}/{len(chunks)} 段群聊干货...")
+                on_progress("map", idx, total_steps, f"正在用 {map_cfg.model} 提炼第 {idx}/{len(chunks)} 段群聊干货...")
 
             user_content = (
                 f"群聊名称：{group_name}\n"
@@ -360,7 +362,7 @@ class LLMClient:
                 f"```text\n{chunk}\n```"
             )
             res = await self.chat_completion(
-                cfg=cfg,
+                cfg=map_cfg,
                 messages=[
                     {"role": "system", "content": map_prompt + focus_note},
                     {"role": "user", "content": user_content},
@@ -377,9 +379,9 @@ class LLMClient:
             total_duration += res.duration_ms
             used_model = res.model
 
-        # Reduce 阶段：按主题聚类去重
+        # Reduce 阶段：按主题聚类去重（使用主模型写终稿）
         if on_progress:
-            on_progress("reduce", total_steps, total_steps, "正在合并全部片段，按主题聚类生成最终日报...")
+            on_progress("reduce", total_steps, total_steps, f"正在用 {cfg.model} 合并全部 {len(chunks)} 段素材，生成终稿日报...")
 
         combined_notes = "\n\n---\n\n".join(
             f"### 【片段 {i} 提炼笔记】\n{note}" for i, note in enumerate(partials, start=1)
@@ -402,9 +404,15 @@ class LLMClient:
             group_id=group_id,
         )
 
+        reduce_model = final_res.model or used_model or cfg.model
+        model_label = (
+            f"{reduce_model} (Map: {effective_map_model})"
+            if effective_map_model != cfg.model
+            else reduce_model
+        )
         return LLMResult(
             content=final_res.content,
-            model=final_res.model or used_model,
+            model=model_label,
             prompt_tokens=total_prompt + final_res.prompt_tokens,
             completion_tokens=total_completion + final_res.completion_tokens,
             total_tokens=total_tokens + final_res.total_tokens,

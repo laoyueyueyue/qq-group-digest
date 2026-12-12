@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.tz import DEFAULT_TIMEZONE, now_in_tz
 
 
-def generate_demo_messages(group_id: str = "demo_ai_group") -> Tuple[str, str, List[Dict[str, Any]]]:
+def generate_demo_messages(
+    group_id: str = "demo_ai_group",
+    tz_name: Optional[str] = DEFAULT_TIMEZONE,
+) -> Tuple[str, str, List[Dict[str, Any]]]:
     """生成一份高度贴近真实活跃技术/效率交流群的模拟聊天记录（含干货、链接、引用、复读、闲聊与文件）。"""
-    today = datetime.now()
-    base = int(datetime(today.year, today.month, today.day, 9, 5, 0).timestamp())
+    today = now_in_tz(tz_name)
+    base_dt = today.replace(hour=9, minute=5, second=0, microsecond=0)
+    if base_dt > today:
+        base_dt = today.replace(hour=0, minute=5, second=0, microsecond=0)
+    base = int(base_dt.timestamp())
 
     raw_events = [
         # 早晨闲聊 & 噪音

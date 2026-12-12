@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict
+from typing import Optional
 
 from app.config import ARCHIVES_DIR
+from app.tz import DEFAULT_TIMEZONE, fmt_ts, now_in_tz
 
 INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
@@ -28,6 +28,7 @@ def write_archive_markdown(
     content: str,
     range_mode: str = "incremental",
     overwrite_daily: bool = False,
+    tz_name: Optional[str] = DEFAULT_TIMEZONE,
 ) -> Path:
     """
     将总结内容写入标准 Markdown 存档文件（兼容 Obsidian YAML Frontmatter）。
@@ -37,16 +38,17 @@ def write_archive_markdown(
     folder = ARCHIVES_DIR / sanitize_name(f"{group_name}_{group_id}")
     folder.mkdir(parents=True, exist_ok=True)
 
+    now = now_in_tz(tz_name)
     base_file = folder / f"{summary_date}.md"
     if overwrite_daily or not base_file.exists():
         target_file = base_file
     else:
-        suffix = datetime.now().strftime("%H%M%S")
+        suffix = now.strftime("%H%M%S")
         target_file = folder / f"{summary_date}_{suffix}.md"
 
-    start_str = datetime.fromtimestamp(start_ts).strftime("%Y-%m-%d %H:%M") if start_ts else ""
-    end_str = datetime.fromtimestamp(end_ts).strftime("%Y-%m-%d %H:%M") if end_ts else ""
-    created_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    start_str = fmt_ts(start_ts, "%Y-%m-%d %H:%M", tz_name) if start_ts else ""
+    end_str = fmt_ts(end_ts, "%Y-%m-%d %H:%M", tz_name) if end_ts else ""
+    created_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
     frontmatter = (
         "---\n"

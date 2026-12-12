@@ -15,6 +15,7 @@ from app.config import ConfigManager
 from app.database import Database
 from app.parser import parse_forward_nodes_to_text, parse_onebot_group_event
 from app.service import DigestService
+from app.tz import fmt_ts
 
 logger = logging.getLogger("qq_digest.onebot")
 
@@ -215,11 +216,10 @@ class OneBotHub:
             return int(s)
         return s
 
-    @staticmethod
-    def _fmt_short_ts(ts: int) -> str:
+    def _fmt_short_ts(self, ts: int) -> str:
         if not ts:
             return "--"
-        return datetime.fromtimestamp(int(ts)).strftime("%m-%d %H:%M")
+        return fmt_ts(int(ts), "%m-%d %H:%M", self.cfg_mgr.config.timezone)
 
     def create_pull_task(self, group_id: str, group_name: str, mode: str = "catchup") -> str:
         task_id = f"pull_{uuid.uuid4().hex[:10]}"
@@ -660,12 +660,14 @@ class OneBotHub:
             lines = ["【监听群聊状态】"]
             for g in cfg.whitelist_groups:
                 allowed = g.normalized_allowed_senders()
-                st = self.db.get_group_stats(g.group_id, allowed_senders=allowed)
+                st = self.db.get_group_stats(
+                    g.group_id, allowed_senders=allowed, tz_name=cfg.timezone
+                )
                 wl_tag = f" [仅看{len(allowed)}人]" if allowed else ""
                 lines.append(
                     f"- {g.name} ({g.group_id}){wl_tag}: 今日 {st['today_messages']} 条 | 待总结 {st['pending_messages']} 条 | 7天共 {st['total_messages_7d']} 条"
                 )
-            tok = self.db.get_token_stats()
+            tok = self.db.get_token_stats(tz_name=cfg.timezone)
             lines.append(f"\n今日 Token 消耗：{tok['today_tokens']} ({tok['today_calls']} 次调用)")
             lines.append(f"近 7 天累计：{tok['week_tokens']} Token")
             await self.send_private_msg(admin_qq, "\n".join(lines))

@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.tz import DEFAULT_TIMEZONE, fmt_ts
 
 # 纯噪音消息匹配（纯表情、纯符号、单个标点）
 NOISE_EXACT = {
@@ -53,9 +54,9 @@ def _is_pure_noise(msg: Dict[str, Any]) -> bool:
     return False
 
 
-def _format_single_line(msg: Dict[str, Any]) -> str:
+def _format_single_line(msg: Dict[str, Any], tz_name: Optional[str] = DEFAULT_TIMEZONE) -> str:
     ts = int(msg.get("timestamp") or 0)
-    t_str = datetime.fromtimestamp(ts).strftime("%H:%M") if ts > 0 else "--:--"
+    t_str = fmt_ts(ts, "%H:%M", tz_name) if ts > 0 else "--:--"
     sender = str(msg.get("sender_name") or "群友").strip()[:20]
     content = str(msg.get("content") or "").strip()
     # 压缩过多换行，保留可读性
@@ -81,7 +82,10 @@ def _format_single_line(msg: Dict[str, Any]) -> str:
     return line
 
 
-def clean_messages(messages: List[Dict[str, Any]]) -> Tuple[List[CleanedLine], Dict[str, int]]:
+def clean_messages(
+    messages: List[Dict[str, Any]],
+    tz_name: Optional[str] = DEFAULT_TIMEZONE,
+) -> Tuple[List[CleanedLine], Dict[str, int]]:
     """
     预清洗群聊消息：
     1. 过滤纯表情包/无意义占位噪音
@@ -134,7 +138,7 @@ def clean_messages(messages: List[Dict[str, Any]]) -> Tuple[List[CleanedLine], D
         run_len = j - i
         if run_len >= 3:
             ts = int(cur.get("timestamp") or 0)
-            t_str = datetime.fromtimestamp(ts).strftime("%H:%M") if ts > 0 else "--:--"
+            t_str = fmt_ts(ts, "%H:%M", tz_name) if ts > 0 else "--:--"
             unique_names = list(dict.fromkeys(same_senders))
             names_preview = "、".join(unique_names[:4]) + ("等" if len(unique_names) > 4 else "")
             sample = cur_text[:30]
@@ -146,7 +150,7 @@ def clean_messages(messages: List[Dict[str, Any]]) -> Tuple[List[CleanedLine], D
             cleaned.append(
                 CleanedLine(
                     timestamp=int(cur.get("timestamp") or 0),
-                    text=_format_single_line(cur),
+                    text=_format_single_line(cur, tz_name=tz_name),
                     raw_count=1,
                 )
             )

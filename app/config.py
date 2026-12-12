@@ -146,7 +146,11 @@ class WhitelistGroup(BaseModel):
 class LLMConfig(BaseModel):
     base_url: str = Field(default="http://127.0.0.1:3425/v1", description="Magpie / OpenAI 兼容接口地址")
     api_key: str = Field(default="magpie-local", description="API Key（本地 Magpie 若无鉴权可保持默认）")
-    model: str = Field(default="deepseek-chat", description="使用的模型名称，可在网页一键拉取选择")
+    model: str = Field(default="deepseek-chat", description="主模型名称（负责单段总结、Reduce 终稿合并与问答），可在网页一键拉取选择")
+    map_model: str = Field(
+        default="",
+        description="Map 分段提炼专用模型（可选，留空=与主模型一致；推荐填 DeepSeek 等快模型省 80%+ 旗舰额度）",
+    )
     temperature: float = Field(default=0.3, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=256, le=32768)
     timeout_seconds: int = Field(default=300, ge=15, le=900, description="单次模型请求读取超时（秒）")
@@ -188,6 +192,10 @@ class ScheduleConfig(BaseModel):
 class AppConfig(BaseModel):
     host: str = Field(default="127.0.0.1")
     port: int = Field(default=8000)
+    timezone: str = Field(
+        default="Asia/Shanghai",
+        description="独立工作与显示时区（默认北京时间 Asia/Shanghai，填 local 则跟随电脑系统时区）",
+    )
     llm: LLMConfig = Field(default_factory=LLMConfig)
     onebot: OneBotConfig = Field(default_factory=OneBotConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)

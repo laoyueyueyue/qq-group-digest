@@ -10,6 +10,10 @@ let readerViewMode = "summary"; // "summary" | "source"
 let activePollTimer = null;
 let activePullTaskId = null;
 let activePullPollTimer = null;
+let groupSortMode = "custom"; // "custom" | "pending" | "active"
+let draggedGroupId = null;
+let pendingSummaryCheck = null; // { groupId, rangeMode, startDate, endDate }
+let activeTimeZone = "Asia/Shanghai";
 
 // ---------- 工具函数 ----------
 
@@ -73,11 +77,89 @@ function parseSenderList(raw) {
   return out;
 }
 
+const TIMEZONE_BADGE_LABELS = {
+  "Asia/Shanghai": "🕒 北京时间 (UTC+8)",
+  local: "🕒 跟随系统时区",
+  "America/New_York": "🕒 美东时间",
+  "America/Los_Angeles": "🕒 美西时间",
+  "Europe/London": "🕒 伦敦时间",
+  "Asia/Tokyo": "🕒 东京时间 (UTC+9)",
+  UTC: "🕒 UTC 时间",
+};
+
+function updateSideTimezoneBadge(tz) {
+  activeTimeZone = tz || "Asia/Shanghai";
+  const el = document.getElementById("side-tz-badge");
+  if (el) {
+    el.textContent = TIMEZONE_BADGE_LABELS[activeTimeZone] || `🕒 ${activeTimeZone}`;
+  }
+}
+
+function getDatePartsInTz(tsSec, tz = activeTimeZone) {
+  const d = new Date(Number(tsSec) * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  if (tz && tz !== "local") {
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }).formatToParts(d);
+      const map = {};
+      for (const p of parts) {
+        if (p.type !== "literal") map[p.type] = p.value;
+      }
+      const hr = map.hour === "24" ? "00" : map.hour;
+      return {
+        year: map.year,
+        month: map.month,
+        day: map.day,
+        hour: hr,
+        minute: map.minute,
+        second: map.second,
+      };
+    } catch (_) {}
+  }
+  return {
+    year: String(d.getFullYear()),
+    month: pad(d.getMonth() + 1),
+    day: pad(d.getDate()),
+    hour: pad(d.getHours()),
+    minute: pad(d.getMinutes()),
+    second: pad(d.getSeconds()),
+  };
+}
+
 function formatTime(ts) {
   if (!ts) return "暂无";
-  const d = new Date(ts * 1000);
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const p = getDatePartsInTz(ts);
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
+}
+
+function formatShortTime(ts) {
+  if (!ts) return "暂无";
+  const p = getDatePartsInTz(ts);
+  return `${p.month}-${p.day} ${p.hour}:${p.minute}`;
+}
+
+function getDateOffsetStr(daysOffset = 0) {
+  const targetSec = Math.floor(Date.now() / 1000) + daysOffset * 86400;
+  const p = getDatePartsInTz(targetSec);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+function formatRelativeTime(ts) {
+  if (!ts) return "暂无消息";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts));
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  return formatShortTime(ts);
 }
 
 async function copyText(txt) {
@@ -374,6 +456,7 @@ async function loadDashboard() {
   try {
     const data = await api("/api/dashboard");
     currentDashboard = data;
+    updateSideTimezoneBadge(data.timezone || "Asia/Shanghai");
 
     const ob = data.onebot;
     const obEl = document.getElementById("stat-onebot");
@@ -417,18 +500,50 @@ async function loadDashboard() {
     }
     document.getElementById("stat-tokens-today").textContent = data.tokens.today_tokens.toLocaleString();
     document.getElementById("stat-tokens-week").textContent = `近 7 天累计: ${data.tokens.week_tokens.toLocaleString()} (${data.tokens.week_calls} 次)`;
+
+    const modelsBox = document.getElementById("stat-tokens-models");
+    const todayModels = data.tokens.today_by_model || [];
+    if (modelsBox) {
+      if (todayModels.length > 0) {
+        modelsBox.classList.remove("hidden");
+        const fmtTok = (n) => (n >= 10000 ? `${(n / 1000).toFixed(1)}k` : n.toLocaleString());
+        modelsBox.innerHTML = todayModels.slice(0, 4).map(
+          (m) => `<span class="model-usage-pill" title="今日调用 ${m.calls} 次，共 ${m.tokens.toLocaleString()} Token">${escapeHtml(m.model)}: ${fmtTok(m.tokens)}</span>`
+        ).join("");
+      } else {
+        modelsBox.classList.add("hidden");
+        modelsBox.innerHTML = "";
+      }
+    }
+
     document.getElementById("stat-model").textContent = data.llm_model;
+    const mapModelEl = document.getElementById("stat-map-model");
+    if (mapModelEl) {
+      if (data.llm_map_model) {
+        mapModelEl.textContent = data.llm_map_model;
+        mapModelEl.title = `长群聊分段提炼模型：${data.llm_map_model}`;
+      } else {
+        mapModelEl.innerHTML = `<span class="model-dual-link" onclick="switchTab('settings')">未设 · 点此配双模型省 80% 额度</span>`;
+      }
+    }
     document.getElementById("stat-base-url").textContent = data.llm_base_url;
 
-    renderGroupCards(data.groups, ob.connected);
+    renderGroupCards(data.groups, ob.connected, data.retention_days);
+    renderRecentArchives(data.recent_archives || []);
     syncGroupSelectors();
   } catch (err) {
     showToast(`加载控制台失败: ${err.message}`, "error");
   }
 }
 
-function renderGroupCards(groups, onebotConnected) {
+function renderGroupCards(groups, onebotConnected, retentionDays = 15) {
   const container = document.getElementById("group-cards");
+  const dragTip = document.getElementById("group-drag-tip");
+  const isCustomSort = groupSortMode === "custom";
+  if (dragTip) {
+    dragTip.textContent = isCustomSort ? "可按住卡片拖动自定义排序" : "切换回「自定义」可拖动排序";
+  }
+
   if (!groups.length) {
     container.innerHTML = `
       <div class="card" style="grid-column: 1 / -1; text-align:center; padding: 38px;">
@@ -441,7 +556,14 @@ function renderGroupCards(groups, onebotConnected) {
     return;
   }
 
-  container.innerHTML = groups.map((g) => {
+  const ordered = [...groups];
+  if (groupSortMode === "pending") {
+    ordered.sort((a, b) => (b.pending_messages - a.pending_messages) || (b.today_messages - a.today_messages));
+  } else if (groupSortMode === "active") {
+    ordered.sort((a, b) => (b.last_message_ts - a.last_message_ts) || (b.today_messages - a.today_messages));
+  }
+
+  container.innerHTML = ordered.map((g) => {
     const allowed = g.allowed_senders || [];
     const hasWl = allowed.length > 0;
     const gidArg = escapeJsArg(g.group_id);
@@ -451,67 +573,305 @@ function renderGroupCards(groups, onebotConnected) {
       ? `成员白名单生效中（仅看 ${allowed.length} 人），已自动屏蔽 ${filteredDiff} 条非白名单消息`
       : "当前接收群内全员消息";
     const styleShort = getStyleShortLabel(g.summary_style, hasWl);
+    const cardStateCls = !g.enabled ? "card-paused" : hasWl ? "card-whitelist" : "";
+    const pendingCls = g.pending_messages > 0 ? "metric-num-highlight" : "metric-num-muted";
+    const latestBtnHtml = g.latest_summary_id
+      ? `<button type="button" class="btn btn-secondary btn-sm" onclick="switchTabAndOpenArchive(${g.latest_summary_id})" title="直达该群最新日报 (${escapeHtml(g.latest_summary_date)})">📄 最新日报</button>`
+      : `<button type="button" class="btn btn-ghost btn-sm" disabled title="该群还没有生成过总结归档">📄 暂无日报</button>`;
+
     return `
-    <div class="group-card">
+    <div class="group-card ${cardStateCls}" data-group-id="${escapeHtml(g.group_id)}" draggable="${isCustomSort ? "true" : "false"}">
       <div class="group-card-head">
-        <div>
-          <div class="group-name">${escapeHtml(g.name)}</div>
-          <div class="group-id">群号: ${escapeHtml(g.group_id)}</div>
+        <div class="group-title-wrap">
+          ${isCustomSort ? `<span class="drag-handle" title="按住拖动调整群顺序">⋮⋮</span>` : ""}
+          <div style="min-width: 0;">
+            <div class="group-name">${escapeHtml(g.name)}</div>
+            <div class="group-id">群号 <code>${escapeHtml(g.group_id)}</code> · 最近活跃 ${escapeHtml(formatRelativeTime(g.last_message_ts))}</div>
+          </div>
         </div>
         <div class="group-head-badges">
-          <button type="button" class="pill pill-clickable ${hasWl ? "pill-info" : "pill-muted"}" onclick="openMemberPickerForDashboard('${gidArg}', '${gnameArg}')" title="${hasWl ? `仅关注 ${allowed.length} 位白名单成员，点击修改` : "点击设置只看指定成员，屏蔽其他人"}">
-            ${hasWl ? `👤 仅看 ${allowed.length} 人` : "👤 全员"}
-          </button>
-          <span class="pill ${g.enabled ? "pill-safe" : "pill-muted"}">${g.enabled ? "监听中" : "已暂停"}</span>
+          ${styleShort ? `<span class="pill pill-compact ${hasWl ? "pill-violet" : "pill-info"}">🎨 ${escapeHtml(styleShort)}</span>` : ""}
+          <span class="pill pill-compact ${g.enabled ? "pill-safe" : "pill-muted"}">${g.enabled ? "● 监听中" : "○ 已暂停"}</span>
         </div>
       </div>
+
       <div class="group-metrics" title="${escapeHtml(metricTitle)}">
         <div>
-          <div class="metric-num">${g.pending_messages}</div>
+          <div class="metric-num ${pendingCls}">${g.pending_messages.toLocaleString()}</div>
           <div class="metric-lbl">待总结新消息</div>
         </div>
         <div>
-          <div class="metric-num">${g.today_messages}</div>
+          <div class="metric-num">${g.today_messages.toLocaleString()}</div>
           <div class="metric-lbl">今日消息</div>
         </div>
         <div>
-          <div class="metric-num">${g.total_messages_7d}</div>
-          <div class="metric-lbl">${hasWl ? `白名单库存 / ${g.archive_count}存档` : `库存消息 / ${g.archive_count}存档`}</div>
+          <div class="metric-num">${g.total_messages_7d.toLocaleString()}</div>
+          <div class="metric-lbl">${hasWl ? `白名单库存` : `${retentionDays}天库存`} / ${g.archive_count}存档</div>
         </div>
       </div>
-      <div class="muted small">上次总结：${formatTime(g.last_summary_ts)}${styleShort ? ` · 🎨 ${escapeHtml(styleShort)}` : ""}${hasWl ? ` · 🛡️ 已屏蔽非白名单` : ""}</div>
-      <div class="group-actions">
-        <select id="range-${escapeHtml(g.group_id)}">
-          <option value="incremental">增量（上次至今）</option>
+
+      <div class="group-actions-primary">
+        <select id="range-${escapeHtml(g.group_id)}" onchange="onGroupRangeChange('${gidArg}')">
+          <option value="incremental">增量（未读新消息）</option>
           <option value="today">今天全天</option>
           <option value="yesterday">昨天全天</option>
-          <option value="3days">最近 3 天</option>
-          <option value="7days">最近 7 天</option>
+          <option value="this_week">本周汇总（周一至今）</option>
+          <option value="last_week">上周周报（上周一~周日）</option>
+          <option value="custom">自定义日期范围...</option>
         </select>
-        <button class="btn btn-primary btn-sm" onclick="startSummary('${gidArg}')">⚡ 生成总结</button>
-        <button class="btn btn-ghost btn-sm" onclick="previewGroupMessages('${gidArg}', '${gnameArg}')">👀 原消息</button>
-        <button class="btn ${hasWl ? "btn-secondary" : "btn-ghost"} btn-sm" onclick="openMemberPickerForDashboard('${gidArg}', '${gnameArg}')" title="设置只看该群指定成员的消息，屏蔽其他人">👤 ${hasWl ? `白名单(${allowed.length})` : "成员白名单"}</button>
-        ${onebotConnected && /^\d+$/.test(g.group_id) ? `<button class="btn btn-secondary btn-sm" onclick="pullHistory('${gidArg}')">📥 补抓</button>` : ""}
+        <button type="button" class="btn btn-primary btn-sm" onclick="startSummary('${gidArg}')">⚡ 生成总结</button>
+        ${latestBtnHtml}
+      </div>
+
+      <div id="custom-range-${escapeHtml(g.group_id)}" class="group-custom-date-row hidden">
+        <span>📅 日期：</span>
+        <input type="date" id="start-${escapeHtml(g.group_id)}" value="${getDateOffsetStr(-2)}" />
+        <span>至</span>
+        <input type="date" id="end-${escapeHtml(g.group_id)}" value="${getDateOffsetStr(0)}" />
+      </div>
+
+      <div class="group-actions-tools">
+        <div class="group-tool-btns">
+          <button type="button" class="tool-link-btn" onclick="previewGroupMessages('${gidArg}', '${gnameArg}')">👀 原消息</button>
+          <button type="button" class="tool-link-btn ${hasWl ? "tool-wl-active" : ""}" onclick="openMemberPickerForDashboard('${gidArg}', '${gnameArg}')" title="${hasWl ? `已屏蔽非白名单成员，当前仅看 ${allowed.length} 人（点击修改）` : "点击设置只看指定成员，屏蔽其他人"}">👤 ${hasWl ? `仅看 ${allowed.length} 人` : "成员白名单"}</button>
+          ${onebotConnected && /^\d+$/.test(g.group_id) ? `<button type="button" class="tool-link-btn" onclick="pullHistory('${gidArg}')">📥 补抓离线</button>` : ""}
+        </div>
+        <span class="group-last-sum" title="上次总结时间">上次总结: ${escapeHtml(formatShortTime(g.last_summary_ts))}</span>
       </div>
     </div>
   `;
   }).join("");
+
+  if (isCustomSort) {
+    bindGroupCardDragEvents();
+  }
 }
 
-async function startSummary(groupId, overrideRange = null) {
+function bindGroupCardDragEvents() {
+  const container = document.getElementById("group-cards");
+  const cards = container.querySelectorAll(".group-card[draggable='true']");
+
+  cards.forEach((card) => {
+    card.addEventListener("dragstart", (e) => {
+      if (e.target && e.target.closest && e.target.closest("button, select, input, a")) {
+        e.preventDefault();
+        return;
+      }
+      draggedGroupId = card.dataset.groupId;
+      card.classList.add("is-dragging");
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", draggedGroupId);
+    });
+
+    card.addEventListener("dragover", (e) => {
+      if (!draggedGroupId || card.dataset.groupId === draggedGroupId) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      card.classList.add("drag-over");
+    });
+
+    card.addEventListener("dragleave", () => {
+      card.classList.remove("drag-over");
+    });
+
+    card.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      card.classList.remove("drag-over");
+      const targetId = card.dataset.groupId;
+      if (!draggedGroupId || !targetId || draggedGroupId === targetId || !currentDashboard) return;
+
+      const list = [...(currentDashboard.groups || [])];
+      const fromIdx = list.findIndex((g) => g.group_id === draggedGroupId);
+      const toIdx = list.findIndex((g) => g.group_id === targetId);
+      if (fromIdx < 0 || toIdx < 0) return;
+
+      const [moved] = list.splice(fromIdx, 1);
+      list.splice(toIdx, 0, moved);
+      currentDashboard.groups = list;
+      renderGroupCards(list, currentDashboard.onebot.connected, currentDashboard.retention_days);
+      syncGroupSelectors();
+
+      try {
+        await api("/api/groups/reorder", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ group_ids: list.map((g) => g.group_id) }),
+        });
+        showToast("已保存新的群聊顺序", "success");
+      } catch (err) {
+        showToast(`保存排序失败: ${err.message}`, "error");
+        loadDashboard();
+      }
+    });
+
+    card.addEventListener("dragend", () => {
+      draggedGroupId = null;
+      container.querySelectorAll(".group-card").forEach((c) => {
+        c.classList.remove("is-dragging", "drag-over");
+      });
+    });
+  });
+}
+
+function renderRecentArchives(items) {
+  const sec = document.getElementById("recent-archives-section");
+  const grid = document.getElementById("recent-archives-grid");
+  if (!sec || !grid) return;
+
+  if (!items || !items.length) {
+    sec.classList.add("hidden");
+    grid.innerHTML = "";
+    return;
+  }
+
+  sec.classList.remove("hidden");
+  grid.innerHTML = items.map((item) => {
+    const m = item.range_mode || "incremental";
+    const mCls = m === "today" ? "mode-today" : m === "incremental" ? "mode-incremental" : "";
+    return `
+      <div class="recent-arc-card" onclick="switchTabAndOpenArchive(${item.id})" title="点击阅读完整精读日报">
+        <div class="recent-arc-top">
+          <div class="recent-arc-group">${escapeHtml(item.group_name)}</div>
+          <span class="mode-badge ${mCls}">${escapeHtml(getModeLabel(m))}</span>
+        </div>
+        <div class="recent-arc-date">📅 ${escapeHtml(item.summary_date)}</div>
+        <div class="recent-arc-meta">${item.message_count} 条消息 · ${item.total_tokens.toLocaleString()} Token · ${escapeHtml(formatShortTime(item.created_at))}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+document.querySelectorAll("#group-sort-tabs .sort-seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    groupSortMode = btn.dataset.sort || "custom";
+    document.querySelectorAll("#group-sort-tabs .sort-seg-btn").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+    });
+    if (currentDashboard) {
+      renderGroupCards(
+        currentDashboard.groups || [],
+        Boolean(currentDashboard.onebot && currentDashboard.onebot.connected),
+        currentDashboard.retention_days
+      );
+    }
+  });
+});
+
+function onGroupRangeChange(groupId) {
   const sel = document.getElementById(`range-${groupId}`);
-  const rangeMode = overrideRange || (sel ? sel.value : "incremental");
+  const row = document.getElementById(`custom-range-${groupId}`);
+  if (!sel || !row) return;
+  row.classList.toggle("hidden", sel.value !== "custom");
+}
+
+async function executeSummary(groupId, rangeMode, startDate = null, endDate = null) {
   try {
+    const payload = { group_id: groupId, range_mode: rangeMode, async_mode: true };
+    if (rangeMode === "custom") {
+      payload.start_date = startDate;
+      payload.end_date = endDate;
+    }
     const res = await api("/api/summarize", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ group_id: groupId, range_mode: rangeMode, async_mode: true }),
+      body: JSON.stringify(payload),
     });
     showTaskBanner(res.task_id);
   } catch (err) {
     showToast(`触发总结失败: ${err.message}`, "error");
   }
 }
+
+function closeOverlapGuard() {
+  document.getElementById("modal-overlap-guard").classList.add("hidden");
+  pendingSummaryCheck = null;
+}
+
+function openArchiveFromGuard(summaryId) {
+  closeOverlapGuard();
+  switchTabAndOpenArchive(summaryId);
+}
+
+async function startSummary(groupId, overrideRange = null, skipCheck = false) {
+  const sel = document.getElementById(`range-${groupId}`);
+  const rangeMode = overrideRange || (sel ? sel.value : "incremental");
+  let startDate = null;
+  let endDate = null;
+  if (rangeMode === "custom") {
+    startDate = document.getElementById(`start-${groupId}`)?.value || "";
+    endDate = document.getElementById(`end-${groupId}`)?.value || startDate;
+    if (!startDate) {
+      showToast("请先选择自定义开始日期", "error");
+      return;
+    }
+  }
+
+  if (skipCheck) {
+    await executeSummary(groupId, rangeMode, startDate, endDate);
+    return;
+  }
+
+  try {
+    const chk = await api("/api/summarize/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        group_id: groupId,
+        range_mode: rangeMode,
+        start_date: startDate,
+        end_date: endDate,
+      }),
+    });
+
+    if (chk.message_count === 0) {
+      showToast(`「${chk.group_name}」在【${chk.time_range}】范围内暂无新消息可总结`, "info");
+      return;
+    }
+
+    if (chk.should_warn) {
+      pendingSummaryCheck = { groupId, rangeMode, startDate, endDate };
+      document.getElementById("og-reason").textContent = chk.warning_reason;
+      const listEl = document.getElementById("og-list");
+      listEl.innerHTML = (chk.overlap_items || []).map((o) => `
+        <div class="og-item">
+          <span>📅 <strong>${escapeHtml(o.summary_date)}</strong> · ${escapeHtml(getModeLabel(o.range_mode))} · ${o.message_count} 条消息</span>
+          <span class="og-item-link" onclick="openArchiveFromGuard(${o.id})">直接阅读 →</span>
+        </div>
+      `).join("");
+
+      const incBtn = document.getElementById("og-btn-incremental");
+      const proceedBtn = document.getElementById("og-btn-proceed");
+      proceedBtn.textContent = `🔄 仍按原范围总结 (${chk.message_count} 条)`;
+      if (chk.pending_messages > 0 && rangeMode !== "incremental") {
+        incBtn.classList.remove("hidden");
+        incBtn.textContent = `⚡ 改用增量（只总结未读 ${chk.pending_messages} 条）`;
+      } else {
+        incBtn.classList.add("hidden");
+      }
+      document.getElementById("modal-overlap-guard").classList.remove("hidden");
+      return;
+    }
+
+    await executeSummary(groupId, rangeMode, startDate, endDate);
+  } catch (err) {
+    // 预检接口异常时降级直接触发总结，不阻断核心流程
+    await executeSummary(groupId, rangeMode, startDate, endDate);
+  }
+}
+
+document.getElementById("og-btn-proceed").addEventListener("click", async () => {
+  if (!pendingSummaryCheck) return;
+  const p = pendingSummaryCheck;
+  closeOverlapGuard();
+  await executeSummary(p.groupId, p.rangeMode, p.startDate, p.endDate);
+});
+
+document.getElementById("og-btn-incremental").addEventListener("click", async () => {
+  if (!pendingSummaryCheck) return;
+  const p = pendingSummaryCheck;
+  closeOverlapGuard();
+  await executeSummary(p.groupId, "incremental");
+});
 
 function showTaskBanner(taskId) {
   const banner = document.getElementById("task-banner");
@@ -734,11 +1094,10 @@ function buildChatTimelineHtml(items, { keyword, senderFilter, hideNoise, sender
   const daySet = new Set();
   const hourCounts = new Map();
   const hourKeyOf = (ts) => {
-    const d = new Date(ts * 1000);
-    const pad = (n) => String(n).padStart(2, "0");
-    const day = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const p = getDatePartsInTz(ts);
+    const day = `${p.year}-${p.month}-${p.day}`;
     daySet.add(day);
-    return { key: `${day}_${pad(d.getHours())}`, day, md: `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, hour: pad(d.getHours()) };
+    return { key: `${day}_${p.hour}`, day, md: `${p.month}-${p.day}`, hour: p.hour };
   };
   for (const m of ordered) {
     const info = hourKeyOf(m.timestamp);
@@ -1094,6 +1453,8 @@ const MODE_LABELS = {
   today: "今天全天",
   incremental: "增量",
   yesterday: "昨天全天",
+  this_week: "本周汇总",
+  last_week: "上周周报",
   "3days": "近3天",
   "7days": "近7天",
   custom: "自定义",
@@ -1217,9 +1578,8 @@ function getAvatarStyle(name) {
 
 function formatClock(ts) {
   if (!ts) return "";
-  const d = new Date(ts * 1000);
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const p = getDatePartsInTz(ts);
+  return `${p.hour}:${p.minute}:${p.second}`;
 }
 
 function formatSourceText(text, keyword) {
@@ -1455,7 +1815,7 @@ document.getElementById("btn-ask-qa").addEventListener("click", async () => {
 
 // ---------- 4. 零风控手动导入 ----------
 
-document.getElementById("imp-date").value = new Date().toISOString().slice(0, 10);
+document.getElementById("imp-date").value = getDateOffsetStr(0);
 
 async function doManualImport(autoSummarize) {
   const gid = document.getElementById("imp-group-id").value.trim() || "manual_group";
@@ -1503,10 +1863,14 @@ async function loadSettings() {
   try {
     const cfg = await api("/api/config");
     currentConfig = cfg;
+    updateSideTimezoneBadge(cfg.timezone || "Asia/Shanghai");
+    const tzSel = document.getElementById("cfg-timezone");
+    if (tzSel) tzSel.value = cfg.timezone || "Asia/Shanghai";
 
     document.getElementById("cfg-llm-base-url").value = cfg.llm.base_url;
     document.getElementById("cfg-llm-api-key").value = cfg.llm.api_key;
     document.getElementById("cfg-llm-model").value = cfg.llm.model;
+    document.getElementById("cfg-llm-map-model").value = cfg.llm.map_model || "";
     document.getElementById("cfg-llm-chunk-chars").value = cfg.llm.chunk_max_chars;
     document.getElementById("cfg-llm-silence").value = cfg.llm.silence_split_minutes;
     document.getElementById("cfg-llm-temp").value = cfg.llm.temperature;
@@ -1836,9 +2200,15 @@ document.getElementById("btn-fetch-models").addEventListener("click", async () =
     document.getElementById("fetched-models-datalist").innerHTML = list.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
     const chips = document.getElementById("fetched-models-chips");
     chips.innerHTML = list.slice(0, 24).map((m) =>
-      `<span class="model-chip" onclick="document.getElementById('cfg-llm-model').value='${escapeHtml(m)}'">${escapeHtml(m)}</span>`
+      `<span class="model-chip" onclick="document.getElementById('cfg-llm-model').value='${escapeJsArg(m)}'">${escapeHtml(m)}</span>`
     ).join("");
-    showToast(`成功拉取 ${list.length} 个可用模型，点击下方标签即可选用`, "success");
+    const mapChips = document.getElementById("fetched-map-models-chips");
+    if (mapChips) {
+      mapChips.innerHTML = list.slice(0, 24).map((m) =>
+        `<span class="model-chip" onclick="document.getElementById('cfg-llm-map-model').value='${escapeJsArg(m)}'">${escapeHtml(m)}</span>`
+      ).join("");
+    }
+    showToast(`成功拉取 ${list.length} 个可用模型，点击下方标签可分别选用主模型与 Map 提炼模型`, "success");
   } catch (err) {
     showToast(err.message, "error");
   } finally {
@@ -1896,11 +2266,13 @@ document.getElementById("btn-save-config").addEventListener("click", async () =>
 
   const payload = {
     ...currentConfig,
+    timezone: document.getElementById("cfg-timezone")?.value || "Asia/Shanghai",
     llm: {
       ...currentConfig.llm,
       base_url: document.getElementById("cfg-llm-base-url").value.trim(),
       api_key: document.getElementById("cfg-llm-api-key").value,
       model: document.getElementById("cfg-llm-model").value.trim(),
+      map_model: document.getElementById("cfg-llm-map-model").value.trim(),
       chunk_max_chars: Number(document.getElementById("cfg-llm-chunk-chars").value) || 12000,
       silence_split_minutes: Number(document.getElementById("cfg-llm-silence").value) || 20,
       temperature: Number(document.getElementById("cfg-llm-temp").value) || 0.3,
