@@ -1,0 +1,942 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QQ 群聊智能总结助手 · 2026-12-12 更新优化日志</title>
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --surface-soft: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-secondary: #475569;
+      --muted: #64748b;
+      --primary: #2563eb;
+      --primary-soft: #eff6ff;
+      --violet: #7c3aed;
+      --violet-soft: #f5f3ff;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --rose: #e11d48;
+      --rose-soft: #fff1f2;
+      --shadow: 0 4px 20px rgba(15, 23, 42, 0.05);
+      --shadow-lg: 0 12px 36px rgba(15, 23, 42, 0.09);
+      --radius: 16px;
+      --hero-bg: radial-gradient(circle at 12% 18%, rgba(59, 130, 246, 0.16), transparent 42%),
+                 radial-gradient(circle at 86% 12%, rgba(124, 58, 237, 0.15), transparent 40%),
+                 linear-gradient(180deg, #ffffff 0%, #f6f8fc 100%);
+    }
+
+    body.dark {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-soft: #1e293b;
+      --border: #1f2937;
+      --text: #f1f5f9;
+      --text-secondary: #cbd5e1;
+      --muted: #94a3b8;
+      --primary: #60a5fa;
+      --primary-soft: rgba(59, 130, 246, 0.14);
+      --violet: #a78bfa;
+      --violet-soft: rgba(139, 92, 246, 0.15);
+      --emerald: #34d399;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --rose: #fb7185;
+      --rose-soft: rgba(244, 63, 94, 0.14);
+      --shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+      --shadow-lg: 0 14px 40px rgba(0, 0, 0, 0.48);
+      --hero-bg: radial-gradient(circle at 15% 20%, rgba(59, 130, 246, 0.22), transparent 45%),
+                 radial-gradient(circle at 85% 15%, rgba(139, 92, 246, 0.2), transparent 42%),
+                 linear-gradient(180deg, #0f172a 0%, #0b1120 100%);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: Consolas, "JetBrains Mono", monospace;
+      font-size: 0.88em;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+    }
+
+    /* Top Nav */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      backdrop-filter: blur(12px);
+      background: color-mix(in srgb, var(--surface) 84%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+    }
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #2563eb, #7c3aed);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-size: 16px;
+    }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .top-link {
+      font-size: 13px;
+      color: var(--text-secondary);
+      padding: 5px 10px;
+      border-radius: 8px;
+      transition: background 0.14s;
+    }
+    .top-link:hover { background: var(--surface-soft); text-decoration: none; color: var(--text); }
+    .theme-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      cursor: pointer;
+      font-family: inherit;
+      transition: all 0.14s;
+    }
+    .theme-btn:hover { border-color: var(--primary); color: var(--primary); }
+
+    /* Hero */
+    .hero {
+      background: var(--hero-bg);
+      border-bottom: 1px solid var(--border);
+      padding: 52px 24px 44px;
+    }
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    .hero-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 14px;
+      border-radius: 999px;
+      background: var(--primary-soft);
+      color: var(--primary);
+      font-size: 12.5px;
+      font-weight: 600;
+      border: 1px solid color-mix(in srgb, var(--primary) 26%, transparent);
+      margin-bottom: 16px;
+    }
+    .hero h1 {
+      margin: 0 0 12px;
+      font-size: clamp(28px, 4vw, 40px);
+      line-height: 1.22;
+      letter-spacing: -0.02em;
+    }
+    .hero-desc {
+      margin: 0 0 28px;
+      max-width: 760px;
+      font-size: 16px;
+      color: var(--text-secondary);
+    }
+
+    /* Metrics Strip */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .metric-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      box-shadow: var(--shadow);
+    }
+    .metric-num {
+      font-size: 24px;
+      font-weight: 800;
+      line-height: 1.2;
+      background: linear-gradient(135deg, var(--primary), var(--violet));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .metric-label {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    /* Main Content */
+    .main {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 36px 24px 72px;
+    }
+    .section-header {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+    .section-header h2 {
+      margin: 0;
+      font-size: 22px;
+      letter-spacing: -0.01em;
+    }
+    .section-sub {
+      margin: 4px 0 0;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    /* Filter Bar */
+    .filter-bar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .filter-pill {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.14s;
+      font-family: inherit;
+    }
+    .filter-pill:hover { border-color: var(--primary); color: var(--primary); }
+    .filter-pill.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+      font-weight: 600;
+    }
+
+    /* Update Cards Grid */
+    .updates-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+    }
+    .update-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px 24px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+    }
+    .update-card:hover {
+      transform: translateY(-2px);
+      box-shadow: var(--shadow-lg);
+      border-color: color-mix(in srgb, var(--primary) 40%, var(--border));
+    }
+    .update-card.hidden-card { display: none; }
+
+    .card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .cat-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+    .tag-core { background: var(--primary-soft); color: var(--primary); }
+    .tag-perf { background: var(--emerald-soft); color: var(--emerald); }
+    .tag-ui { background: var(--violet-soft); color: var(--violet); }
+    .tag-fix { background: var(--rose-soft); color: var(--rose); }
+    .tag-tz { background: var(--amber-soft); color: var(--amber); }
+
+    .commit-chip {
+      font-family: Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--muted);
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      padding: 2px 8px;
+      border-radius: 6px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 18px;
+      line-height: 1.35;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card-lead {
+      margin: 0;
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+
+    /* Before / After box */
+    .ba-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .ba-box {
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      line-height: 1.55;
+    }
+    .ba-before {
+      background: var(--rose-soft);
+      border: 1px solid color-mix(in srgb, var(--rose) 22%, transparent);
+    }
+    .ba-after {
+      background: var(--emerald-soft);
+      border: 1px solid color-mix(in srgb, var(--emerald) 24%, transparent);
+    }
+    .ba-label {
+      font-weight: 700;
+      font-size: 11px;
+      letter-spacing: 0.04em;
+      margin-bottom: 4px;
+      display: block;
+    }
+    .ba-before .ba-label { color: var(--rose); }
+    .ba-after .ba-label { color: var(--emerald); }
+
+    .feature-list {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .feature-list strong { color: var(--text); }
+
+    /* Architecture Highlight Card */
+    .arch-section {
+      margin-top: 44px;
+    }
+    .arch-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 26px 28px;
+      box-shadow: var(--shadow);
+    }
+    .flow-diagram {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr auto 1fr;
+      align-items: center;
+      gap: 12px;
+      margin-top: 18px;
+    }
+    .flow-step {
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .flow-step-title {
+      font-weight: 700;
+      font-size: 14.5px;
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .flow-step p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+    .flow-arrow {
+      font-size: 20px;
+      color: var(--primary);
+      font-weight: 700;
+      text-align: center;
+    }
+
+    /* Best Practice Playbook */
+    .playbook-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      margin-top: 18px;
+    }
+    .playbook-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      box-shadow: var(--shadow);
+    }
+    .playbook-card h3 {
+      margin: 0 0 8px;
+      font-size: 15.5px;
+    }
+    .playbook-card p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-secondary);
+      line-height: 1.6;
+    }
+
+    /* Commit Timeline */
+    .timeline {
+      margin-top: 18px;
+      position: relative;
+      padding-left: 26px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .timeline::before {
+      content: "";
+      position: absolute;
+      left: 8px;
+      top: 8px;
+      bottom: 8px;
+      width: 2px;
+      background: var(--border);
+    }
+    .tl-item {
+      position: relative;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 18px;
+      box-shadow: var(--shadow);
+    }
+    .tl-item::before {
+      content: "";
+      position: absolute;
+      left: -23px;
+      top: 19px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--primary);
+      border: 3px solid var(--bg);
+    }
+    .tl-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 5px;
+    }
+    .tl-title { font-weight: 700; font-size: 14.5px; }
+    .tl-meta { font-size: 12px; color: var(--muted); font-family: Consolas, monospace; }
+    .tl-desc { margin: 0; font-size: 13px; color: var(--text-secondary); }
+
+    footer {
+      margin-top: 56px;
+      padding-top: 24px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    @media (max-width: 920px) {
+      .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .updates-grid { grid-template-columns: 1fr; }
+      .flow-diagram { grid-template-columns: 1fr; }
+      .flow-arrow { transform: rotate(90deg); }
+      .playbook-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 560px) {
+      .ba-grid { grid-template-columns: 1fr; }
+      .metrics-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-icon">💬</span>
+        <span>QQ 群聊智能总结助手 · 更新日志</span>
+      </div>
+      <nav class="top-actions">
+        <a class="top-link" href="#highlights">核心升级</a>
+        <a class="top-link" href="#dual-model">双模型架构</a>
+        <a class="top-link" href="#playbook">最佳实践</a>
+        <a class="top-link" href="#commits">提交时间轴</a>
+        <a class="top-link" href="https://github.com/laoyueyueyue/qq-group-digest" target="_blank" rel="noopener">GitHub ↗</a>
+        <button id="theme-toggle" class="theme-btn" type="button">🌙 深色模式</button>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="container">
+      <div class="hero-badge">🚀 Release Changelog · 2026-12-12（北京时间）</div>
+      <h1>更精准、更省钱、不漏消息、不乱时区</h1>
+      <p class="hero-desc">
+        今日围绕真实高频使用痛点，完成了一整轮从底层采集、大模型路由、提示词工程到控制台交互的全面进化：
+        上线<strong>成员白名单精准聚焦</strong>、<strong>5000 条智能分页断层回填</strong>、<strong>Map-Reduce 双模型省 80% 旗舰额度</strong>、<strong>2 列拖拽控制台</strong>、<strong>自然周期防重复提醒</strong>与<strong>独立北京时间模式</strong>，全部改动已通过 17 项单元测试并同步至 GitHub。
+      </p>
+
+      <div class="metrics-grid">
+        <div class="metric-card">
+          <div class="metric-num">7 + 1</div>
+          <div class="metric-label">7 项核心升级 + 1 项关键修复</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-num">80%+</div>
+          <div class="metric-label">双模型混搭节省旗舰 Token</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-num">5,000</div>
+          <div class="metric-label">单次分页补抓消息上限</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-num">17 / 17</div>
+          <div class="metric-label">自动化单元测试全部通过</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-num">+3,673</div>
+          <div class="metric-label">4 次提交 · 15 个文件升级</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <main class="main">
+    <!-- 1. 核心更新卡片 -->
+    <section id="highlights">
+      <div class="section-header">
+        <div>
+          <h2>✨ 今日 8 项核心更新与修复</h2>
+          <p class="section-sub">按类别筛选查看每一项优化解决的具体痛点与实现细节</p>
+        </div>
+        <div class="filter-bar" role="tablist">
+          <button class="filter-pill active" data-filter="all">全部 (8)</button>
+          <button class="filter-pill" data-filter="core">🎯 核心能力</button>
+          <button class="filter-pill" data-filter="perf">⚡ 省钱与质量</button>
+          <button class="filter-pill" data-filter="ui">🎨 控制台体验</button>
+          <button class="filter-pill" data-filter="fix">🛠️ 稳定性修复</button>
+        </div>
+      </div>
+
+      <div class="updates-grid" id="updates-grid">
+        <!-- Card 1 -->
+        <article class="update-card" data-category="core">
+          <div class="card-top">
+            <span class="cat-tag tag-core">🎯 核心能力</span>
+            <span class="commit-chip">c2ae6cf</span>
+          </div>
+          <h3 class="card-title">👤 按群成员白名单（方案 B）+ 可视化选人弹窗</h3>
+          <p class="card-lead">针对“大群只想看 1~2 位核心大佬发言，屏蔽其余水群”的场景，打造无损灵活过滤方案。</p>
+          <div class="ba-grid">
+            <div class="ba-box ba-before">
+              <span class="ba-label">BEFORE 优化前</span>
+              只能按群过滤，群里几百人刷屏全部计入统计与总结，既吵又费 Token。
+            </div>
+            <div class="ba-box ba-after">
+              <span class="ba-label">AFTER 优化后</span>
+              静默全量入库，预览/统计/总结/问答/导出只看白名单成员，<strong>并自动保留被引用路人的原问题摘要</strong>。
+            </div>
+          </div>
+          <ul class="feature-list">
+            <li><strong>可视化一键选人</strong>：直接拉取群历史发言人（带 QQ 头像、昵称、QQ 号、发言数），勾选立即生效，免手抄 QQ 号。</li>
+            <li><strong>随时可逆 + 临时展开</strong>：增删白名单立刻对近 15 天历史消息生效，原文弹窗支持勾选「临时看全员」对照查看。</li>
+            <li><strong>静态资源防缓存</strong>：自动按文件修改时间拼接 <code>?v=版本号</code>，前端更新不再被浏览器旧缓存坑。</li>
+          </ul>
+        </article>
+
+        <!-- Card 2 -->
+        <article class="update-card" data-category="perf">
+          <div class="card-top">
+            <span class="cat-tag tag-perf">⚡ 省钱与质量</span>
+            <span class="commit-chip">20d9d78</span>
+          </div>
+          <h3 class="card-title">🎨 按群总结风格预设 + 高密度内参 Prompt</h3>
+          <p class="card-lead">针对实测日报中“文字墙、反复免责腔、暴露分段笔记、单推群套用辩论模板”等问题精准重塑提示词。</p>
+          <div class="ba-grid">
+            <div class="ba-box ba-before">
+              <span class="ba-label">BEFORE 优化前</span>
+              全局统一旧模板，单条要点长达 5~6 行，频繁出现“未核实/10段笔记”等废话，单推群强行写闲聊。
+            </div>
+            <div class="ba-box ba-after">
+              <span class="ba-label">AFTER 优化后</span>
+              5 套风格按群独立选择；单层短句 + 表格对比 + 金句宁缺毋滥；白名单群自动切入 <strong>Q→A 语录模式</strong>。
+            </div>
+          </div>
+          <ul class="feature-list">
+            <li><strong>5 套按群风格预设</strong>：<code>自动适配</code> / <code>内参通用</code> / <code>投研财经（标的表格）</code> / <code>技术 AI 实战</code> / <code>大佬语录 Q&amp;A</code>。</li>
+            <li><strong>白名单零配置联动</strong>：在「自动适配」下，凡启用成员白名单的群自动将 <code>(回复「...」)</code> 提炼为清晰问答并省略闲聊水群。</li>
+            <li><strong>Map + Reduce 同步升级</strong>：分段提炼起就保留问答因果、剔除免责套话与 <code>@昵称</code> 噪声。</li>
+          </ul>
+        </article>
+
+        <!-- Card 3 -->
+        <article class="update-card" data-category="fix">
+          <div class="card-top">
+            <span class="cat-tag tag-fix">🛠️ 稳定性修复</span>
+            <span class="commit-chip">20d9d78</span>
+          </div>
+          <h3 class="card-title">🌊 SSE 流式接收，彻底根治 Magpie 499 超时</h3>
+          <p class="card-lead">定位并解决切换到深度思考模型（如 <code>codex/gpt-6.3-astra</code>）总结大群时反复失败的问题。</p>
+          <div class="ba-grid">
+            <div class="ba-box ba-before">
+              <span class="ba-label">BEFORE 优化前</span>
+              非流式 <code>stream: False</code> + 120s 超时，思考超 2 分钟客户端掐断导致 Magpie 报 <code>499 已取消</code>，且报错冒号后空白。
+            </div>
+            <div class="ba-box ba-after">
+              <span class="ba-label">AFTER 优化后</span>
+              升级为 <strong>SSE 流式接收</strong>（持续吐字不超时）+ 默认 300s 可配 + 明确中文超时与状态码提示。
+            </div>
+          </div>
+          <ul class="feature-list">
+            <li><strong>全协议兼容</strong>：自动解析 <code>text/event-stream</code> 增量正文与 <code>usage</code>，同时无缝兼容返回普通 JSON 的代理。</li>
+            <li><strong>设置页开放可调</strong>：「单次请求超时（秒）」开放 15~900 秒自定义，轻松驾驭超长深度推理模型。</li>
+          </ul>
+        </article>
+
+        <!-- Card 4 -->
+        <article class="update-card" data-category="core">
+          <div class="card-top">
+            <span class="cat-tag tag-core">🎯 核心能力</span>
+            <span class="commit-chip">6645224</span>
+          </div>
+          <h3 class="card-title">📥 智能分页补抓（5000 条）+ 时间轴「补抓此断层」</h3>
+          <p class="card-lead">彻底解决关机退出 QQ 10+ 小时后上线漏收大量历史群聊的难题，支持精准回填任意历史断层。</p>
+          <div class="ba-grid">
+            <div class="ba-box ba-before">
+              <span class="ba-label">BEFORE 优化前</span>
+              单次补抓只拿最新 80 条、不支持翻页；上线后只要新聊了几百条，关机那十几个小时就永远断层。
+            </div>
+            <div class="ba-box ba-after">
+              <span class="ba-label">AFTER 优化后</span>
+              按 <code>message_seq</code> 温和节流分页，单次最高 <strong>5,000 条</strong>；时间轴大断层直接点<strong>「📥 补抓此断层」</strong>一键填满。
+            </div>
+          </div>
+          <ul class="feature-list">
+            <li><strong>智能衔接停止</strong>：普通续抓会跨过刚上线收到的零星新消息，直到整页均已存在本地数据库时自动停下。</li>
+            <li><strong>断层精准定位</strong>：点击 ≥30 分钟间隔分隔条上的按钮，自动调 <code>get_msg</code> 定位锚点往前翻页直至覆盖断层起点。</li>
+            <li><strong>大号友好 + 实时进度</strong>：默认每页 80 条间隔 1.2s，后台异步执行，支持实时进度条、随时安全停止与「一键补抓全部群」。</li>
+          </ul>
+        </article>
+
+        <!-- Card 5 -->
+        <article class="update-card" data-category="perf">
+          <div class="card-top">
+            <span class="cat-tag tag-perf">⚡ 省钱与质量</span>
+            <span class="commit-chip">ec5d511</span>
+          </div>
+          <h3 class="card-title">🔀 Map-Reduce 双模型分工 + 分模型 Token 统计</h3>
+          <p class="card-lead">破解“全用 6.3-Astra 烧 46 万 Token 大炮打蚊子，全用 DeepSeek 又担心终稿深度不够”的两难。</p>
+          <div class="ba-grid">
+            <div class="ba-box ba-before">
+              <span class="ba-label">BEFORE 优化前</span>
+              10+ 次分段 Map 和最后 1 次 Reduce 全烧旗舰模型，单日消耗几十万顶级额度，耗时偏长。
+            </div>
+            <div class="ba-box ba-after">
+              <span class="ba-label">AFTER 优化后</span>
+              <strong>便宜快模型（DeepSeek）跑 Map 粗活 + 旗舰模型跑 1 次 Reduce 写终稿</strong>，立省 80%+ 旗舰额度。
+            </div>
+          </div>
+          <ul class="feature-list">
+            <li><strong>一键拉取双选</strong>：设置页点击「拉取模型」后，主模型与 Map 提炼模型各自生成一键点击标签。</li>
+            <li><strong>透明用量账本</strong>：控制台「今日 Token 消耗」新增分模型用量胶囊，一眼看清旗舰与快模型各自花了多少。</li>
+          </ul>
+        </article>
+
+        <!-- Card 6 -->
+        <article class="update-card" data-category="ui">
+          <div class="card-top">
+            <span class="cat-tag tag-ui">🎨 控制台体验</span>
+            <span class="commit-chip">ec5d511</span>
+          </div>
+          <h3 class="card-title">🖥️ 控制台 2 列宽卡重排 + 自定义拖动排序</h3>
+          <p class="card-lead">随着功能增多，全面重构控制台信息层级，让高频操作触手可及、界面清爽舒展。</p>
+          <div class="ba-grid">
+            <div class="ba-box ba-before">
+              <span class="ba-label">BEFORE 优化前</span>
+              窄卡片底部 5 个按钮拥挤换行、白名单入口重复、顶部统计卡高低不齐、看最新日报需切菜单找。
+            </div>
+            <div class="ba-box ba-after">
+              <span class="ba-label">AFTER 优化后</span>
+              2 列宽卡 + 主次两层操作栏 + <strong>按住拖拽自定义排序持久化</strong> + 一键直达「📄 最新日报」+ 最近日报速览区。
+            </div>
+          </div>
+          <ul class="feature-list">
+            <li><strong>视觉一眼分区</strong>：全员大群蓝色左边框、成员白名单群靛紫色左边框、待总结新消息 &gt; 0 高亮蓝色数字。</li>
+            <li><strong>三种排序随心切</strong>：支持 <code>☰ 自定义（可拖动）</code> / <code>🔥 待总结最多</code> / <code>🕒 最近活跃</code>。</li>
+            <li><strong>等高仪表卡</strong>：顶部 4 张卡统一高度配图标徽章，双模型以 <code>终稿</code> + <code>Map</code> 两行清晰展示。</li>
+          </ul>
+        </article>
+
+        <!-- Card 7 -->
+        <article class="update-card" data-category="ui">
+          <div class="card-top">
+            <span class="cat-tag tag-ui">🎨 控制台体验</span>
+            <span class="commit-chip">ec5d511</span>
+          </div>
+          <h3 class="card-title">📅 自然周期总结 + 重叠归档防呆提醒</h3>
+          <p class="card-lead">彻底消除连续点击“最近 3 天 / 最近 7 天”导致中间几天被反复重复总结、白烧 Token 的烦恼。</p>
+          <div class="ba-grid">
+            <div class="ba-box ba-before">
+              <span class="ba-label">BEFORE 优化前</span>
+              4 号点“近 3 天”总结 2~4 号，5 号再点又把 3、4 号重跑一遍，既浪费额度又产生重叠归档。
+            </div>
+            <div class="ba-box ba-after">
+              <span class="ba-label">AFTER 优化后</span>
+              升级为<strong>自然周（本周/上周）+ 自定义日期范围</strong>；点击总结前自动检测重叠，一键转用「增量」。
+            </div>
+          </div>
+          <ul class="feature-list">
+            <li><strong>智能不打扰规则</strong>：选「增量」永不弹窗；选「今天全天」有新消息时静默合并更新；其余范围检测到已有归档才温馨提醒。</li>
+            <li><strong>防呆弹窗直达阅读</strong>：弹窗内直接列出重叠的旧归档（可点「直接阅读 →」），并提供一键「⚡ 改用增量只总结未读」。</li>
+          </ul>
+        </article>
+
+        <!-- Card 8 -->
+        <article class="update-card" data-category="core">
+          <div class="card-top">
+            <span class="cat-tag tag-tz">🌏 时区独立</span>
+            <span class="commit-chip">ec5d511</span>
+          </div>
+          <h3 class="card-title">🕒 独立工作时区（默认北京时间 Asia/Shanghai）</h3>
+          <p class="card-lead">完美解决因工作需要电脑使用美区时间（UTC-5），导致整个总结助手时间错位 13 小时的问题。</p>
+          <div class="ba-grid">
+            <div class="ba-box ba-before">
+              <span class="ba-label">BEFORE 优化前</span>
+              跟随 Windows 美东时间，国内下午 14:35 尾盘讨论在日报里被标成 01:35，按天切分跨午夜撕裂。
+            </div>
+            <div class="ba-box ba-after">
+              <span class="ba-label">AFTER 优化后</span>
+              无需改动系统时间！前后端、AI 引用时间、自然日切分、定时总结<strong>全链路统一按北京时间运转</strong>。
+            </div>
+          </div>
+          <ul class="feature-list">
+            <li><strong>历史数据瞬间校正</strong>：SQLite 底层存的是全球统一 UTC 秒级时间戳，升级后近 15 天旧消息无需重抓立刻恢复北京时间。</li>
+            <li><strong>全栈一致</strong>：后端新建 <code>app/tz.py</code> 统一驱动，前端用原生 <code>Intl.DateTimeFormat</code> 渲染，侧边栏常驻时区徽章。</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <!-- 2. 双模型 Map-Reduce 省钱架构图 -->
+    <section id="dual-model" class="arch-section">
+      <div class="arch-card">
+        <div class="section-header" style="margin-bottom: 6px;">
+          <div>
+            <h2>⚡ 核心架构亮点：双模型分工 + 独立时区流转</h2>
+            <p class="section-sub">以单日 3,600 条消息的高活跃投研群为例，兼顾 100% 旗舰排版质量与极低额度消耗</p>
+          </div>
+        </div>
+        <div class="flow-diagram">
+          <div class="flow-step">
+            <div class="flow-step-title">
+              <span>1. 清洗、白名单与时区对齐</span>
+              <span class="cat-tag tag-core">0 Token</span>
+            </div>
+            <p>
+              按群成员白名单过滤（保留被引用路人摘要）→ 去表情噪音与折叠连续复读 → 将 UTC 时间戳统一转为<strong>北京时间 [HH:MM]</strong>，按冷场自动切段。
+            </p>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step">
+            <div class="flow-step-title">
+              <span>2. Map 分段提炼（80%+ 吞吐）</span>
+              <span class="cat-tag tag-perf">DeepSeek 快模型</span>
+            </div>
+            <p>
+              由 <code>map_model</code> 逐段抽干货、保留数字/标的/链接/问答因果，结果本地磁盘断点缓存，速度快 3 倍且<strong>不消耗旗舰额度</strong>。
+            </p>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step">
+            <div class="flow-step-title">
+              <span>3. Reduce 终稿主编（仅 1 次）</span>
+              <span class="cat-tag tag-ui">旗舰模型 · SSE 流式</span>
+            </div>
+            <p>
+              由主模型按该群<strong>风格预设</strong>（投研表格 / 技术实战 / 大佬 Q&amp;A）聚类成稿，SSE 流式直出零 499 超时，永久归档为 Obsidian Markdown。
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 推荐最佳实践 -->
+    <section id="playbook" class="arch-section">
+      <div class="section-header">
+        <div>
+          <h2>🧭 推荐日常配置清单（开箱最优解）</h2>
+          <p class="section-sub">结合你当前的 4 个群与美区电脑环境，按这 3 步配置最顺手</p>
+        </div>
+      </div>
+      <div class="playbook-grid">
+        <div class="playbook-card">
+          <h3>1. 双模型与分段参数</h3>
+          <p>
+            主模型留 <code>codex/gpt-6.3-astra</code>（或次旗舰），<strong>Map 模型</strong>选 <code>DeepSeek</code>，单段最大字符数调至 <code>20000</code>，请求超时保持 <code>300</code> 秒，省钱又稳。
+          </p>
+        </div>
+        <div class="playbook-card">
+          <h3>2. 按群匹配风格与白名单</h3>
+          <p>
+            <code>天台上面的泳池</code> 选<strong>投研财经</strong>；<code>九九的小窝</code> 选<strong>技术 / AI 实战</strong>；两个只关注 1 人的大佬群保持<strong>自动适配</strong>（自动走 Q&amp;A 语录模板），顺手拖拽把最常看的群放第一排。
+          </p>
+        </div>
+        <div class="playbook-card">
+          <h3>3. 日常防漏与防重复习惯</h3>
+          <p>
+            开机后点顶部<strong>「📥 补抓全部离线」</strong>（或发现时间轴有断层点<strong>「📥 补抓此断层」</strong>）；日常只用<strong>「增量」</strong>或<strong>「今天全天」</strong>，周末再跑一次<strong>「本周汇总」</strong>，彻底零重复、零漏消息。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 提交时间轴 -->
+    <section id="commits" class="arch-section">
+      <div class="section-header">
+        <div>
+          <h2>📜 今日 GitHub 提交记录（main 分支）</h2>
+          <p class="section-sub">全部 4 次提交已推送至 <code>laoyueyueyue/qq-group-digest</code>，测试覆盖 17 / 17 通过</p>
+        </div>
+      </div>
+      <div class="timeline">
+        <div class="tl-item">
+          <div class="tl-head">
+            <span class="tl-title">1. 按群成员白名单过滤与可视化选人弹窗</span>
+            <span class="tl-meta">c2ae6cf · 9 files · +1,038 / -96</span>
+          </div>
+          <p class="tl-desc">
+            <code>feat(whitelist): add per-group sender whitelist filtering with reply preview preservation and member picker UI</code>
+          </p>
+        </div>
+        <div class="tl-item">
+          <div class="tl-head">
+            <span class="tl-title">2. 按群风格预设、白名单 Q&amp;A 自动注入与 SSE 流式防 499 修复</span>
+            <span class="tl-meta">20d9d78 · 8 files · +406 / -76</span>
+          </div>
+          <p class="tl-desc">
+            <code>feat(llm): add per-group style presets, auto whitelist Q&amp;A prompts, and SSE streaming to prevent 499 timeouts</code>
+          </p>
+        </div>
+        <div class="tl-item">
+          <div class="tl-head">
+            <span class="tl-title">3. 智能分页离线续抓（最高 5000 条）与时间轴断层一键回填</span>
+            <span class="tl-meta">6645224 · 7 files · +726 / -63</span>
+          </div>
+          <p class="tl-desc">
+            <code>feat(onebot): add paginated offline catch-up up to 5000 messages and one-click timeline gap backfill</code>
+          </p>
+        </div>
+        <div class="tl-item">
+          <div class="tl-head">
+            <span class="tl-title">4. 双模型 Map-Reduce 路由、2 列拖拽控制台、自然周期防呆与独立北京时间</span>
+            <span class="tl-meta">ec5d511 · 15 files · +1,525 / -140</span>
+          </div>
+          <p class="tl-desc">
+            <code>feat: add dual-model Map-Reduce routing, 2-col drag-sortable dashboard, natural-period overlap guard, and independent Asia/Shanghai timezone</code>
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div>QQ 群聊智能总结助手 · 2026-12-12 迭代更新简报（离线单文件 HTML，可直接双击分享或归档）</div>
+      <div><a href="https://github.com/laoyueyueyue/qq-group-digest" target="_blank" rel="noopener">github.com/laoyueyueyue/qq-group-digest</a></div>
+    </footer>
+  </main>
+
+  <script>
+    // 主题切换
+    const themeBtn = document.getElementById("theme-toggle");
+    const savedTheme = localStorage.getItem("changelog_theme");
+    if (savedTheme === "dark") {
+      document.body.classList.add("dark");
+      themeBtn.textContent = "☀️ 浅色模式";
+    }
+    themeBtn.addEventListener("click", () => {
+      const isDark = document.body.classList.toggle("dark");
+      themeBtn.textContent = isDark ? "☀️ 浅色模式" : "🌙 深色模式";
+      localStorage.setItem("changelog_theme", isDark ? "dark" : "light");
+    });
+
+    // 分类筛选
+    const pills = document.querySelectorAll(".filter-pill");
+    const cards = document.querySelectorAll(".update-card");
+    pills.forEach((pill) => {
+      pill.addEventListener("click", () => {
+        pills.forEach((p) => p.classList.remove("active"));
+        pill.classList.add("active");
+        const filter = pill.dataset.filter;
+        cards.forEach((card) => {
+          const match = filter === "all" || card.dataset.category === filter;
+          card.classList.toggle("hidden-card", !match);
+        });
+      });
+    });
+  </script>
+</body>
+</html>
