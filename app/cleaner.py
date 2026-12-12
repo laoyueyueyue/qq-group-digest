@@ -41,7 +41,7 @@ class CleanedLine:
     raw_count: int = 1
 
 
-def _is_pure_noise(msg: Dict[str, Any]) -> bool:
+def is_pure_noise(msg: Dict[str, Any]) -> bool:
     content = str(msg.get("content") or "").strip()
     if not content:
         return True
@@ -52,6 +52,10 @@ def _is_pure_noise(msg: Dict[str, Any]) -> bool:
     if ONLY_STICKERS_RE.match(content) and not msg.get("reply_preview"):
         return True
     return False
+
+
+# 向后兼容旧内部命名
+_is_pure_noise = is_pure_noise
 
 
 def _format_single_line(msg: Dict[str, Any], tz_name: Optional[str] = DEFAULT_TIMEZONE) -> str:
@@ -103,7 +107,7 @@ def clean_messages(
 
     filtered: List[Dict[str, Any]] = []
     for m in messages:
-        if _is_pure_noise(m):
+        if is_pure_noise(m):
             stats["dropped_noise"] += 1
             continue
         filtered.append(m)

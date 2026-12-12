@@ -2,10 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
+
+from app.prompts.defaults import (
+    DEFAULT_MAP_PROMPT,
+    DEFAULT_SUMMARY_PROMPT,
+    SUMMARY_STYLE_PRESETS,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -14,107 +22,6 @@ CACHE_DIR = DATA_DIR / "chunk_cache"
 AVATARS_DIR = DATA_DIR / "avatars"
 CONFIG_PATH = DATA_DIR / "config.json"
 DB_PATH = DATA_DIR / "qq_digest.db"
-
-DEFAULT_SUMMARY_PROMPT = """你是一位顶级的「每日内参」主编，擅长把冗杂的 QQ 群聊提炼成**一眼扫完、结构清爽、极高信息密度**的中文 Markdown 精读简报。
-
-### 核心写作铁律（务必严格遵守）：
-1. **禁止废话与机器腔**：
-   - **不要输出一级标题（`#`）**，系统会自动生成文档头；直接从 `## 📊 今日概览` 开始。
-   - **禁止提及内部处理过程**（严禁写“根据提供的 10 段笔记”“原始消息总数未提供”“以上片段中”等元信息）。
-   - **禁止凑字数和重复免责**：没有内容的板块直接整节省略；只需自然区分“群友观点/传闻”与“已验证事实”，**绝不要在每句话后面反复加“未核实 / 未展开 / 无数据印证”这类套话**。
-2. **拒绝文字墙，强制短句卡片化**：
-   - 每条列表要点只写 **1~2 句精炼短句**（单条尽量不超过 80 字），统一用 **`**关键词**：`** 开头引导。
-   - **禁止二级/三级嵌套缩进列表**，全部保持单层列表，方便快速扫读。
-   - 涉及**标的/工具/方案多方对比**时，优先用简洁的 Markdown 表格汇总。
-3. **按群聊形态自适应提炼**：
-   - **多人讨论群**：按主题聚类，讲清「讨论焦点 → 关键观点/逻辑交锋 → 可带走的结论或行动参考」，保留关键数字、标的、参数、代码或工具名。
-   - **单人/少数核心人物群（白名单模式）**：重点还原核心发言人的完整观点与判断；若记录中带有 `(回复「某某: 问题」)`，优先提炼为清晰的 **Q&A（问 → 答）**，保留其真实语气与核心依据，不要强行虚构“群友辩论”。
-4. **金句宁缺毋滥**：
-   - 仅当原话真正具备**认知洞察、反直觉观点、实操经验或极强表达力**时才引用（每节 0~2 条，没有就**不引**，严禁拿大白话凑数）。
-   - 摘录时去掉开头的 `@昵称` 噪声，统一格式：
-     > 「原话内容」 —— 昵称 (HH:MM)
-5. **忠实原文**：绝不编造群里未出现的事实、数字、人名或链接。
-
-### 输出结构（严格保持以下 `##` 标题以适配卡片排版，无内容的板块直接省略）：
-
-## 📊 今日概览
-用 **3~4 条极简要点** 概括今天最值得看的内容（每条 1 句话，用 `**领域/关键词**：` 开头，让读者 10 秒读完）。
-
-## 💡 核心干货与深度讨论
-每个独立话题用三级标题 `### 1. 简明扼要的话题标题`（不超过 20 字），内部按需使用以下简洁要点（无需生搬硬套全部字段）：
-- **背景 / 提问**：1 句话点明聊什么（白名单回复模式可直接写清被回复的问题）。
-- **核心逻辑 / 观点**：2~4 条单层短要点，提炼方法、数据、标的逻辑或正反分歧。
-- **风险 / 结论**：1 句话给出实操结论、注意点或关键分歧点。
-
-> 「真正有含金量的原话（无则省略）」 —— 昵称 (HH:MM)
-
-## 🔗 资源、工具与文件汇总
-仅当群里确实出现网址、开源项目、文章、工具、书单或群文件时输出：
-- **名称**：一句话说明用途 + 链接（分享者：昵称）
-
-## 💬 闲聊与水群速报
-仅多人闲聊明显时用 2~3 句轻松带过；若全为干货或单人白名单群，**直接省略本板块**。
-
-## ❓ 待跟进的好问题
-仅列出 1~3 条真正值得后续查证/跟进的高价值问题；无则省略。
-"""
-
-DEFAULT_MAP_PROMPT = """你正在执行长群聊记录的【分段提炼】任务。请从这一段 QQ 群聊记录中，精准提取高价值信息，过滤无意义水群。
-
-### 提炼要求：
-- 忠实原文，保留关键数字、标的、参数、工具名、项目名与链接，绝不编造。
-- **完整保留问答因果**：若消息带有 `(回复「某某: ...」)`，务必保留“谁问了什么 → 谁怎么回答”的对应关系。
-- **精炼直接，禁用免责废话**：不要在每条观点后机械追加“未核实 / 无数据印证 / 未展开”。
-- **金句宁缺毋滥**：仅摘录真正有洞察、有方法或极有表达力的原话（去掉开头的 `@昵称`），不要摘录大白话。
-
-请按以下格式输出本片段的提炼笔记：
-1. **本段高价值话题与核心内容**：按话题列出背景/提问、核心观点/逻辑/步骤/分歧与结论。
-2. **高含金量原话**：0~4 条，格式 `昵称 (HH:MM): 原话`（无高质量金句可省略）。
-3. **提及的链接/工具/文件**：列出本段出现的所有 URL、开源项目、文章、工具或群文件（附分享者）。
-4. **闲聊简述**：1 句话概括本段闲聊（若本段全是干货或无明显闲聊可省略）。
-5. **待跟进问题**：本段抛出但尚未解决的高价值问题（如有）。
-"""
-
-SUMMARY_STYLE_PRESETS = {
-    "auto": {
-        "label": "自动适配（推荐）",
-        "prompt": "",
-    },
-    "general": {
-        "label": "内参通用（多人群聊）",
-        "prompt": (
-            "本群为多人综合交流群：重点按话题聚类，突出有认知增量的讨论、实操经验与可带走结论，"
-            "闲聊水群控制在 2~3 句内。"
-        ),
-    },
-    "investment": {
-        "label": "投研财经（标的/逻辑/表格）",
-        "prompt": (
-            "本群为投资/投研交流群，请按专业投研简报标准提炼：\n"
-            "- 涉及多个行业、标的、周期或衍生品对比时，优先用简洁 Markdown 表格呈现（如：标的/方向 | 核心逻辑 | 关键数据/价位 | 风险与分歧）。\n"
-            "- 清晰区分“基本面/产业一线信息”“交易仓位观点”与“情绪/传闻”，不要用大段文字墙堆砌。\n"
-            "- 保留关键数字、周期时间点、成本线、赔率/估值假设与风控提醒。"
-        ),
-    },
-    "tech": {
-        "label": "技术 / AI 实战（工具/方案/踩坑）",
-        "prompt": (
-            "本群为技术/AI 实战交流群，请按工程技术内参标准提炼：\n"
-            "- 突出工具/模型/开源项目名称、适用场景、核心参数/架构思路、实测优缺点与踩坑避雷点。\n"
-            "- 多个工具或技术方案对比时优先用简洁表格列出差异与推荐结论。\n"
-            "- 务必完整保留群里出现的仓库地址、文档链接、提示词技巧与工作流步骤。"
-        ),
-    },
-    "kol_qa": {
-        "label": "大佬语录 / 单推 Q&A",
-        "prompt": (
-            "本群聚焦核心人物（大佬/博主）的个人观点与答疑，请按「人物内参 / Q&A 语录集」风格输出：\n"
-            "- 按观点主题归类，重点还原核心发言人的完整判断逻辑、关键细节与真实语气，不要强行虚构“多方群友辩论”。\n"
-            "- 凡带有 `(回复「某某: ...」)` 的记录，优先用清晰的 **Q（提问摘要）→ A（核心回答）** 形式呈现。\n"
-            "- 适当多保留原汁原味的核心原话与金句；**直接省略「闲聊与水群速报」板块**。"
-        ),
-    },
-}
 
 
 class WhitelistGroup(BaseModel):
@@ -236,53 +143,88 @@ class AppConfig(BaseModel):
 class ConfigManager:
     def __init__(self, path: Path = CONFIG_PATH):
         self.path = path
+        self._lock = threading.RLock()
         self._config: AppConfig = self._load_or_init()
 
     def _ensure_dirs(self) -> None:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        ARCHIVES_DIR.mkdir(parents=True, exist_ok=True)
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def _load_or_init(self) -> AppConfig:
-        self._ensure_dirs()
-        if self.path.exists():
-            try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-                return AppConfig.model_validate(raw)
-            except Exception:
-                # 若配置文件损坏，保留备份并重建默认配置
-                backup = self.path.with_suffix(".json.bak")
+        with self._lock:
+            self._ensure_dirs()
+            if self.path.exists():
                 try:
-                    self.path.replace(backup)
+                    raw = json.loads(self.path.read_text(encoding="utf-8"))
+                    return AppConfig.model_validate(raw)
                 except Exception:
-                    pass
-        cfg = AppConfig()
-        # 支持环境变量覆盖初始化
-        if os.getenv("MAGPIE_BASE_URL"):
-            cfg.llm.base_url = os.getenv("MAGPIE_BASE_URL", cfg.llm.base_url)
-        if os.getenv("MAGPIE_API_KEY"):
-            cfg.llm.api_key = os.getenv("MAGPIE_API_KEY", cfg.llm.api_key)
-        if os.getenv("MAGPIE_MODEL"):
-            cfg.llm.model = os.getenv("MAGPIE_MODEL", cfg.llm.model)
-        self.save(cfg)
-        return cfg
+                    # 若配置文件损坏，保留备份并重建默认配置
+                    backup = self.path.with_suffix(".json.bak")
+                    try:
+                        self.path.replace(backup)
+                    except Exception:
+                        pass
+            cfg = AppConfig()
+            # 支持环境变量覆盖初始化
+            if os.getenv("MAGPIE_BASE_URL"):
+                cfg.llm.base_url = os.getenv("MAGPIE_BASE_URL", cfg.llm.base_url)
+            if os.getenv("MAGPIE_API_KEY"):
+                cfg.llm.api_key = os.getenv("MAGPIE_API_KEY", cfg.llm.api_key)
+            if os.getenv("MAGPIE_MODEL"):
+                cfg.llm.model = os.getenv("MAGPIE_MODEL", cfg.llm.model)
+            self.save(cfg)
+            return cfg
 
     @property
     def config(self) -> AppConfig:
         return self._config
 
-    def save(self, new_config: AppConfig) -> AppConfig:
+    def _write_atomic(self, payload_text: str) -> None:
         self._ensure_dirs()
-        self._config = new_config
-        self.path.write_text(
-            json.dumps(new_config.model_dump(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        return self._config
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self.path.parent),
+                prefix=f".{self.path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(payload_text)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, self.path)
+        except Exception:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            raise
+
+    def save(self, new_config: AppConfig) -> AppConfig:
+        with self._lock:
+            serialized = json.dumps(new_config.model_dump(), ensure_ascii=False, indent=2)
+            self._write_atomic(serialized)
+            self._config = new_config
+            return self._config
+
+    def update_partial(self, patch: Dict[str, Any]) -> AppConfig:
+        """按区块/字段局部合并并校验配置，避免覆盖未被编辑的运行时状态（如网盘备份时间戳）。"""
+        with self._lock:
+            merged = self._config.model_dump()
+            for key, value in patch.items():
+                if value is None:
+                    continue
+                if key in ("llm", "onebot", "schedule") and isinstance(value, dict) and isinstance(merged.get(key), dict):
+                    merged[key] = {**merged[key], **value}
+                else:
+                    merged[key] = value
+            validated = AppConfig.model_validate(merged)
+            return self.save(validated)
 
     def reload(self) -> AppConfig:
-        self._config = self._load_or_init()
-        return self._config
-
-
-config_manager = ConfigManager()
+        with self._lock:
+            self._config = self._load_or_init()
+            return self._config

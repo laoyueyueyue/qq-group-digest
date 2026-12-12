@@ -1,0 +1,13 @@
+import { createApp } from "vue";
+
+import "./styles/tokens.css";
+import "./styles/layout.css";
+import "./styles/dashboard.css";
+import "./styles/reader.css";
+import "./styles/timeline.css";
+import "./styles/modals.css";
+import "./styles/qa.css";
+
+import App from "./App.vue";
+
+createApp(App).mount("#app");

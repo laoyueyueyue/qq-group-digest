@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Dict, List, Optional
+
+from fastapi import WebSocket
+
+from app.config import ConfigManager
+from app.database import Database
+from app.onebot.commands import AdminCommandRouter
+from app.onebot.history_puller import HistoryPuller
+from app.onebot.transport import OneBotTransport
+from app.parsers.onebot_parser import parse_forward_nodes_to_text, parse_onebot_group_event
+from app.service import DigestService
+from app.services.task_manager import TaskManager
+
+
+class OneBotHub:
+    """
+    OneBot v11 协调门面：
+    组合传输层与只读护栏（OneBotTransport）、分页补抓引擎（HistoryPuller）与私聊指令路由（AdminCommandRouter）。
+    """
+
+    def __init__(
+        self,
+        cfg_mgr: ConfigManager,
+        db: Database,
+        service: DigestService,
+        task_manager: Optional[TaskManager] = None,
+    ):
+        self.cfg_mgr = cfg_mgr
+        self.db = db
+        self.service = service
+        self.task_manager = task_manager or getattr(service, "task_manager", None) or TaskManager()
+        self.received_group_events: int = 0
+
+        self.transport = OneBotTransport(cfg_mgr)
+        self.puller = HistoryPuller(
+            cfg_mgr=cfg_mgr,
+            get_db=lambda: self.db,
+            is_connected=lambda: self.is_connected,
+            call_action=lambda action, params, timeout=15.0: self.call_action(action, params, timeout=timeout),
+            task_manager=self.task_manager,
+        )
+        self.commands = AdminCommandRouter(
+            cfg_mgr=cfg_mgr,
+            get_db=lambda: self.db,
+            service=service,
+            send_reply=self.send_private_msg,
+            pull_group=self.pull_group_history,
+        )
+
+    # ---------- 传输状态代理 ----------
+
+    @property
+    def _forward_ws(self) -> Any:
+        return self.transport._forward_ws
+
+    @_forward_ws.setter
+    def _forward_ws(self, value: Any) -> None:
+        self.transport._forward_ws = value
+
+    @property
+    def is_connected(self) -> bool:
+        return self.transport.is_connected
+
+    @property
+    def pull_tasks(self) -> Dict[str, Dict[str, Any]]:
+        return self.task_manager.list_tasks("pull")
+
+    def get_status(self) -> Dict[str, Any]:
+        cfg = self.cfg_mgr.config.onebot
+        return {
+            "connected": self.is_connected,
+            "mode": self.transport.connected_mode or cfg.mode,
+            "configured_mode": cfg.mode,
+            "bot_self_id": self.transport.bot_self_id,
+            "connected_at": self.transport.connected_at,
+            "last_event_at": self.transport.last_event_at,
+            "received_group_events": self.received_group_events,
+            "safe_readonly_mode": cfg.safe_readonly_mode,
+        }
+
+    # ---------- 连接管理 ----------
+
+    async def _on_connected(self) -> None:
+        if self.cfg_mgr.config.onebot.auto_pull_history_on_connect:
+            asyncio.create_task(self.pull_all_whitelisted_history())
+
+    async def start_background_if_needed(self) -> None:
+        await self.transport.start_forward_if_needed(
+            on_event=self.handle_event,
+            on_connected=self._on_connected,
+        )
+
+    async def stop_forward_client(self) -> None:
+        await self.transport.stop_forward_client()
+
+    async def handle_reverse_ws(self, ws: WebSocket) -> None:
+        await self.transport.handle_reverse_ws(
+            ws,
+            on_event=self.handle_event,
+            on_connected=self._on_connected,
+        )
+
+    # ---------- Action 与私聊护栏 ----------
+
+    async def call_action(self, action: str, params: Dict[str, Any], timeout: float = 15.0) -> Optional[Dict[str, Any]]:
+        return await self.transport.call_action(action, params, timeout=timeout)
+
+    async def send_private_msg(self, user_id: str, message: str) -> bool:
+        return await self.transport.send_private_msg(
+            user_id,
+            message,
+            call_action_fn=lambda a, p, t: self.call_action(a, p, timeout=t),
+        )
+
+    # ---------- 离线补抓代理 ----------
+
+    def create_pull_task(self, group_id: str, group_name: str, mode: str = "catchup") -> str:
+        return self.puller.create_pull_task(group_id, group_name, mode=mode)
+
+    def get_pull_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        return self.puller.get_pull_task(task_id)
+
+    def cancel_pull_task(self, task_id: str) -> bool:
+        return self.puller.cancel_pull_task(task_id)
+
+    async def pull_group_history(
+        self,
+        group_id: str,
+        count: Optional[int] = None,
+        max_count: Optional[int] = None,
+        anchor_message_id: Optional[str] = None,
+        target_start_ts: Optional[int] = None,
+        target_end_ts: Optional[int] = None,
+        stop_on_overlap: bool = True,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await self.puller.pull_group_history(
+            group_id=group_id,
+            count=count,
+            max_count=max_count,
+            anchor_message_id=anchor_message_id,
+            target_start_ts=target_start_ts,
+            target_end_ts=target_end_ts,
+            stop_on_overlap=stop_on_overlap,
+            task_id=task_id,
+        )
+
+    async def pull_all_whitelisted_history(self, task_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        return await self.puller.pull_all_whitelisted_history(task_id=task_id)
+
+    # ---------- 事件分发 ----------
+
+    async def handle_event(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """供实时 WebSocket 与自动化测试复用的统一事件处理入口。"""
+        post_type = event.get("post_type")
+
+        # 1) 白名单群消息（含自己发出的 message_sent）/ 群文件静默入库（0 Token）
+        if (post_type in ("message", "message_sent") and event.get("message_type") == "group") or (
+            post_type == "notice" and event.get("notice_type") == "group_upload"
+        ):
+            group_id = str(event.get("group_id") or "").strip()
+            if not self.cfg_mgr.config.is_group_whitelisted(group_id):
+                return {"action": "ignored_not_whitelisted"}
+
+            parsed = parse_onebot_group_event(event, lookup_message=self.db.get_message_by_id)
+            if not parsed:
+                return {"action": "ignored_empty"}
+
+            if parsed["msg_type"] == "forward" and self.is_connected and not self.cfg_mgr.config.onebot.safe_readonly_mode:
+                await self._try_expand_forward(event, parsed)
+
+            inserted = self.db.save_message(**parsed)
+            if inserted:
+                self.received_group_events += 1
+            return {"action": "saved_group_msg", "inserted": inserted, "group_id": group_id}
+
+        # 2) 管理员私聊指令
+        if post_type == "message" and event.get("message_type") == "private":
+            sender_id = str(event.get("user_id") or "").strip()
+            admins = [str(x).strip() for x in self.cfg_mgr.config.onebot.admin_qqs]
+            if sender_id not in admins:
+                return {"action": "ignored_non_admin_private"}
+
+            raw_msg = self._extract_plain_text(event)
+            if not raw_msg:
+                return {"action": "ignored_empty_private"}
+
+            asyncio.create_task(self.commands.dispatch(sender_id, raw_msg))
+            return {"action": "dispatched_admin_command", "command": raw_msg}
+
+        return None
+
+    async def _try_expand_forward(self, event: Dict[str, Any], parsed: Dict[str, Any]) -> None:
+        raw_msg = event.get("message")
+        if not isinstance(raw_msg, list):
+            return
+        for seg in raw_msg:
+            if seg.get("type") == "forward":
+                fid = str((seg.get("data") or {}).get("id") or "")
+                if fid:
+                    resp = await self.call_action("get_forward_msg", {"id": fid}, timeout=10.0)
+                    nodes = ((resp or {}).get("data") or {}).get("messages") or []
+                    if nodes:
+                        expanded = parse_forward_nodes_to_text(nodes)
+                        if expanded:
+                            parsed["content"] = f"[合并转发聊天记录展开]\n{expanded}"
+                break
+
+    @staticmethod
+    def _extract_plain_text(event: Dict[str, Any]) -> str:
+        msg = event.get("message")
+        if isinstance(msg, list):
+            return "".join(
+                str((s.get("data") or {}).get("text") or "")
+                for s in msg
+                if s.get("type") == "text"
+            ).strip()
+        return str(event.get("raw_message") or msg or "").strip()

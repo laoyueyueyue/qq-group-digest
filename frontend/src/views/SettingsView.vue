@@ -1,0 +1,577 @@
+<script setup>
+import { computed, onMounted, reactive, ref } from "vue";
+import { api, apiJson } from "@/core/api";
+import { loadDashboard, openMemberPicker, showToast, store } from "@/core/store";
+import { copyToClipboard, parseNumberOr, parseSenderList } from "@/core/utils";
+
+const loading = ref(false);
+const saving = ref(false);
+const fetchingModels = ref(false);
+const testingLlm = ref(false);
+const fetchedModels = ref([]);
+const pendingMapPromptReset = ref(null);
+
+const form = reactive({
+  timezone: "Asia/Shanghai",
+  llm: {
+    base_url: "http://127.0.0.1:3425/v1",
+    api_key: "magpie-local",
+    model: "deepseek-chat",
+    map_model: "",
+    chunk_max_chars: 12000,
+    silence_split_minutes: 20,
+    temperature: 0.3,
+    timeout_seconds: 300,
+    max_retries: 3,
+  },
+  onebot: {
+    safe_readonly_mode: true,
+    mode: "reverse_ws",
+    forward_ws_url: "ws://127.0.0.1:3001",
+    access_token: "",
+    admins_text: "",
+    pull_history_count: 80,
+    pull_max_count: 5000,
+    pull_page_delay_sec: 1.2,
+    auto_pull_history_on_connect: false,
+  },
+  schedule: {
+    retention_days: 15,
+    backup_reminder_days: 15,
+    backup_reminder_enabled: true,
+    cleanup_hour: 3,
+    auto_summary_enabled: false,
+    auto_summary_hour: 23,
+    auto_summary_minute: 0,
+  },
+  whitelist_groups: [],
+  summary_prompt: "",
+});
+
+const stylePresets = computed(() => store.meta.style_presets || []);
+const timezonePresets = computed(() => store.meta.timezone_presets || []);
+
+async function loadSettings() {
+  loading.value = true;
+  try {
+    const cfg = await api("/api/config");
+    pendingMapPromptReset.value = null;
+    store.activeTimeZone = cfg.timezone || "Asia/Shanghai";
+
+    form.timezone = cfg.timezone || "Asia/Shanghai";
+    Object.assign(form.llm, {
+      base_url: cfg.llm.base_url,
+      api_key: cfg.llm.api_key,
+      model: cfg.llm.model,
+      map_model: cfg.llm.map_model || "",
+      chunk_max_chars: cfg.llm.chunk_max_chars,
+      silence_split_minutes: cfg.llm.silence_split_minutes,
+      temperature: cfg.llm.temperature,
+      timeout_seconds: cfg.llm.timeout_seconds ?? 300,
+      max_retries: cfg.llm.max_retries,
+    });
+    Object.assign(form.onebot, {
+      safe_readonly_mode: cfg.onebot.safe_readonly_mode,
+      mode: cfg.onebot.mode,
+      forward_ws_url: cfg.onebot.forward_ws_url,
+      access_token: cfg.onebot.access_token,
+      admins_text: (cfg.onebot.admin_qqs || []).join(","),
+      pull_history_count: cfg.onebot.pull_history_count,
+      pull_max_count: cfg.onebot.pull_max_count ?? 5000,
+      pull_page_delay_sec: cfg.onebot.pull_page_delay_sec ?? 1.2,
+      auto_pull_history_on_connect: cfg.onebot.auto_pull_history_on_connect,
+    });
+    Object.assign(form.schedule, {
+      retention_days: cfg.schedule.retention_days,
+      backup_reminder_days: cfg.schedule.backup_reminder_days ?? 15,
+      backup_reminder_enabled: cfg.schedule.backup_reminder_enabled ?? true,
+      cleanup_hour: cfg.schedule.cleanup_hour,
+      auto_summary_enabled: cfg.schedule.auto_summary_enabled,
+      auto_summary_hour: cfg.schedule.auto_summary_hour,
+      auto_summary_minute: cfg.schedule.auto_summary_minute,
+    });
+    form.whitelist_groups = (cfg.whitelist_groups || []).map((g) => ({
+      group_id: g.group_id || "",
+      name: g.name || "",
+      custom_focus: g.custom_focus || "",
+      summary_style: g.summary_style || "auto",
+      enabled: g.enabled !== false,
+      auto_summary: g.auto_summary !== false,
+      senders_text: (g.allowed_senders || []).join(", "),
+    }));
+    form.summary_prompt = cfg.summary_prompt || "";
+  } catch (err) {
+    showToast(`加载配置失败: ${err.message}`, "error");
+  } finally {
+    loading.value = false;
+  }
+}
+
+function addGroupRow() {
+  form.whitelist_groups.push({
+    group_id: "",
+    name: "",
+    custom_focus: "",
+    summary_style: "auto",
+    enabled: true,
+    auto_summary: true,
+    senders_text: "",
+  });
+}
+
+function removeGroupRow(idx) {
+  form.whitelist_groups.splice(idx, 1);
+}
+
+function openPickerForRow(row) {
+  const gid = row.group_id.trim();
+  if (!gid) {
+    showToast("请先填写 QQ 群号再勾选成员", "error");
+    return;
+  }
+  openMemberPicker({
+    mode: "settings",
+    groupId: gid,
+    groupName: row.name.trim() || `群${gid}`,
+    initialSelected: parseSenderList(row.senders_text),
+    onConfirm: (list) => {
+      row.senders_text = list.join(", ");
+    },
+  });
+}
+
+async function copyReverseUrl() {
+  const ok = await copyToClipboard("ws://127.0.0.1:8000/onebot/v11/ws");
+  showToast(ok ? "已复制到剪贴板" : "复制失败", ok ? "success" : "error");
+}
+
+async function fetchModels() {
+  fetchingModels.value = true;
+  try {
+    const res = await apiJson("/api/llm/models", "POST", {
+      base_url: form.llm.base_url.trim(),
+      api_key: form.llm.api_key,
+    });
+    fetchedModels.value = res.models || [];
+    showToast(
+      `成功拉取 ${fetchedModels.value.length} 个可用模型，点击下方标签可分别选用主模型与 Map 提炼模型`,
+      "success"
+    );
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    fetchingModels.value = false;
+  }
+}
+
+async function testLlm() {
+  testingLlm.value = true;
+  try {
+    const res = await apiJson("/api/llm/test", "POST", {
+      base_url: form.llm.base_url.trim(),
+      api_key: form.llm.api_key,
+      model: form.llm.model.trim(),
+    });
+    showToast(`连接成功！模型 ${res.model} 回复「${res.reply}」，耗时 ${res.duration_ms}ms`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    testingLlm.value = false;
+  }
+}
+
+async function resetPrompt() {
+  try {
+    const res = await api("/api/config/default-prompt");
+    form.summary_prompt = res.summary_prompt;
+    if (res.map_prompt) pendingMapPromptReset.value = res.map_prompt;
+    showToast("已填入最新推荐内参模板（含分段提炼 Prompt），记得点击右上角「保存全部设置」生效！", "success");
+  } catch (err) {
+    showToast(`获取默认模板失败: ${err.message}`, "error");
+  }
+}
+
+async function saveConfig() {
+  saving.value = true;
+  try {
+    const groups = [];
+    for (const r of form.whitelist_groups) {
+      const gid = r.group_id.trim();
+      if (!gid) continue;
+      groups.push({
+        group_id: gid,
+        name: r.name.trim() || `群${gid}`,
+        custom_focus: r.custom_focus.trim(),
+        summary_style: r.summary_style || "auto",
+        enabled: Boolean(r.enabled),
+        auto_summary: Boolean(r.auto_summary),
+        allowed_senders: parseSenderList(r.senders_text),
+      });
+    }
+
+    const adminList = form.onebot.admins_text
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const payload = {
+      timezone: form.timezone || "Asia/Shanghai",
+      llm: {
+        base_url: form.llm.base_url.trim(),
+        api_key: form.llm.api_key,
+        model: form.llm.model.trim(),
+        map_model: form.llm.map_model.trim(),
+        chunk_max_chars: parseNumberOr(form.llm.chunk_max_chars, 12000),
+        silence_split_minutes: parseNumberOr(form.llm.silence_split_minutes, 20),
+        temperature: parseNumberOr(form.llm.temperature, 0.3),
+        timeout_seconds: parseNumberOr(form.llm.timeout_seconds, 300),
+        max_retries: parseNumberOr(form.llm.max_retries, 3),
+      },
+      onebot: {
+        safe_readonly_mode: Boolean(form.onebot.safe_readonly_mode),
+        mode: form.onebot.mode,
+        forward_ws_url: form.onebot.forward_ws_url.trim(),
+        access_token: form.onebot.access_token.trim(),
+        admin_qqs: adminList,
+        pull_history_count: parseNumberOr(form.onebot.pull_history_count, 80),
+        pull_max_count: parseNumberOr(form.onebot.pull_max_count, 5000),
+        pull_page_delay_sec: parseNumberOr(form.onebot.pull_page_delay_sec, 1.2),
+        auto_pull_history_on_connect: Boolean(form.onebot.auto_pull_history_on_connect),
+      },
+      schedule: {
+        retention_days: parseNumberOr(form.schedule.retention_days, 15),
+        backup_reminder_days: parseNumberOr(form.schedule.backup_reminder_days, 15),
+        backup_reminder_enabled: Boolean(form.schedule.backup_reminder_enabled),
+        cleanup_hour: parseNumberOr(form.schedule.cleanup_hour, 3),
+        auto_summary_enabled: Boolean(form.schedule.auto_summary_enabled),
+        auto_summary_hour: parseNumberOr(form.schedule.auto_summary_hour, 23),
+        auto_summary_minute: parseNumberOr(form.schedule.auto_summary_minute, 0),
+      },
+      whitelist_groups: groups,
+      summary_prompt: form.summary_prompt,
+    };
+    if (pendingMapPromptReset.value !== null) {
+      payload.map_prompt = pendingMapPromptReset.value;
+    }
+
+    await apiJson("/api/config", "PATCH", payload);
+    pendingMapPromptReset.value = null;
+    showToast("设置已保存并立即生效！", "success");
+    await loadSettings();
+    await loadDashboard();
+  } catch (err) {
+    showToast(`保存失败: ${err.message}`, "error");
+  } finally {
+    saving.value = false;
+  }
+}
+
+onMounted(() => {
+  loadSettings();
+});
+</script>
+
+<template>
+  <section class="tab-panel active">
+    <div class="page-header">
+      <div>
+        <h1>系统配置与白名单管理</h1>
+        <p class="muted">修改后点击右上角「保存全部设置」立即生效，无需重启程序。</p>
+      </div>
+      <button type="button" class="btn btn-primary" :disabled="saving || loading" @click="saveConfig">
+        {{ saving ? "⏳ 保存中..." : "💾 保存全部设置" }}
+      </button>
+    </div>
+
+    <!-- 1. Magpie / LLM -->
+    <div class="card">
+      <h3>1. Magpie / DeepSeek 模型接口</h3>
+      <div class="form-row">
+        <div class="field flex-1">
+          <label>API Base URL（Magpie 本地默认 <code>http://127.0.0.1:3425/v1</code>）</label>
+          <input v-model="form.llm.base_url" type="text" />
+        </div>
+        <div class="field flex-1">
+          <label>API Key（本地 Magpie 无鉴权时可保留默认）</label>
+          <input v-model="form.llm.api_key" type="password" />
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="field flex-1">
+          <label>主模型 / 终稿模型（负责单段总结、Reduce 合并终稿与历史记录问答）</label>
+          <div class="input-with-btn">
+            <input v-model="form.llm.model" type="text" list="fetched-models-datalist" />
+            <datalist id="fetched-models-datalist">
+              <option v-for="m in fetchedModels" :key="m" :value="m"></option>
+            </datalist>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              :disabled="fetchingModels"
+              @click="fetchModels"
+            >
+              {{ fetchingModels ? "拉取中..." : "🔄 拉取模型" }}
+            </button>
+            <button type="button" class="btn btn-ghost" :disabled="testingLlm" @click="testLlm">
+              {{ testingLlm ? "测试中..." : "⚡ 测试连接" }}
+            </button>
+          </div>
+          <div v-if="fetchedModels.length" class="chips-wrap">
+            <span
+              v-for="m in fetchedModels.slice(0, 24)"
+              :key="`main_${m}`"
+              class="model-chip"
+              @click="form.llm.model = m"
+            >
+              {{ m }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="field flex-1">
+          <label>
+            Map 分段提炼模型（可选，留空 = 与主模型一致；推荐填 <code>deepseek-chat</code> 等便宜快模型，长群聊可省 80%+ 旗舰额度）
+          </label>
+          <div class="input-with-btn">
+            <input
+              v-model="form.llm.map_model"
+              type="text"
+              list="fetched-models-datalist"
+              placeholder="留空表示与主模型相同（推荐填入 DeepSeek 等快模型负责分段提炼）"
+            />
+            <button type="button" class="btn btn-ghost btn-sm" @click="form.llm.map_model = ''">
+              清空
+            </button>
+          </div>
+          <div v-if="fetchedModels.length" class="chips-wrap">
+            <span
+              v-for="m in fetchedModels.slice(0, 24)"
+              :key="`map_${m}`"
+              class="model-chip"
+              @click="form.llm.map_model = m"
+            >
+              {{ m }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="field">
+          <label>单段最大字符数（超出自动分段 Map-Reduce）</label>
+          <input v-model.number="form.llm.chunk_max_chars" type="number" min="3000" max="60000" />
+        </div>
+        <div class="field">
+          <label>冷场切段阈值（分钟）</label>
+          <input v-model.number="form.llm.silence_split_minutes" type="number" min="5" max="180" />
+        </div>
+        <div class="field">
+          <label>温度 (Temperature)</label>
+          <input v-model.number="form.llm.temperature" type="number" step="0.1" min="0" max="2" />
+        </div>
+        <div class="field">
+          <label>单次请求超时（秒）</label>
+          <input v-model.number="form.llm.timeout_seconds" type="number" min="15" max="900" />
+        </div>
+        <div class="field">
+          <label>失败重试次数</label>
+          <input v-model.number="form.llm.max_retries" type="number" min="1" max="6" />
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. OneBot / 安全模式 -->
+    <div class="card">
+      <h3>2. QQ / NapCatQQ (OneBot v11) 接入与大号保护</h3>
+      <div class="safe-box">
+        <label class="checkbox-label">
+          <input v-model="form.onebot.safe_readonly_mode" type="checkbox" />
+          <span><strong>🛡️ 开启「大号安全只读模式」（强烈推荐大号保持开启）</strong></span>
+        </label>
+        <p class="muted small">
+          开启后，程序<strong>绝不调用任何 QQ 发消息接口</strong>，只在后台静默收集白名单群消息，最大程度降低大号风控风险；
+          所有总结与问答直接在当前本地网页操作查看。仅当你使用小号或确认需要 QQ 私聊回复时，再关闭此项。
+        </p>
+      </div>
+
+      <div class="form-row" style="margin-top: 14px;">
+        <div class="field">
+          <label>WebSocket 连接模式</label>
+          <select v-model="form.onebot.mode">
+            <option value="reverse_ws">反向 WS（推荐：NapCat 连本程序）</option>
+            <option value="forward_ws">正向 WS（本程序主动连 NapCat）</option>
+          </select>
+        </div>
+        <div class="field flex-1">
+          <label>反向 WS 接入地址（填到 NapCatQQ WebSocket 客户端）</label>
+          <div class="input-with-btn">
+            <input type="text" readonly value="ws://127.0.0.1:8000/onebot/v11/ws" />
+            <button type="button" class="btn btn-ghost btn-sm" @click="copyReverseUrl">复制</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="field flex-1">
+          <label>正向 WS 地址（仅正向模式生效）</label>
+          <input v-model="form.onebot.forward_ws_url" type="text" />
+        </div>
+        <div class="field flex-1">
+          <label>Access Token（可选，与 NapCat 保持一致）</label>
+          <input v-model="form.onebot.access_token" type="text" placeholder="留空表示不校验" />
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="field flex-1">
+          <label>管理员 QQ 号（多个用英文逗号隔开，仅允许这些人私聊发指令）</label>
+          <input v-model="form.onebot.admins_text" type="text" placeholder="例如：12345678,87654321" />
+        </div>
+        <div class="field" style="max-width: 155px;">
+          <label>分页每页条数</label>
+          <input v-model.number="form.onebot.pull_history_count" type="number" min="20" max="200" />
+        </div>
+        <div class="field" style="max-width: 175px;">
+          <label>单次补抓上限（条）</label>
+          <input v-model.number="form.onebot.pull_max_count" type="number" min="80" max="5000" />
+        </div>
+        <div class="field" style="max-width: 155px;">
+          <label>每页节流间隔（秒）</label>
+          <input
+            v-model.number="form.onebot.pull_page_delay_sec"
+            type="number"
+            step="0.1"
+            min="0.5"
+            max="10"
+          />
+        </div>
+      </div>
+
+      <label class="checkbox-label">
+        <input v-model="form.onebot.auto_pull_history_on_connect" type="checkbox" />
+        <span>连接上 LLBot / NapCatQQ 时自动分页补抓离线消息（温和节流，撞上已有记录自动停止）</span>
+      </label>
+    </div>
+
+    <!-- 3. 白名单群管理 -->
+    <div class="card">
+      <div class="section-head" style="margin-top: 0;">
+        <h3>3. 白名单群聊列表</h3>
+        <button type="button" class="btn btn-secondary btn-sm" @click="addGroupRow">
+          + 添加白名单群
+        </button>
+      </div>
+      <div class="whitelist-editor">
+        <div v-if="!form.whitelist_groups.length" class="muted small">
+          当前白名单为空，点击右上角「+ 添加白名单群」填入 QQ 群号和名称。
+        </div>
+        <div v-for="(row, idx) in form.whitelist_groups" :key="idx" class="wl-row">
+          <div class="wl-row-main">
+            <input v-model="row.group_id" type="text" placeholder="QQ 群号" />
+            <input v-model="row.name" type="text" placeholder="群聊显示名称" />
+            <input
+              v-model="row.custom_focus"
+              type="text"
+              placeholder="专属关注点（可选，如：AI工具、股市干货）"
+            />
+            <label class="checkbox-label"><input v-model="row.enabled" type="checkbox" /> 采集</label>
+            <label class="checkbox-label"><input v-model="row.auto_summary" type="checkbox" /> 定时</label>
+            <button type="button" class="btn btn-danger btn-sm" @click="removeGroupRow(idx)">删除</button>
+          </div>
+          <div class="wl-row-senders">
+            <span class="wl-senders-label">🎨 风格：</span>
+            <select v-model="row.summary_style" class="wl-style">
+              <option v-for="opt in stylePresets" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
+            </select>
+            <span class="wl-senders-label">👤 成员白名单：</span>
+            <input
+              v-model="row.senders_text"
+              type="text"
+              class="wl-senders"
+              placeholder="留空 = 接收全员；填 QQ 号或昵称（逗号隔开），屏蔽其他人但保留被引用摘要"
+            />
+            <button type="button" class="btn btn-secondary btn-sm" @click="openPickerForRow(row)">
+              👥 从群成员勾选
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. 时区、保留策略与定时 -->
+    <div class="card">
+      <h3>4. 工作时区、数据保留期、定时总结与网盘备份提醒</h3>
+      <div class="form-row">
+        <div class="field flex-1">
+          <label>独立工作与显示时区（电脑在美区/海外办公时，选北京时间即可，无需修改系统时间）</label>
+          <select v-model="form.timezone">
+            <option v-for="tz in timezonePresets" :key="tz.key" :value="tz.key">{{ tz.label }}</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="field">
+          <label>原始聊天记录保留天数（建议与备份周期一致）</label>
+          <input v-model.number="form.schedule.retention_days" type="number" min="1" max="90" />
+        </div>
+        <div class="field">
+          <label>网盘备份提醒周期（每隔多少天提醒）</label>
+          <input v-model.number="form.schedule.backup_reminder_days" type="number" min="1" max="180" />
+        </div>
+        <div class="field">
+          <label>每日自动清理时间（小时 0-23）</label>
+          <input v-model.number="form.schedule.cleanup_hour" type="number" min="0" max="23" />
+        </div>
+        <div class="field">
+          <label>每日自动总结时间</label>
+          <div class="input-with-btn">
+            <input
+              v-model.number="form.schedule.auto_summary_hour"
+              type="number"
+              min="0"
+              max="23"
+              style="width: 72px;"
+            />
+            <span>:</span>
+            <input
+              v-model.number="form.schedule.auto_summary_minute"
+              type="number"
+              min="0"
+              max="59"
+              style="width: 72px;"
+            />
+          </div>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <label class="checkbox-label">
+          <input v-model="form.schedule.backup_reminder_enabled" type="checkbox" />
+          <span>开启定时提醒打包上传网盘（到期在控制台弹出提醒，支持一键打包下载 .zip）</span>
+        </label>
+        <label class="checkbox-label">
+          <input v-model="form.schedule.auto_summary_enabled" type="checkbox" />
+          <span>开启每日定时自动总结（对勾选了“定时总结”的白名单群自动生成日报存档）</span>
+        </label>
+      </div>
+    </div>
+
+    <!-- 5. Prompt 编辑 -->
+    <div class="card">
+      <div class="section-head" style="margin-top: 0;">
+        <h3>5. 总结风格 Prompt 自定义</h3>
+        <button type="button" class="btn btn-secondary btn-sm" @click="resetPrompt">
+          ✨ 恢复最新推荐内参排版模板
+        </button>
+      </div>
+      <div class="field">
+        <label>最终总结系统提示词（决定总结的结构、详略与原话引用风格）</label>
+        <textarea v-model="form.summary_prompt" rows="12"></textarea>
+      </div>
+    </div>
+  </section>
+</template>

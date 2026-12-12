@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+from app.config import ConfigManager
+from app.database import Database
+from app.llm import LLMClient
+from app.onebot import OneBotHub
+from app.paths import AppPaths
+from app.scheduler import DigestScheduler
+from app.service import DigestService
+from app.services.avatar_service import AvatarService
+from app.services.backup_service import BackupService
+from app.services.group_service import GroupService
+from app.services.qa_service import QAService
+from app.services.search_service import SearchService
+from app.services.task_manager import TaskManager
+
+
+class AppContainer:
+    """依赖注入容器：集中装配所有后端组件，消除导入期全局单例副作用，支持测试完全隔离。"""
+
+    def __init__(self, paths: Optional[AppPaths] = None):
+        self.paths = paths or AppPaths.default()
+        self.paths.ensure_dirs()
+
+        self.config_manager = ConfigManager(path=self.paths.config_path)
+        self.db = Database(db_path=self.paths.db_path)
+        self.task_manager = TaskManager()
+        self.llm_client = LLMClient(self.db, cache_dir=self.paths.cache_dir)
+        self.digest_service = DigestService(
+            self.config_manager,
+            self.db,
+            self.llm_client,
+            task_manager=self.task_manager,
+            archives_dir=self.paths.archives_dir,
+        )
+        self.onebot_hub = OneBotHub(
+            self.config_manager,
+            self.db,
+            self.digest_service,
+            task_manager=self.task_manager,
+        )
+        self.digest_scheduler = DigestScheduler(
+            self.config_manager,
+            self.db,
+            self.digest_service,
+            cache_dir=self.paths.cache_dir,
+        )
+        self.backup_service = BackupService(
+            self.config_manager,
+            self.db,
+            self.digest_scheduler,
+            self.paths,
+        )
+        self.avatar_service = AvatarService(avatars_dir=self.paths.avatars_dir)
+        self.group_service = GroupService(self.config_manager, self.db)
+        self.search_service = SearchService(self.config_manager, self.db)
+        self.qa_service = QAService(
+            self.config_manager, self.db, self.llm_client, self.search_service
+        )
+
+    @classmethod
+    def from_root(cls, root_dir: Path, static_dir: Optional[Path] = None) -> "AppContainer":
+        return cls(paths=AppPaths.from_root(root_dir, static_dir=static_dir))

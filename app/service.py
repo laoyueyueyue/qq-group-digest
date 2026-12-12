@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import logging
 import re
-import time
-import uuid
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.archive import delete_archive_file, write_archive_markdown
@@ -13,19 +12,43 @@ from app.config import ConfigManager, WhitelistGroup
 from app.database import Database
 from app.llm import LLMClient
 from app.parser import parse_imported_text
+from app.services.task_manager import TaskCancelledError, TaskManager
 from app.tz import day_bounds_ts, fmt_ts, now_in_tz, parse_date_bounds_ts
 
 logger = logging.getLogger("qq_digest.service")
+
+RANGE_MODE_OPTIONS: List[Dict[str, str]] = [
+    {"key": "incremental", "label": "增量（未读新消息）", "short": "增量"},
+    {"key": "today", "label": "今天全天", "short": "今天全天"},
+    {"key": "yesterday", "label": "昨天全天", "short": "昨天全天"},
+    {"key": "this_week", "label": "本周汇总（周一至今）", "short": "本周汇总"},
+    {"key": "last_week", "label": "上周周报（上周一~周日）", "short": "上周周报"},
+    {"key": "3days", "label": "近3天", "short": "近3天"},
+    {"key": "7days", "label": "近7天", "short": "近7天"},
+    {"key": "custom", "label": "自定义日期范围", "short": "自定义"},
+]
 
 
 class DigestService:
     """核心业务编排层：统一服务于 Web 界面、QQ 私聊指令和定时任务。"""
 
-    def __init__(self, cfg_mgr: ConfigManager, db: Database, llm: LLMClient):
+    def __init__(
+        self,
+        cfg_mgr: ConfigManager,
+        db: Database,
+        llm: LLMClient,
+        task_manager: Optional[TaskManager] = None,
+        archives_dir: Optional[Path] = None,
+    ):
         self.cfg_mgr = cfg_mgr
         self.db = db
         self.llm = llm
-        self.tasks: Dict[str, Dict[str, Any]] = {}
+        self.task_manager = task_manager or TaskManager()
+        self.archives_dir = archives_dir
+
+    @property
+    def tasks(self) -> Dict[str, Dict[str, Any]]:
+        return self.task_manager.list_tasks("summary")
 
     @staticmethod
     def normalize_range_mode(range_mode: str = "incremental") -> str:
@@ -211,22 +234,24 @@ class DigestService:
         }
 
     def create_task(self, group_id: str, group_name: str, range_mode: str) -> str:
-        task_id = uuid.uuid4().hex[:12]
-        self.tasks[task_id] = {
-            "task_id": task_id,
-            "group_id": group_id,
-            "group_name": group_name,
-            "range_mode": range_mode,
-            "status": "running",
-            "stage": "init",
-            "current": 0,
-            "total": 1,
-            "message": "正在准备读取群聊消息...",
-            "result": None,
-            "error": None,
-            "created_at": int(time.time()),
-        }
-        return task_id
+        return self.task_manager.create_task(
+            kind="summary",
+            group_id=group_id,
+            group_name=group_name,
+            initial_fields={
+                "range_mode": range_mode,
+                "message": "正在准备读取群聊消息...",
+            },
+        )
+
+    def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        return self.task_manager.get_task(task_id, kind="summary")
+
+    def cancel_task(self, task_id: str) -> bool:
+        return self.task_manager.request_cancel(
+            task_id,
+            cancel_message="正在安全停止总结（已完成的分段结果将保留缓存）...",
+        )
 
     def _update_task(
         self,
@@ -240,18 +265,16 @@ class DigestService:
         result: Optional[Dict[str, Any]] = None,
         error: Optional[str] = None,
     ) -> None:
-        if not task_id or task_id not in self.tasks:
-            return
-        t = self.tasks[task_id]
-        t["stage"] = stage
-        t["current"] = current
-        t["total"] = total
-        t["message"] = message
-        t["status"] = status
-        if result is not None:
-            t["result"] = result
-        if error is not None:
-            t["error"] = error
+        self.task_manager.update_task(
+            task_id,
+            stage=stage,
+            current=current,
+            total=total,
+            message=message,
+            status=status,
+            result=result,
+            error=error,
+        )
 
     async def run_summary(
         self,
@@ -262,6 +285,26 @@ class DigestService:
         task_id: Optional[str] = None,
         update_cursor: bool = True,
     ) -> Dict[str, Any]:
+        async with self.task_manager.group_lock("summary", str(group_id)):
+            return await self._run_summary_locked(
+                group_id=group_id,
+                range_mode=range_mode,
+                start_date=start_date,
+                end_date=end_date,
+                task_id=task_id,
+                update_cursor=update_cursor,
+            )
+
+    async def _run_summary_locked(
+        self,
+        *,
+        group_id: str,
+        range_mode: str,
+        start_date: Optional[str],
+        end_date: Optional[str],
+        task_id: Optional[str],
+        update_cursor: bool,
+    ) -> Dict[str, Any]:
         cfg = self.cfg_mgr.config
         grp = cfg.get_group(group_id)
         group_name = grp.name if grp else f"群{group_id}"
@@ -270,6 +313,9 @@ class DigestService:
         allowed_senders = cfg.get_allowed_senders(group_id)
 
         try:
+            if self.task_manager.is_cancelled(task_id):
+                raise TaskCancelledError("已手动停止总结任务")
+
             start_ts, end_ts, summary_date, label = self.resolve_time_range(
                 group_id, range_mode, start_date, end_date
             )
@@ -318,6 +364,7 @@ class DigestService:
                 summary_style=summary_style,
                 allowed_senders_count=len(allowed_senders),
                 on_progress=on_progress,
+                should_cancel=lambda: self.task_manager.is_cancelled(task_id),
             )
 
             actual_start = int(messages[0]["timestamp"])
@@ -339,6 +386,7 @@ class DigestService:
                 range_mode=norm_mode,
                 overwrite_daily=merge_today,
                 tz_name=cfg.timezone,
+                archives_dir=self.archives_dir,
             )
 
             merged_existing = False
@@ -423,6 +471,20 @@ class DigestService:
                 result=result,
             )
             return result
+        except TaskCancelledError as exc:
+            cancel_msg = str(exc) or "已手动停止总结任务"
+            logger.info("总结任务已取消 (%s): %s", group_id, cancel_msg)
+            res_cancel = {"empty": True, "cancelled": True, "message": cancel_msg}
+            self._update_task(
+                task_id,
+                stage="cancelled",
+                current=1,
+                total=1,
+                message=cancel_msg,
+                status="cancelled",
+                result=res_cancel,
+            )
+            return res_cancel
         except Exception as exc:
             logger.exception("生成总结失败: %s", exc)
             self._update_task(
@@ -496,6 +558,7 @@ class DigestService:
             group_name=group_name,
             question=question,
             context_text=context_text,
+            retention_days=retention,
         )
         return {
             "answer": res.content,
@@ -523,7 +586,9 @@ class DigestService:
             )
             self.cfg_mgr.save(cfg)
 
-        parsed = parse_imported_text(raw_text, group_id=gid, default_date=default_date)
+        parsed = parse_imported_text(
+            raw_text, group_id=gid, default_date=default_date, tz_name=cfg.timezone
+        )
         inserted, skipped = self.db.save_messages_bulk(parsed)
         return {
             "group_id": gid,

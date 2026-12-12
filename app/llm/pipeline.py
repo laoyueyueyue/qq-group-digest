@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+from typing import Callable, List, Optional
+
+from app.config import LLMConfig
+from app.llm.cache import ChunkCache
+from app.llm.types import LLMResult, ProgressCallback
+from app.prompts.defaults import SUMMARY_STYLE_PRESETS
+from app.services.task_manager import TaskCancelledError
+
+
+def build_extra_instructions(
+    custom_focus: str = "",
+    summary_style: str = "auto",
+    allowed_senders_count: int = 0,
+) -> str:
+    """组合群专属风格预设、成员白名单自动 Q&A 模式提示与专属关注点。"""
+    blocks: List[str] = []
+    style_key = (summary_style or "auto").strip().lower()
+    preset = SUMMARY_STYLE_PRESETS.get(style_key)
+
+    if preset and preset.get("prompt"):
+        blocks.append(f"### 本群专属总结风格要求（{preset['label']}）\n{preset['prompt']}")
+
+    if allowed_senders_count > 0:
+        if style_key == "auto":
+            kol_prompt = (SUMMARY_STYLE_PRESETS.get("kol_qa") or {}).get("prompt", "")
+            blocks.append(
+                f"### 成员白名单模式自动适配（仅聚焦 {allowed_senders_count} 位核心发言人）\n"
+                f"当前记录已按成员白名单过滤，并保留了核心发言人引用回复他人的原文摘要。\n{kol_prompt}"
+            )
+        elif style_key != "kol_qa":
+            blocks.append(
+                f"### 成员白名单模式说明（仅聚焦 {allowed_senders_count} 位核心发言人）\n"
+                "当前记录已按成员白名单过滤，并保留了引用回复他人的原文摘要；"
+                "遇到 `(回复「某某: ...」)` 时请清晰还原 Q&A 因果，不要虚构多方群友辩论或硬凑闲聊板块。"
+            )
+
+    if custom_focus and custom_focus.strip():
+        blocks.append(f"### 本群专属关注重点\n{custom_focus.strip()}")
+
+    return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
+
+
+class SummarizationPipeline:
+    """单段直接总结与多段 Map-Reduce（带断点缓存与中途取消）编排管线。"""
+
+    def __init__(self, chat_completion_fn, cache: ChunkCache):
+        self._chat_completion = chat_completion_fn
+        self.cache = cache
+
+    async def summarize_chunks(
+        self,
+        *,
+        cfg: LLMConfig,
+        group_id: str,
+        group_name: str,
+        time_range_label: str,
+        chunks: List[str],
+        summary_prompt: str,
+        map_prompt: str,
+        custom_focus: str = "",
+        summary_style: str = "auto",
+        allowed_senders_count: int = 0,
+        on_progress: Optional[ProgressCallback] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+    ) -> LLMResult:
+        if should_cancel and should_cancel():
+            raise TaskCancelledError("已手动停止总结任务")
+
+        focus_note = build_extra_instructions(
+            custom_focus=custom_focus,
+            summary_style=summary_style,
+            allowed_senders_count=allowed_senders_count,
+        )
+        total_prompt = 0
+        total_completion = 0
+        total_tokens = 0
+        total_duration = 0
+        used_model = cfg.model
+
+        # 单段直接总结
+        if len(chunks) == 1:
+            if on_progress:
+                on_progress("summarizing", 1, 1, f"正在调用 {cfg.model} 生成结构化总结...")
+            user_content = (
+                f"群聊名称：{group_name}\n"
+                f"时间范围：{time_range_label}\n"
+                f"以下是清洗后的群聊记录：\n\n"
+                f"```text\n{chunks[0]}\n```"
+            )
+            return await self._chat_completion(
+                cfg=cfg,
+                messages=[
+                    {"role": "system", "content": summary_prompt + focus_note},
+                    {"role": "user", "content": user_content},
+                ],
+                task_type="summary_direct",
+                group_id=group_id,
+            )
+
+        # 多段 Map-Reduce（支持双模型分工 + 断点缓存 + 中途安全停止）
+        partials: List[str] = []
+        total_steps = len(chunks) + 1
+        effective_map_model = (cfg.map_model or "").strip() or cfg.model
+        map_cfg = cfg.model_copy(update={"model": effective_map_model})
+
+        for idx, chunk in enumerate(chunks, start=1):
+            if should_cancel and should_cancel():
+                raise TaskCancelledError(
+                    f"已手动停止总结（已完成 {idx - 1}/{len(chunks)} 段提炼并已写入缓存，下次重跑可秒过）"
+                )
+            cache_key = self.cache.build_key(
+                model=map_cfg.model,
+                map_prompt=map_prompt,
+                summary_style=summary_style,
+                whitelist_active=allowed_senders_count > 0,
+                custom_focus=custom_focus,
+                chunk=chunk,
+            )
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                if on_progress:
+                    on_progress("map_cache", idx, total_steps, f"分段 {idx}/{len(chunks)} 命中缓存，跳过重复消费...")
+                partials.append(cached)
+                continue
+
+            if on_progress:
+                on_progress("map", idx, total_steps, f"正在用 {map_cfg.model} 提炼第 {idx}/{len(chunks)} 段群聊干货...")
+
+            user_content = (
+                f"群聊名称：{group_name}\n"
+                f"当前片段：第 {idx}/{len(chunks)} 段（总时间范围：{time_range_label}）\n\n"
+                f"```text\n{chunk}\n```"
+            )
+            res = await self._chat_completion(
+                cfg=map_cfg,
+                messages=[
+                    {"role": "system", "content": map_prompt + focus_note},
+                    {"role": "user", "content": user_content},
+                ],
+                task_type="summary_map",
+                group_id=group_id,
+            )
+            partials.append(res.content)
+            self.cache.set(cache_key, res.content)
+
+            total_prompt += res.prompt_tokens
+            total_completion += res.completion_tokens
+            total_tokens += res.total_tokens
+            total_duration += res.duration_ms
+            used_model = res.model
+
+        if should_cancel and should_cancel():
+            raise TaskCancelledError(
+                f"已手动停止总结（全部 {len(chunks)} 段提炼已缓存，下次重跑可直接进入终稿合并）"
+            )
+
+        if on_progress:
+            on_progress(
+                "reduce",
+                total_steps,
+                total_steps,
+                f"正在用 {cfg.model} 合并全部 {len(chunks)} 段素材，生成终稿日报...",
+            )
+
+        combined_notes = "\n\n---\n\n".join(
+            f"### 【片段 {i} 提炼笔记】\n{note}" for i, note in enumerate(partials, start=1)
+        )
+        reduce_user = (
+            f"群聊名称：{group_name}\n"
+            f"时间范围：{time_range_label}\n"
+            f"以下为按时间顺序预先整理出的群聊素材（共 {len(chunks)} 段）。\n"
+            f"请你**按主题合并去重**（跨段同一话题请整合成一个主题，不要按时间片段机械罗列），"
+            f"直接输出面向读者的最终精读简报（**不要**在正文中提及“分段/笔记/原始消息总数未提供”等内部整理过程，也不要输出 `#` 一级标题）：\n\n"
+            f"{combined_notes}"
+        )
+        final_res = await self._chat_completion(
+            cfg=cfg,
+            messages=[
+                {"role": "system", "content": summary_prompt + focus_note},
+                {"role": "user", "content": reduce_user},
+            ],
+            task_type="summary_reduce",
+            group_id=group_id,
+        )
+
+        reduce_model = final_res.model or used_model or cfg.model
+        model_label = (
+            f"{reduce_model} (Map: {effective_map_model})"
+            if effective_map_model != cfg.model
+            else reduce_model
+        )
+        return LLMResult(
+            content=final_res.content,
+            model=model_label,
+            reasoning=final_res.reasoning,
+            prompt_tokens=total_prompt + final_res.prompt_tokens,
+            completion_tokens=total_completion + final_res.completion_tokens,
+            total_tokens=total_tokens + final_res.total_tokens,
+            duration_ms=total_duration + final_res.duration_ms,
+        )

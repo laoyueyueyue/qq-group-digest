@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
+from typing import Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
@@ -16,10 +18,17 @@ logger = logging.getLogger("qq_digest.scheduler")
 class DigestScheduler:
     """定时任务管理：每日自动清理过期原始聊天记录 + 可选每日自动生成总结存档。"""
 
-    def __init__(self, cfg_mgr: ConfigManager, db: Database, service: DigestService):
+    def __init__(
+        self,
+        cfg_mgr: ConfigManager,
+        db: Database,
+        service: DigestService,
+        cache_dir: Optional[Path] = None,
+    ):
         self.cfg_mgr = cfg_mgr
         self.db = db
         self.service = service
+        self.cache_dir = cache_dir
         self.scheduler = AsyncIOScheduler()
         self._started = False
 
@@ -69,8 +78,9 @@ class DigestScheduler:
         deleted = self.db.cleanup_old_messages(retention_days=days)
         # 同时清理超过 3 天的分段临时缓存文件
         cutoff = time.time() - 3 * 86400
-        if CACHE_DIR.exists():
-            for f in CACHE_DIR.glob("*.txt"):
+        effective_cache_dir = self.cache_dir if self.cache_dir is not None else CACHE_DIR
+        if effective_cache_dir.exists():
+            for f in effective_cache_dir.glob("*.txt"):
                 try:
                     if f.stat().st_mtime < cutoff:
                         f.unlink()

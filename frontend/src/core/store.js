@@ -1,0 +1,505 @@
+import { reactive } from "vue";
+import { api, apiJson } from "./api";
+
+const DEFAULT_META = {
+  style_presets: [
+    { key: "auto", label: "自动适配（推荐）" },
+    { key: "general", label: "内参通用（多人群聊）" },
+    { key: "investment", label: "投研财经（标的/逻辑/表格）" },
+    { key: "tech", label: "技术 / AI 实战（工具/方案/踩坑）" },
+    { key: "kol_qa", label: "大佬语录 / 单推 Q&A" },
+  ],
+  timezone_presets: [
+    { key: "Asia/Shanghai", label: "北京时间 (Asia/Shanghai · UTC+8)" },
+    { key: "local", label: "跟随电脑系统时区" },
+    { key: "America/New_York", label: "美东时间 (America/New_York)" },
+    { key: "America/Los_Angeles", label: "美西时间 (America/Los_Angeles)" },
+    { key: "Europe/London", label: "伦敦时间 (Europe/London)" },
+    { key: "Asia/Tokyo", label: "东京时间 (Asia/Tokyo · UTC+9)" },
+    { key: "UTC", label: "协调世界时 (UTC)" },
+  ],
+  range_modes: [
+    { key: "incremental", label: "增量（未读新消息）", short: "增量" },
+    { key: "today", label: "今天全天", short: "今天全天" },
+    { key: "yesterday", label: "昨天全天", short: "昨天全天" },
+    { key: "this_week", label: "本周汇总（周一至今）", short: "本周汇总" },
+    { key: "last_week", label: "上周周报（上周一~周日）", short: "上周周报" },
+    { key: "3days", label: "近3天", short: "近3天" },
+    { key: "7days", label: "近7天", short: "近7天" },
+    { key: "custom", label: "自定义日期范围", short: "自定义" },
+  ],
+  retention_days: 15,
+  timezone: "Asia/Shanghai",
+  llm_model: "deepseek-chat",
+  llm_map_model: "",
+};
+
+const QA_MODEL_STORAGE_KEY = "qq_digest_last_qa_model";
+
+function loadSavedQaModel() {
+  try {
+    return localStorage.getItem(QA_MODEL_STORAGE_KEY) || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+const STYLE_SHORT_LABELS = {
+  general: "内参通用",
+  investment: "投研财经",
+  tech: "技术AI",
+  kol_qa: "大佬语录Q&A",
+};
+
+let toastSeq = 0;
+const taskPollTimers = new Map();
+
+export const store = reactive({
+  activeTab: "dashboard",
+  zenMode: false,
+  meta: { ...DEFAULT_META },
+  dashboard: null,
+  activeTimeZone: "Asia/Shanghai",
+  pendingOpenArchiveId: null,
+  pendingOpenQaSessionId: null,
+  availableModels: [],
+  lastUsedQaModel: loadSavedQaModel(),
+  qaChangeVersion: 0,
+  toasts: [],
+  // 独立任务列表（总结与补抓并存互不覆盖）
+  activeTasks: [],
+
+  // 全局右侧引用追问抽屉
+  qaDrawer: {
+    open: false,
+    sessionId: null,
+    draft: null,
+  },
+
+  // 全局弹窗状态
+  messagesModal: {
+    open: false,
+    groupId: "",
+    groupName: "",
+    limit: 200,
+    includeAll: false,
+    loading: false,
+    items: [],
+    senderWhitelistActive: false,
+    allowedSenders: [],
+    activePullBanner: "",
+    activePullTaskId: null,
+  },
+  memberPicker: {
+    open: false,
+    mode: "dashboard", // "dashboard" | "settings"
+    groupId: "",
+    groupName: "",
+    initialSelected: [],
+    onConfirm: null,
+  },
+  overlapGuard: {
+    open: false,
+    checkData: null,
+    pendingArgs: null,
+  },
+});
+
+export function showToast(msg, type = "info") {
+  const id = ++toastSeq;
+  store.toasts.push({ id, msg, type });
+  setTimeout(() => {
+    const idx = store.toasts.findIndex((t) => t.id === id);
+    if (idx >= 0) store.toasts.splice(idx, 1);
+  }, 4200);
+}
+
+export function getModeLabel(mode) {
+  const found = (store.meta.range_modes || []).find((m) => m.key === mode);
+  return found ? found.short : mode || "增量";
+}
+
+export function getStyleShortLabel(styleKey, hasWhitelist) {
+  const key = styleKey || "auto";
+  if (key === "auto") return hasWhitelist ? "自动·语录Q&A" : "";
+  return STYLE_SHORT_LABELS[key] || key;
+}
+
+export function switchTab(tabName) {
+  store.activeTab = tabName;
+}
+
+export function openArchiveInTab(summaryId) {
+  store.qaDrawer.open = false;
+  store.pendingOpenArchiveId = summaryId;
+  store.activeTab = "archives";
+}
+
+export function openQaHistorySession(sessionId) {
+  store.qaDrawer.open = false;
+  store.pendingOpenQaSessionId = sessionId;
+  store.activeTab = "qa_history";
+}
+
+export function setLastUsedQaModel(model) {
+  store.lastUsedQaModel = model || "";
+  try {
+    if (model) localStorage.setItem(QA_MODEL_STORAGE_KEY, model);
+  } catch (_) {}
+}
+
+export function notifyQaChanged() {
+  store.qaChangeVersion += 1;
+}
+
+export function mergeKnownModels(models) {
+  const seen = new Set(store.availableModels);
+  const merged = [...store.availableModels];
+  for (const m of models || []) {
+    const val = String(m || "").trim();
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      merged.push(val);
+    }
+  }
+  store.availableModels = merged;
+}
+
+export async function refreshAvailableModels(silent = false) {
+  try {
+    const res = await apiJson("/api/llm/models", "POST", {});
+    mergeKnownModels(res.models || []);
+    if (!silent) {
+      showToast(`已刷新 ${res.models?.length || 0} 个可用模型`, "success");
+    }
+    return store.availableModels;
+  } catch (err) {
+    if (!silent) showToast(`拉取模型列表失败: ${err.message}`, "error");
+    return store.availableModels;
+  }
+}
+
+export function openQuoteAskDrawer({
+  summaryId = null,
+  summaryTitle = "",
+  groupIds = [],
+  quotedText = "",
+  quoteSection = "",
+  sourceType = "summary_quote",
+  contextMode = "hybrid",
+  initialQuestion = "",
+} = {}) {
+  store.qaDrawer.sessionId = null;
+  store.qaDrawer.draft = {
+    summaryId,
+    summaryTitle,
+    groupIds: [...(groupIds || [])],
+    quotedText: quotedText || "",
+    quoteSection: quoteSection || "",
+    sourceType,
+    contextMode,
+    initialQuestion: initialQuestion || "",
+  };
+  store.qaDrawer.open = true;
+}
+
+export function openExistingQaDrawer(sessionId) {
+  store.qaDrawer.draft = null;
+  store.qaDrawer.sessionId = sessionId;
+  store.qaDrawer.open = true;
+}
+
+export function closeQaDrawer() {
+  store.qaDrawer.open = false;
+}
+
+export async function loadMeta() {
+  try {
+    const data = await api("/api/meta");
+    store.meta = { ...DEFAULT_META, ...data };
+    if (data.timezone) store.activeTimeZone = data.timezone;
+    mergeKnownModels([data.llm_model, data.llm_map_model]);
+  } catch (_) {}
+}
+
+export async function loadDashboard() {
+  try {
+    const data = await api("/api/dashboard");
+    store.dashboard = data;
+    store.activeTimeZone = data.timezone || "Asia/Shanghai";
+    if (data.retention_days) store.meta.retention_days = data.retention_days;
+    mergeKnownModels([data.llm_model, data.llm_map_model]);
+  } catch (err) {
+    showToast(`加载控制台失败: ${err.message}`, "error");
+  }
+}
+
+// ---------- 统一后台任务轮询与取消（总结 + 补抓并存互不干扰） ----------
+
+function upsertTask(taskObj) {
+  const idx = store.activeTasks.findIndex((t) => t.task_id === taskObj.task_id);
+  if (idx >= 0) {
+    store.activeTasks[idx] = { ...store.activeTasks[idx], ...taskObj };
+  } else {
+    store.activeTasks.unshift(taskObj);
+  }
+}
+
+function scheduleRemoveTask(taskId, delayMs = 3500) {
+  setTimeout(() => {
+    const idx = store.activeTasks.findIndex((t) => t.task_id === taskId);
+    if (idx >= 0 && store.activeTasks[idx].status !== "running") {
+      store.activeTasks.splice(idx, 1);
+    }
+  }, delayMs);
+}
+
+export function trackSummaryTask(taskId) {
+  if (taskPollTimers.has(taskId)) return;
+  upsertTask({
+    task_id: taskId,
+    kind: "summary",
+    title: "正在准备生成总结...",
+    stepText: "准备中",
+    message: "正在读取群聊消息...",
+    pct: 15,
+    status: "running",
+  });
+
+  const poll = async () => {
+    try {
+      const t = await api(`/api/tasks/${taskId}`);
+      const pct =
+        t.status === "done"
+          ? 100
+          : Math.min(92, Math.max(15, Math.round((t.current / Math.max(1, t.total)) * 100)));
+      upsertTask({
+        task_id: taskId,
+        kind: "summary",
+        title: `⚡ 正在总结「${t.group_name}」(${getModeLabel(t.range_mode)})`,
+        stepText: `${t.current}/${t.total}`,
+        message: t.message,
+        pct,
+        status: t.status,
+      });
+
+      if (t.status === "done") {
+        clearInterval(taskPollTimers.get(taskId));
+        taskPollTimers.delete(taskId);
+        if (t.result && t.result.empty) {
+          showToast(t.result.message, "info");
+        } else {
+          showToast(`「${t.group_name}」总结完成并已归档！`, "success");
+          await loadDashboard();
+          if (t.result && t.result.summary_id) {
+            openArchiveInTab(t.result.summary_id);
+          }
+        }
+        scheduleRemoveTask(taskId, 3500);
+      } else if (t.status === "cancelled") {
+        clearInterval(taskPollTimers.get(taskId));
+        taskPollTimers.delete(taskId);
+        showToast(t.message || "总结任务已取消", "info");
+        scheduleRemoveTask(taskId, 2500);
+      } else if (t.status === "failed") {
+        clearInterval(taskPollTimers.get(taskId));
+        taskPollTimers.delete(taskId);
+        showToast(`总结失败: ${t.error || t.message}`, "error");
+        scheduleRemoveTask(taskId, 6000);
+      }
+    } catch (err) {
+      clearInterval(taskPollTimers.get(taskId));
+      taskPollTimers.delete(taskId);
+      showToast(`查询任务进度失败: ${err.message}`, "error");
+      scheduleRemoveTask(taskId, 2000);
+    }
+  };
+  poll();
+  taskPollTimers.set(taskId, setInterval(poll, 1200));
+}
+
+export async function startPullTask(endpoint, body, { onDone = null, showInModal = false } = {}) {
+  try {
+    const res = await apiJson(endpoint, "POST", body || {});
+    if (!res.ok) {
+      showToast(res.message || "补抓失败", "error");
+      return;
+    }
+    if (!res.task_id) {
+      showToast(res.message || `补抓完成：新增 ${res.inserted || 0} 条`, "success");
+      await loadDashboard();
+      if (onDone) await onDone(res);
+      return;
+    }
+
+    const taskId = res.task_id;
+    if (res.already_running) {
+      showToast("该群已有正在进行的补抓任务，已自动接入进度条", "info");
+    }
+    if (showInModal) {
+      store.messagesModal.activePullTaskId = taskId;
+      store.messagesModal.activePullBanner = "正在启动分页补抓断层消息...";
+    }
+    if (taskPollTimers.has(taskId)) return;
+
+    upsertTask({
+      task_id: taskId,
+      kind: "pull",
+      title: "📥 正在准备补抓离线消息...",
+      stepText: "第 0 页",
+      message: "正在连接协议端...",
+      pct: 10,
+      status: "running",
+    });
+
+    const poll = async () => {
+      try {
+        const t = await api(`/api/onebot/pull-tasks/${taskId}`);
+        const modeLabel = t.mode === "gap" ? "断层回填" : t.mode === "all" ? "全部群离线补抓" : "智能分页补抓";
+        const cap = Math.max(1, Number(t.max_count || 5000));
+        const pct = t.status === "done" ? 100 : Math.min(94, Math.max(10, Math.round(((t.fetched || 0) / cap) * 100)));
+
+        upsertTask({
+          task_id: taskId,
+          kind: "pull",
+          title: `📥 正在${modeLabel}「${t.group_name}」`,
+          stepText: `第 ${t.pages || 0} 页 · 新增 ${t.inserted || 0} 条`,
+          message: t.message || "",
+          pct,
+          status: t.status,
+        });
+
+        if (showInModal && store.messagesModal.activePullTaskId === taskId) {
+          store.messagesModal.activePullBanner = `📥 ${t.message || "正在补抓..."}`;
+        }
+
+        if (t.status === "done" || t.status === "failed") {
+          clearInterval(taskPollTimers.get(taskId));
+          taskPollTimers.delete(taskId);
+          if (store.messagesModal.activePullTaskId === taskId) {
+            store.messagesModal.activePullTaskId = null;
+            store.messagesModal.activePullBanner = "";
+          }
+          if (t.status === "done") {
+            showToast(t.message || `补抓完成：新增 ${t.inserted} 条`, "success");
+            await loadDashboard();
+            if (onDone) await onDone(t);
+            scheduleRemoveTask(taskId, 4000);
+          } else {
+            showToast(`补抓失败: ${t.error || t.message}`, "error");
+            scheduleRemoveTask(taskId, 6000);
+          }
+        }
+      } catch (err) {
+        clearInterval(taskPollTimers.get(taskId));
+        taskPollTimers.delete(taskId);
+        if (store.messagesModal.activePullTaskId === taskId) {
+          store.messagesModal.activePullTaskId = null;
+          store.messagesModal.activePullBanner = "";
+        }
+        showToast(`查询补抓进度失败: ${err.message}`, "error");
+        scheduleRemoveTask(taskId, 2000);
+      }
+    };
+    poll();
+    taskPollTimers.set(taskId, setInterval(poll, 1000));
+  } catch (err) {
+    showToast(`触发补抓失败: ${err.message}`, "error");
+  }
+}
+
+export async function cancelTask(taskId) {
+  try {
+    await apiJson(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, "POST", {});
+    showToast("已发送停止指令，当前步骤完成后将自动保存已有进度", "info");
+  } catch (err) {
+    showToast(`停止失败: ${err.message}`, "error");
+  }
+}
+
+// ---------- 总结预检与执行 ----------
+
+export async function executeSummary(groupId, rangeMode, startDate = null, endDate = null) {
+  try {
+    const payload = { group_id: groupId, range_mode: rangeMode, async_mode: true };
+    if (rangeMode === "custom") {
+      payload.start_date = startDate;
+      payload.end_date = endDate;
+    }
+    const res = await apiJson("/api/summarize", "POST", payload);
+    if (res.already_running) {
+      showToast("该群正在生成总结中，已自动接入当前进度", "info");
+    }
+    trackSummaryTask(res.task_id);
+  } catch (err) {
+    showToast(`触发总结失败: ${err.message}`, "error");
+  }
+}
+
+export async function startSummaryWithGuard(groupId, rangeMode, startDate = null, endDate = null, skipCheck = false) {
+  if (rangeMode === "custom" && !startDate) {
+    showToast("请先选择自定义开始日期", "error");
+    return;
+  }
+  if (skipCheck) {
+    await executeSummary(groupId, rangeMode, startDate, endDate);
+    return;
+  }
+
+  try {
+    const chk = await apiJson("/api/summarize/check", "POST", {
+      group_id: groupId,
+      range_mode: rangeMode,
+      start_date: startDate,
+      end_date: endDate,
+    });
+    if (chk.message_count === 0) {
+      showToast(`「${chk.group_name}」在【${chk.time_range}】范围内暂无新消息可总结`, "info");
+      return;
+    }
+    if (chk.should_warn) {
+      store.overlapGuard.checkData = chk;
+      store.overlapGuard.pendingArgs = { groupId, rangeMode, startDate, endDate };
+      store.overlapGuard.open = true;
+      return;
+    }
+    await executeSummary(groupId, rangeMode, startDate, endDate);
+  } catch (_) {
+    await executeSummary(groupId, rangeMode, startDate, endDate);
+  }
+}
+
+// ---------- 原消息预览弹窗控制 ----------
+
+export async function openMessagesPreviewModal(groupId, groupName, includeAll = false, limitOverride = null) {
+  const limit = limitOverride || store.messagesModal.limit || 200;
+  store.messagesModal.groupId = groupId;
+  store.messagesModal.groupName = groupName;
+  store.messagesModal.limit = limit;
+  store.messagesModal.includeAll = includeAll;
+  store.messagesModal.loading = true;
+  store.messagesModal.open = true;
+
+  try {
+    const res = await api(
+      `/api/groups/${encodeURIComponent(groupId)}/messages?limit=${limit}&include_all=${includeAll ? "true" : "false"}`
+    );
+    store.messagesModal.items = (res.items || []).map((m, idx) => ({ ...m, floor: m.floor || idx + 1 }));
+    store.messagesModal.senderWhitelistActive = Boolean(res.sender_whitelist_active);
+    store.messagesModal.allowedSenders = res.allowed_senders || [];
+    store.messagesModal.includeAll = Boolean(res.include_all);
+  } catch (err) {
+    showToast(`读取消息失败: ${err.message}`, "error");
+  } finally {
+    store.messagesModal.loading = false;
+  }
+}
+
+export function openMemberPicker({ mode, groupId, groupName, initialSelected = [], onConfirm = null }) {
+  store.memberPicker.mode = mode;
+  store.memberPicker.groupId = groupId;
+  store.memberPicker.groupName = groupName || `群${groupId}`;
+  store.memberPicker.initialSelected = [...initialSelected];
+  store.memberPicker.onConfirm = onConfirm;
+  store.memberPicker.open = true;
+}

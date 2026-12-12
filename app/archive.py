@@ -29,13 +29,15 @@ def write_archive_markdown(
     range_mode: str = "incremental",
     overwrite_daily: bool = False,
     tz_name: Optional[str] = DEFAULT_TIMEZONE,
+    archives_dir: Optional[Path] = None,
 ) -> Path:
     """
     将总结内容写入标准 Markdown 存档文件（兼容 Obsidian YAML Frontmatter）。
     - 当 overwrite_daily=True（例如“今天全天”模式）时，覆盖更新当天的标准 YYYY-MM-DD.md 文件，避免重复碎片；
     - 其他模式若当天已有同名文件，自动追加时间戳后缀独立保留。
     """
-    folder = ARCHIVES_DIR / sanitize_name(f"{group_name}_{group_id}")
+    root_dir = archives_dir if archives_dir is not None else ARCHIVES_DIR
+    folder = root_dir / sanitize_name(f"{group_name}_{group_id}")
     folder.mkdir(parents=True, exist_ok=True)
 
     now = now_in_tz(tz_name)

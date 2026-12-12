@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import logging
+import sqlite3
+from typing import Callable, List, Tuple
+
+logger = logging.getLogger("qq_digest.storage.migrations")
+
+LATEST_SCHEMA_VERSION = 3
+
+
+def _migrate_v1_core_tables(conn: sqlite3.Connection) -> None:
+    """v1: 核心基础表（messages / group_cursors / summaries / token_usage）及旧表 range_mode 无损补齐。"""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            sender_id TEXT NOT NULL DEFAULT '',
+            sender_name TEXT NOT NULL DEFAULT '群友',
+            content TEXT NOT NULL,
+            msg_type TEXT NOT NULL DEFAULT 'text',
+            reply_to_id TEXT DEFAULT NULL,
+            reply_preview TEXT DEFAULT NULL,
+            extracted_links TEXT DEFAULT NULL,
+            timestamp INTEGER NOT NULL,
+            source TEXT NOT NULL DEFAULT 'onebot',
+            created_at INTEGER NOT NULL,
+            UNIQUE(group_id, message_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_messages_group_time
+            ON messages(group_id, timestamp);
+        CREATE INDEX IF NOT EXISTS idx_messages_time
+            ON messages(timestamp);
+        CREATE INDEX IF NOT EXISTS idx_messages_msgid
+            ON messages(group_id, message_id);
+
+        CREATE TABLE IF NOT EXISTS group_cursors (
+            group_id TEXT PRIMARY KEY,
+            last_summary_ts INTEGER NOT NULL DEFAULT 0,
+            last_summary_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS summaries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id TEXT NOT NULL,
+            group_name TEXT NOT NULL,
+            summary_date TEXT NOT NULL,
+            range_mode TEXT NOT NULL DEFAULT 'incremental',
+            start_ts INTEGER NOT NULL,
+            end_ts INTEGER NOT NULL,
+            message_count INTEGER NOT NULL DEFAULT 0,
+            cleaned_count INTEGER NOT NULL DEFAULT 0,
+            model TEXT NOT NULL DEFAULT '',
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            archive_path TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_summaries_group_date
+            ON summaries(group_id, summary_date DESC);
+
+        CREATE TABLE IF NOT EXISTS token_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_type TEXT NOT NULL,
+            group_id TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_token_usage_time
+            ON token_usage(created_at DESC);
+        """
+    )
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(summaries)").fetchall()}
+    if "range_mode" not in cols:
+        conn.execute("ALTER TABLE summaries ADD COLUMN range_mode TEXT NOT NULL DEFAULT 'incremental'")
+
+
+def _migrate_v2_qa_history_tables(conn: sqlite3.Connection) -> None:
+    """v2: 持久化多轮问答会话表（qa_sessions / qa_messages），原生支持日报划词引用追问、单群问答与跨群问答。"""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS qa_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL DEFAULT '',
+            source_type TEXT NOT NULL DEFAULT 'group_qa',
+            category TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            summary_id INTEGER DEFAULT NULL REFERENCES summaries(id) ON DELETE SET NULL,
+            group_ids_json TEXT NOT NULL DEFAULT '[]',
+            quoted_text TEXT NOT NULL DEFAULT '',
+            quote_section TEXT NOT NULL DEFAULT '',
+            context_mode TEXT NOT NULL DEFAULT 'hybrid',
+            default_model TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            turn_count INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_qa_sessions_summary
+            ON qa_sessions(summary_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_qa_sessions_source_updated
+            ON qa_sessions(source_type, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_qa_sessions_pinned_updated
+            ON qa_sessions(pinned DESC, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS qa_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL REFERENCES qa_sessions(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            reasoning TEXT NOT NULL DEFAULT '',
+            quoted_text TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            context_refs_json TEXT NOT NULL DEFAULT '{}',
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_qa_messages_session
+            ON qa_messages(session_id, id ASC);
+        """
+    )
+
+
+def _migrate_v3_fts5_indexes(conn: sqlite3.Connection) -> None:
+    """v3: 为原始消息、归档日报、历史问答建立 SQLite FTS5 (trigram) 全文索引及自动同步触发器。"""
+    conn.executescript(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+            content,
+            sender_name,
+            reply_preview,
+            extracted_links,
+            content='messages',
+            content_rowid='id',
+            tokenize='trigram'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS trg_messages_ai AFTER INSERT ON messages BEGIN
+            INSERT INTO messages_fts(rowid, content, sender_name, reply_preview, extracted_links)
+            VALUES (
+                new.id,
+                COALESCE(new.content, ''),
+                COALESCE(new.sender_name, ''),
+                COALESCE(new.reply_preview, ''),
+                COALESCE(new.extracted_links, '')
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_messages_ad AFTER DELETE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, content, sender_name, reply_preview, extracted_links)
+            VALUES (
+                'delete',
+                old.id,
+                COALESCE(old.content, ''),
+                COALESCE(old.sender_name, ''),
+                COALESCE(old.reply_preview, ''),
+                COALESCE(old.extracted_links, '')
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_messages_au AFTER UPDATE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, content, sender_name, reply_preview, extracted_links)
+            VALUES (
+                'delete',
+                old.id,
+                COALESCE(old.content, ''),
+                COALESCE(old.sender_name, ''),
+                COALESCE(old.reply_preview, ''),
+                COALESCE(old.extracted_links, '')
+            );
+            INSERT INTO messages_fts(rowid, content, sender_name, reply_preview, extracted_links)
+            VALUES (
+                new.id,
+                COALESCE(new.content, ''),
+                COALESCE(new.sender_name, ''),
+                COALESCE(new.reply_preview, ''),
+                COALESCE(new.extracted_links, '')
+            );
+        END;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS summaries_fts USING fts5(
+            group_name,
+            summary_date,
+            content,
+            content='summaries',
+            content_rowid='id',
+            tokenize='trigram'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS trg_summaries_ai AFTER INSERT ON summaries BEGIN
+            INSERT INTO summaries_fts(rowid, group_name, summary_date, content)
+            VALUES (
+                new.id,
+                COALESCE(new.group_name, ''),
+                COALESCE(new.summary_date, ''),
+                COALESCE(new.content, '')
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_summaries_ad AFTER DELETE ON summaries BEGIN
+            INSERT INTO summaries_fts(summaries_fts, rowid, group_name, summary_date, content)
+            VALUES (
+                'delete',
+                old.id,
+                COALESCE(old.group_name, ''),
+                COALESCE(old.summary_date, ''),
+                COALESCE(old.content, '')
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_summaries_au AFTER UPDATE ON summaries BEGIN
+            INSERT INTO summaries_fts(summaries_fts, rowid, group_name, summary_date, content)
+            VALUES (
+                'delete',
+                old.id,
+                COALESCE(old.group_name, ''),
+                COALESCE(old.summary_date, ''),
+                COALESCE(old.content, '')
+            );
+            INSERT INTO summaries_fts(rowid, group_name, summary_date, content)
+            VALUES (
+                new.id,
+                COALESCE(new.group_name, ''),
+                COALESCE(new.summary_date, ''),
+                COALESCE(new.content, '')
+            );
+        END;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS qa_messages_fts USING fts5(
+            content,
+            quoted_text,
+            content='qa_messages',
+            content_rowid='id',
+            tokenize='trigram'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS trg_qa_messages_ai AFTER INSERT ON qa_messages BEGIN
+            INSERT INTO qa_messages_fts(rowid, content, quoted_text)
+            VALUES (new.id, COALESCE(new.content, ''), COALESCE(new.quoted_text, ''));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_qa_messages_ad AFTER DELETE ON qa_messages BEGIN
+            INSERT INTO qa_messages_fts(qa_messages_fts, rowid, content, quoted_text)
+            VALUES ('delete', old.id, COALESCE(old.content, ''), COALESCE(old.quoted_text, ''));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_qa_messages_au AFTER UPDATE ON qa_messages BEGIN
+            INSERT INTO qa_messages_fts(qa_messages_fts, rowid, content, quoted_text)
+            VALUES ('delete', old.id, COALESCE(old.content, ''), COALESCE(old.quoted_text, ''));
+            INSERT INTO qa_messages_fts(rowid, content, quoted_text)
+            VALUES (new.id, COALESCE(new.content, ''), COALESCE(new.quoted_text, ''));
+        END;
+
+        INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+        INSERT INTO summaries_fts(summaries_fts) VALUES('rebuild');
+        INSERT INTO qa_messages_fts(qa_messages_fts) VALUES('rebuild');
+        """
+    )
+
+
+MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
+    (1, _migrate_v1_core_tables),
+    (2, _migrate_v2_qa_history_tables),
+    (3, _migrate_v3_fts5_indexes),
+]
+
+
+def get_schema_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("PRAGMA user_version").fetchone()
+    return int(row[0]) if row else 0
+
+
+def run_migrations(conn: sqlite3.Connection) -> int:
+    """按 PRAGMA user_version 顺序执行增量无损迁移，返回最新版本号。"""
+    current = get_schema_version(conn)
+    for version, fn in MIGRATIONS:
+        if current < version:
+            logger.info("执行 SQLite Schema 迁移: v%d -> v%d", current, version)
+            fn(conn)
+            conn.execute(f"PRAGMA user_version = {int(version)}")
+            current = version
+    return current
+
+
+def build_fts_or_query(terms: List[str]) -> str:
+    """将多个关键词安全转义为 FTS5 OR 查询表达式（防特殊符号触发语法错误）。"""
+    escaped = []
+    for raw in terms:
+        clean = str(raw or "").strip()
+        if len(clean) >= 3:
+            quoted = '"' + clean.replace('"', '""') + '"'
+            escaped.append(quoted)
+    return " OR ".join(escaped)
