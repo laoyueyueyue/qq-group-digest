@@ -156,14 +156,20 @@ class DigestService:
         grp = cfg.get_group(group_id)
         group_name = grp.name if grp else f"群{group_id}"
         custom_focus = grp.custom_focus if grp else ""
+        allowed_senders = cfg.get_allowed_senders(group_id)
 
         try:
             start_ts, end_ts, summary_date, label = self.resolve_time_range(
                 group_id, range_mode, start_date, end_date
             )
-            messages = self.db.get_messages(group_id, start_ts, end_ts)
+            messages = self.db.get_messages(
+                group_id, start_ts, end_ts, allowed_senders=allowed_senders
+            )
             if not messages:
-                msg = f"「{group_name}」在【{label}】范围内暂无新消息可总结。"
+                if allowed_senders:
+                    msg = f"「{group_name}」在【{label}】范围内暂无白名单成员（{len(allowed_senders)} 人）的新消息可总结。"
+                else:
+                    msg = f"「{group_name}」在【{label}】范围内暂无新消息可总结。"
                 self._update_task(task_id, stage="empty", current=1, total=1, message=msg, status="done", result={"empty": True, "message": msg})
                 return {"empty": True, "message": msg}
 
@@ -289,6 +295,8 @@ class DigestService:
                 "duration_ms": llm_res.duration_ms,
                 "archive_path": str(archive_file),
                 "content": llm_res.content,
+                "sender_whitelist_active": bool(allowed_senders),
+                "allowed_senders_count": len(allowed_senders),
             }
             done_msg = "已合并更新今天全天总结归档！" if merged_existing else "总结完成并已永久归档！"
             self._update_task(
@@ -318,6 +326,7 @@ class DigestService:
         cfg = self.cfg_mgr.config
         grp = cfg.get_group(group_id)
         group_name = grp.name if grp else f"群{group_id}"
+        allowed_senders = cfg.get_allowed_senders(group_id)
 
         # 简单分词提取关键词（中英文词块）
         raw_tokens = re.findall(r"[A-Za-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,}", question)
@@ -325,10 +334,18 @@ class DigestService:
         keywords = [w for w in raw_tokens if w.lower() not in stop_words]
 
         retention = cfg.schedule.retention_days
-        matched = self.db.search_messages(group_id, keywords, days=retention, limit=260)
+        matched = self.db.search_messages(
+            group_id,
+            keywords,
+            days=retention,
+            limit=260,
+            allowed_senders=allowed_senders,
+        )
         if len(matched) < 15:
             # 关键词太宽泛或没精准命中时，回退取最近 250 条作为上下文
-            recent = self.db.get_recent_messages(group_id, limit=250)
+            recent = self.db.get_recent_messages(
+                group_id, limit=250, allowed_senders=allowed_senders
+            )
             seen_ids = {m["message_id"] for m in matched}
             for m in recent:
                 if m["message_id"] not in seen_ids:
@@ -336,8 +353,12 @@ class DigestService:
             matched.sort(key=lambda x: (x["timestamp"], x["id"]))
 
         if not matched:
+            if allowed_senders:
+                empty_ans = f"「{group_name}」近 {retention} 天内暂无白名单成员（{len(allowed_senders)} 人）的聊天记录，无法回答该问题。"
+            else:
+                empty_ans = f"「{group_name}」近 {retention} 天内暂无已保存的聊天记录，无法回答该问题。"
             return {
-                "answer": f"「{group_name}」近 {retention} 天内暂无已保存的聊天记录，无法回答该问题。",
+                "answer": empty_ans,
                 "matched_count": 0,
                 "total_tokens": 0,
                 "model": cfg.llm.model,

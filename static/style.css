@@ -227,6 +227,27 @@ body {
   align-items: flex-start;
   gap: 8px;
 }
+.group-head-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.pill-info {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+.pill-clickable {
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 0.14s ease;
+}
+.pill-clickable:hover {
+  filter: brightness(0.95);
+  transform: translateY(-1px);
+}
 .group-name { font-weight: 700; font-size: 16px; }
 .group-id { font-size: 12px; color: var(--muted); font-family: monospace; }
 
@@ -324,14 +345,39 @@ textarea { resize: vertical; line-height: 1.5; }
 /* Whitelist editor */
 .whitelist-editor { display: flex; flex-direction: column; gap: 10px; }
 .wl-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #f8fafc;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+.wl-row-main {
   display: grid;
   grid-template-columns: 150px 170px 1fr auto auto auto;
   gap: 8px;
   align-items: center;
-  background: #f8fafc;
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
+}
+.wl-row-senders {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px dashed #e2e8f0;
+}
+.wl-senders-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+  white-space: nowrap;
+}
+.wl-row-senders .wl-senders {
+  flex: 1;
+  min-width: 220px;
+  padding: 6px 10px;
+  font-size: 12.5px;
 }
 
 /* 沉浸宽屏阅读模式 */
@@ -1128,6 +1174,128 @@ body.zen-mode .main-content {
 }
 .msg-preview-meta { font-size: 12px; color: var(--muted); }
 
+/* 成员白名单选择弹窗 */
+.modal-dialog-mp {
+  width: min(740px, 94vw);
+  max-height: 86vh;
+}
+.mp-hint {
+  padding: 10px 20px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #1e40af;
+  background: #eff6ff;
+  border-bottom: 1px solid #dbeafe;
+}
+.mp-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 20px;
+  background: #f8fafc;
+  border-bottom: 1px solid var(--border);
+}
+.mp-manual-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mp-manual-add input {
+  width: 175px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+.mp-selected-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 20px;
+  background: #ffffff;
+  border-bottom: 1px solid #f1f5f9;
+}
+.mp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+.mp-chip button {
+  border: none;
+  background: transparent;
+  color: #1d4ed8;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+.mp-chip button:hover { color: #b91c1c; }
+.mp-member-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 20px;
+  min-height: 180px;
+}
+.mp-member-item {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+  background: #fff;
+}
+.mp-member-item:hover {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+.mp-member-item.selected {
+  background: #eff6ff;
+  border-color: #93c5fd;
+}
+.mp-member-item input[type="checkbox"] {
+  width: auto;
+  flex-shrink: 0;
+}
+.mp-member-info {
+  flex: 1;
+  min-width: 0;
+}
+.mp-member-name {
+  font-weight: 600;
+  font-size: 13.5px;
+  color: #0f172a;
+}
+.mp-member-sub {
+  font-size: 12px;
+  color: var(--muted);
+  font-family: monospace;
+}
+.mp-member-stats {
+  text-align: right;
+  font-size: 12px;
+  color: #475569;
+  flex-shrink: 0;
+}
+.mp-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+  background: #f8fafc;
+}
+
 /* Toast */
 .toast-container {
   position: fixed;
@@ -1154,5 +1322,5 @@ body.zen-mode .main-content {
   .app-shell { flex-direction: column; }
   .sidebar { width: 100%; height: auto; position: static; }
   .archive-layout { grid-template-columns: 1fr; }
-  .wl-row { grid-template-columns: 1fr; }
+  .wl-row-main { grid-template-columns: 1fr; }
 }

@@ -96,6 +96,10 @@ class BackupMarkDoneRequest(BaseModel):
     cleanup_after: bool = False
 
 
+class AllowedSendersUpdateRequest(BaseModel):
+    allowed_senders: List[str] = []
+
+
 def _dir_size_bytes(path: Path) -> int:
     if not path.exists():
         return 0
@@ -157,7 +161,15 @@ async def index_page():
     html_file = STATIC_DIR / "index.html"
     if not html_file.exists():
         return HTMLResponse("<h1>Web 前端文件尚未就绪</h1>", status_code=404)
-    return HTMLResponse(html_file.read_text(encoding="utf-8"))
+    html = html_file.read_text(encoding="utf-8")
+    # 自动按静态文件修改时间附加版本号，避免浏览器缓存旧版 app.js / style.css
+    css_file = STATIC_DIR / "style.css"
+    js_file = STATIC_DIR / "app.js"
+    css_ver = int(css_file.stat().st_mtime) if css_file.exists() else 1
+    js_ver = int(js_file.stat().st_mtime) if js_file.exists() else 1
+    html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={css_ver}"')
+    html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={js_ver}"')
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 # ---------- OneBot 反向 WebSocket 端点 ----------
@@ -175,8 +187,9 @@ async def get_dashboard():
     cfg = config_manager.config
     groups = []
     for g in cfg.whitelist_groups:
-        st = db.get_group_stats(g.group_id)
-        groups.append({**g.model_dump(), **st})
+        allowed = g.normalized_allowed_senders()
+        st = db.get_group_stats(g.group_id, allowed_senders=allowed)
+        groups.append({**g.model_dump(), "allowed_senders": allowed, **st})
     return {
         "onebot": onebot_hub.get_status(),
         "tokens": db.get_token_stats(),
@@ -329,13 +342,17 @@ async def get_archive_detail(summary_id: int):
 
 
 @app.get("/api/archives/{summary_id}/messages")
-async def get_archive_source_messages(summary_id: int):
+async def get_archive_source_messages(summary_id: int, include_all: bool = False):
     """获取某份归档总结所对应时间段内的原始聊天记录（用于“阅读原文”）。"""
     rec = db.get_summary_by_id(summary_id)
     if not rec:
         raise HTTPException(status_code=404, detail="归档不存在")
 
-    raw_msgs = db.get_messages(rec["group_id"], rec["start_ts"], rec["end_ts"])
+    configured_allowed = config_manager.config.get_allowed_senders(rec["group_id"])
+    effective_allowed = [] if include_all else configured_allowed
+    raw_msgs = db.get_messages(
+        rec["group_id"], rec["start_ts"], rec["end_ts"], allowed_senders=effective_allowed
+    )
     items = []
     sender_counts: Dict[str, int] = {}
     for idx, m in enumerate(raw_msgs, start=1):
@@ -350,7 +367,12 @@ async def get_archive_source_messages(summary_id: int):
         [{"name": k, "count": v} for k, v in sender_counts.items()],
         key=lambda x: (-x["count"], x["name"]),
     )
-    expired = len(items) == 0 and int(rec.get("message_count") or 0) > 0
+    expired = False
+    if len(items) == 0 and int(rec.get("message_count") or 0) > 0:
+        if not effective_allowed:
+            expired = True
+        else:
+            expired = len(db.get_messages(rec["group_id"], rec["start_ts"], rec["end_ts"], limit=1)) == 0
     return {
         "summary_id": summary_id,
         "group_id": rec["group_id"],
@@ -361,6 +383,9 @@ async def get_archive_source_messages(summary_id: int):
         "actual_count": len(items),
         "expired": expired,
         "retention_days": config_manager.config.schedule.retention_days,
+        "sender_whitelist_active": bool(configured_allowed),
+        "allowed_senders": configured_allowed,
+        "include_all": include_all,
         "senders": senders,
         "items": items,
     }
@@ -388,15 +413,66 @@ async def delete_archive(summary_id: int):
 # ---------- 原始消息预览、手动导入、模拟数据与离线补抓 ----------
 
 @app.get("/api/groups/{group_id}/messages")
-async def preview_group_messages(group_id: str, limit: int = 200):
-    msgs = db.get_recent_messages(group_id, limit=min(3000, max(1, limit)))
+async def preview_group_messages(group_id: str, limit: int = 200, include_all: bool = False):
+    configured_allowed = config_manager.config.get_allowed_senders(group_id)
+    effective_allowed = [] if include_all else configured_allowed
+    msgs = db.get_recent_messages(
+        group_id, limit=min(3000, max(1, limit)), allowed_senders=effective_allowed
+    )
     items = []
     for idx, m in enumerate(msgs, start=1):
         item = dict(m)
         item["floor"] = idx
         item["is_noise"] = _is_pure_noise(m)
         items.append(item)
-    return {"items": items}
+    return {
+        "items": items,
+        "sender_whitelist_active": bool(configured_allowed),
+        "allowed_senders": configured_allowed,
+        "include_all": include_all,
+    }
+
+
+@app.get("/api/groups/{group_id}/members")
+async def list_group_members(group_id: str, limit: int = 300):
+    """列出该群历史发过言的所有成员（不受成员白名单过滤），供配置成员白名单时勾选。"""
+    cfg = config_manager.config
+    grp = cfg.get_group(group_id)
+    allowed = grp.normalized_allowed_senders() if grp else []
+    members = db.get_group_members(group_id, limit=min(1000, max(1, limit)))
+    return {
+        "group_id": str(group_id),
+        "group_name": grp.name if grp else f"群{group_id}",
+        "allowed_senders": allowed,
+        "members": members,
+    }
+
+
+@app.put("/api/groups/{group_id}/allowed-senders")
+async def update_group_allowed_senders(group_id: str, req: AllowedSendersUpdateRequest):
+    """快捷更新单个群聊的成员白名单并立即生效。"""
+    cfg = config_manager.config
+    grp = cfg.get_group(group_id)
+    if not grp:
+        raise HTTPException(status_code=404, detail="未在白名单群聊中找到该群")
+
+    seen = set()
+    cleaned: List[str] = []
+    for item in req.allowed_senders or []:
+        val = str(item).strip()
+        if val and val not in seen:
+            seen.add(val)
+            cleaned.append(val)
+
+    grp.allowed_senders = cleaned
+    config_manager.save(cfg)
+    return {
+        "ok": True,
+        "group_id": grp.group_id,
+        "group_name": grp.name,
+        "allowed_senders": cleaned,
+        "stats": db.get_group_stats(grp.group_id, allowed_senders=cleaned),
+    }
 
 
 @app.post("/api/import/text")
@@ -504,8 +580,21 @@ async def export_backup_zip(include_raw: bool = True):
             for gid, msgs in by_group.items():
                 grp = cfg.get_group(gid)
                 gname = grp.name if grp else f"群{gid}"
-                lines = [f"# {gname} ({gid}) 原始聊天记录导出 - {today_str}", f"# 共 {len(msgs)} 条消息", ""]
-                for m in msgs:
+                allowed = grp.normalized_allowed_senders() if grp else []
+                export_msgs = (
+                    db.get_messages(gid, 0, int(time.time()) + 86400, allowed_senders=allowed)
+                    if allowed
+                    else msgs
+                )
+                wl_note = f"# 成员白名单过滤已启用（仅导出 {len(allowed)} 位成员，保留被引用回复摘要）" if allowed else ""
+                lines = [
+                    f"# {gname} ({gid}) 原始聊天记录导出 - {today_str}",
+                    f"# 共 {len(export_msgs)} 条消息",
+                ]
+                if wl_note:
+                    lines.append(wl_note)
+                lines.append("")
+                for m in export_msgs:
                     t_str = datetime.fromtimestamp(int(m["timestamp"])).strftime("%Y-%m-%d %H:%M:%S")
                     sname = m.get("sender_name") or "群友"
                     sid = m.get("sender_id") or ""

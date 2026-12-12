@@ -217,32 +217,91 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    @staticmethod
+    def _sender_filter_clause(allowed_senders: Optional[List[str]]) -> Tuple[str, List[Any]]:
+        clean = [str(x).strip() for x in (allowed_senders or []) if str(x).strip()]
+        if not clean:
+            return "", []
+        placeholders = ",".join(["?"] * len(clean))
+        return f"(sender_id IN ({placeholders}) OR sender_name IN ({placeholders}))", clean + clean
+
+    @staticmethod
+    def _enrich_reply_previews(
+        conn: sqlite3.Connection, group_id: str, items: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """为缺少 reply_preview 但有 reply_to_id 的消息补齐被引用摘要（跨成员查找，确保白名单成员回复非白名单成员时上下文完整）。"""
+        missing_ids = []
+        seen = set()
+        for item in items:
+            rid = str(item.get("reply_to_id") or "").strip()
+            if rid and not item.get("reply_preview") and rid not in seen:
+                seen.add(rid)
+                missing_ids.append(rid)
+        if not missing_ids:
+            return items
+
+        ref_map: Dict[str, str] = {}
+        # 分批查询避免 SQLite 变量上限
+        for i in range(0, len(missing_ids), 200):
+            batch = missing_ids[i : i + 200]
+            placeholders = ",".join(["?"] * len(batch))
+            rows = conn.execute(
+                f"SELECT message_id, sender_name, content FROM messages WHERE group_id = ? AND message_id IN ({placeholders})",
+                [str(group_id)] + batch,
+            ).fetchall()
+            for r in rows:
+                snippet = str(r["content"] or "").replace("\n", " ")[:80]
+                ref_map[str(r["message_id"])] = f"{r['sender_name'] or '群友'}: {snippet}"
+
+        if ref_map:
+            for item in items:
+                rid = str(item.get("reply_to_id") or "").strip()
+                if rid and not item.get("reply_preview") and rid in ref_map:
+                    item["reply_preview"] = ref_map[rid]
+        return items
+
     def get_messages(
         self,
         group_id: str,
         start_ts: int,
         end_ts: int,
         limit: Optional[int] = None,
+        allowed_senders: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        sql = (
-            "SELECT * FROM messages WHERE group_id = ? AND timestamp >= ? AND timestamp <= ? "
-            "ORDER BY timestamp ASC, id ASC"
-        )
+        clauses = ["group_id = ?", "timestamp >= ?", "timestamp <= ?"]
         params: List[Any] = [str(group_id), int(start_ts), int(end_ts)]
+        sender_sql, sender_params = self._sender_filter_clause(allowed_senders)
+        if sender_sql:
+            clauses.append(sender_sql)
+            params.extend(sender_params)
+
+        sql = f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY timestamp ASC, id ASC"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit))
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-            return [dict(r) for r in rows]
+            items = [dict(r) for r in rows]
+            return self._enrich_reply_previews(conn, group_id, items)
 
-    def get_recent_messages(self, group_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+    def get_recent_messages(
+        self,
+        group_id: str,
+        limit: int = 100,
+        allowed_senders: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = ["group_id = ?"]
+        params: List[Any] = [str(group_id)]
+        sender_sql, sender_params = self._sender_filter_clause(allowed_senders)
+        if sender_sql:
+            clauses.append(sender_sql)
+            params.extend(sender_params)
+        params.append(int(limit))
+        sql = f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY timestamp DESC, id DESC LIMIT ?"
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM messages WHERE group_id = ? ORDER BY timestamp DESC, id DESC LIMIT ?",
-                (str(group_id), int(limit)),
-            ).fetchall()
-            return [dict(r) for r in reversed(rows)]
+            rows = conn.execute(sql, params).fetchall()
+            items = [dict(r) for r in reversed(rows)]
+            return self._enrich_reply_previews(conn, group_id, items)
 
     def search_messages(
         self,
@@ -250,31 +309,38 @@ class Database:
         keywords: List[str],
         days: int = 7,
         limit: int = 300,
+        allowed_senders: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         cutoff = int(time.time()) - days * 86400
+        sender_sql, sender_params = self._sender_filter_clause(allowed_senders)
         with self._connect() as conn:
+            clauses = ["group_id = ?", "timestamp >= ?"]
+            params: List[Any] = [str(group_id), cutoff]
+            if sender_sql:
+                clauses.append(sender_sql)
+                params.extend(sender_params)
+
             if not keywords:
-                rows = conn.execute(
-                    "SELECT * FROM messages WHERE group_id = ? AND timestamp >= ? "
-                    "ORDER BY timestamp DESC LIMIT ?",
-                    (str(group_id), cutoff, int(limit)),
-                ).fetchall()
-                return [dict(r) for r in reversed(rows)]
+                sql = f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY timestamp DESC LIMIT ?"
+                params.append(int(limit))
+                rows = conn.execute(sql, params).fetchall()
+                items = [dict(r) for r in reversed(rows)]
+                return self._enrich_reply_previews(conn, group_id, items)
 
             like_clauses = []
-            params: List[Any] = [str(group_id), cutoff]
             for kw in keywords[:8]:
-                like_clauses.append("(content LIKE ? OR sender_name LIKE ? OR extracted_links LIKE ?)")
+                like_clauses.append(
+                    "(content LIKE ? OR sender_name LIKE ? OR extracted_links LIKE ? OR reply_preview LIKE ?)"
+                )
                 pattern = f"%{kw}%"
-                params.extend([pattern, pattern, pattern])
+                params.extend([pattern, pattern, pattern, pattern])
 
-            sql = (
-                f"SELECT * FROM messages WHERE group_id = ? AND timestamp >= ? "
-                f"AND ({' OR '.join(like_clauses)}) ORDER BY timestamp DESC LIMIT ?"
-            )
+            clauses.append(f"({' OR '.join(like_clauses)})")
+            sql = f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY timestamp DESC LIMIT ?"
             params.append(int(limit))
             rows = conn.execute(sql, params).fetchall()
-            return [dict(r) for r in reversed(rows)]
+            items = [dict(r) for r in reversed(rows)]
+            return self._enrich_reply_previews(conn, group_id, items)
 
     def cleanup_old_messages(self, retention_days: int = 7) -> int:
         """删除超过 retention_days 天的原始聊天记录，返回删除条数。"""
@@ -301,25 +367,34 @@ class Database:
             row = conn.execute("SELECT COUNT(*) FROM messages").fetchone()
             return int(row[0]) if row else 0
 
-    def get_group_stats(self, group_id: str) -> Dict[str, Any]:
+    def get_group_stats(
+        self, group_id: str, allowed_senders: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
         now = datetime.now()
         today_start = int(datetime(now.year, now.month, now.day).timestamp())
         cursor = self.get_last_summary_ts(group_id)
+        sender_sql, sender_params = self._sender_filter_clause(allowed_senders)
+        extra_where = f" AND {sender_sql}" if sender_sql else ""
+
         with self._connect() as conn:
-            total = conn.execute(
+            total_unfiltered = conn.execute(
                 "SELECT COUNT(*) FROM messages WHERE group_id = ?", (str(group_id),)
             ).fetchone()[0]
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM messages WHERE group_id = ?{extra_where}",
+                [str(group_id)] + sender_params,
+            ).fetchone()[0]
             today_cnt = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE group_id = ? AND timestamp >= ?",
-                (str(group_id), today_start),
+                f"SELECT COUNT(*) FROM messages WHERE group_id = ? AND timestamp >= ?{extra_where}",
+                [str(group_id), today_start] + sender_params,
             ).fetchone()[0]
             unread_cnt = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE group_id = ? AND timestamp > ?",
-                (str(group_id), cursor),
+                f"SELECT COUNT(*) FROM messages WHERE group_id = ? AND timestamp > ?{extra_where}",
+                [str(group_id), cursor] + sender_params,
             ).fetchone()[0]
             last_msg_row = conn.execute(
-                "SELECT MAX(timestamp) FROM messages WHERE group_id = ?",
-                (str(group_id),),
+                f"SELECT MAX(timestamp) FROM messages WHERE group_id = ?{extra_where}",
+                [str(group_id)] + sender_params,
             ).fetchone()
             last_msg_ts = last_msg_row[0] if last_msg_row and last_msg_row[0] else 0
             archive_cnt = conn.execute(
@@ -329,12 +404,54 @@ class Database:
         return {
             "group_id": str(group_id),
             "total_messages_7d": total,
+            "total_messages_unfiltered": total_unfiltered,
+            "sender_whitelist_active": bool(sender_sql),
             "today_messages": today_cnt,
             "pending_messages": unread_cnt,
             "last_message_ts": last_msg_ts,
             "last_summary_ts": cursor,
             "archive_count": archive_cnt,
         }
+
+    def get_group_members(self, group_id: str, limit: int = 300) -> List[Dict[str, Any]]:
+        """获取该群所有发过言的成员列表（不受白名单过滤），按发言数降序，供配置成员白名单时一键勾选。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT sender_id, sender_name, COUNT(*) AS msg_count, MAX(timestamp) AS last_ts
+                FROM messages
+                WHERE group_id = ?
+                GROUP BY sender_id, sender_name
+                """,
+                (str(group_id),),
+            ).fetchall()
+
+        merged: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            sid = str(r["sender_id"] or "").strip()
+            sname = str(r["sender_name"] or "群友").strip() or "群友"
+            cnt = int(r["msg_count"] or 0)
+            lts = int(r["last_ts"] or 0)
+            key = f"id:{sid}" if sid else f"name:{sname}"
+            if key not in merged:
+                merged[key] = {
+                    "sender_id": sid,
+                    "sender_name": sname,
+                    "identifier": sid or sname,
+                    "msg_count": cnt,
+                    "last_ts": lts,
+                }
+            else:
+                merged[key]["msg_count"] += cnt
+                if lts >= merged[key]["last_ts"]:
+                    merged[key]["last_ts"] = lts
+                    merged[key]["sender_name"] = sname
+
+        items = sorted(
+            merged.values(),
+            key=lambda x: (-x["msg_count"], -x["last_ts"], x["sender_name"]),
+        )
+        return items[: int(limit)]
 
     # ---------- 增量总结游标 ----------
 

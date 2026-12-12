@@ -71,6 +71,20 @@ class WhitelistGroup(BaseModel):
     enabled: bool = Field(default=True, description="是否启用消息采集")
     auto_summary: bool = Field(default=True, description="是否参与每日定时自动总结")
     custom_focus: str = Field(default="", description="该群专属关注点（可选，例如：重点关注AI工具、量化策略）")
+    allowed_senders: List[str] = Field(
+        default_factory=list,
+        description="发言人白名单（填 QQ 号或昵称；留空表示接收全员，非空时在统计/预览/总结/问答中仅保留名单成员，并保留其引用回复摘要）",
+    )
+
+    def normalized_allowed_senders(self) -> List[str]:
+        seen = set()
+        result: List[str] = []
+        for item in self.allowed_senders or []:
+            val = str(item).strip()
+            if val and val not in seen:
+                seen.add(val)
+                result.append(val)
+        return result
 
 
 class LLMConfig(BaseModel):
@@ -147,6 +161,10 @@ class AppConfig(BaseModel):
     def is_group_whitelisted(self, group_id: str) -> bool:
         g = self.get_group(group_id)
         return bool(g and g.enabled)
+
+    def get_allowed_senders(self, group_id: str) -> List[str]:
+        g = self.get_group(group_id)
+        return g.normalized_allowed_senders() if g else []
 
 
 class ConfigManager:

@@ -346,3 +346,152 @@ def test_qq_face_parsing_and_noise_filtering():
     assert stats["dropped_noise"] == 1
     assert len(cleaned) == 1
     assert "🐶[狗头]" in cleaned[0].text
+
+
+def test_per_group_sender_whitelist_plan_b_with_reply_preview(tmp_path: Path, monkeypatch):
+    cfg_mgr = ConfigManager(tmp_path / "cfg.json")
+    gid = "777001"
+    cfg = AppConfig(
+        whitelist_groups=[
+            WhitelistGroup(
+                group_id=gid,
+                name="策略核心群",
+                enabled=True,
+                allowed_senders=["10086"],
+            )
+        ]
+    )
+    cfg_mgr.save(cfg)
+
+    db = Database(tmp_path / "wl.db")
+    now = int(time.time())
+
+    # 1) 非白名单路人发问（方案 B：静默入库以便后续被引用摘要回溯）
+    db.save_message(gid, "m_q1", "20001", "路人甲", "请问量化回测用什么开源框架比较稳？", now - 120)
+    # 2) 非白名单水群（不应出现在统计、预览、总结、问答中）
+    db.save_message(gid, "m_spam", "20002", "水群王", "中午吃什么呀哈哈哈，今天好摸鱼", now - 90)
+    # 3) 白名单大佬引用回复路人甲（故意不传 reply_preview，测试查询时自动补齐跨成员引用摘要）
+    db.save_message(
+        gid,
+        "m_ans",
+        "10086",
+        "策略大佬",
+        "推荐直接用 NautilusTrader，实盘和回测同一套代码。",
+        now - 60,
+        reply_to_id="m_q1",
+        reply_preview=None,
+    )
+    # 4) 大佬改了群昵称再发一条，测试按 QQ 号匹配不受改名影响 & 成员列表自动合并
+    db.save_message(gid, "m_ans2", "10086", "策略大佬_新名片", "补充一下，记得开启本地 Parquet 缓存。", now - 30)
+
+    allowed = cfg_mgr.config.get_allowed_senders(gid)
+    assert allowed == ["10086"]
+
+    # 统计只计白名单成员，同时暴露未过滤总数
+    st = db.get_group_stats(gid, allowed_senders=allowed)
+    assert st["total_messages_7d"] == 2
+    assert st["today_messages"] == 2
+    assert st["total_messages_unfiltered"] == 4
+    assert st["sender_whitelist_active"] is True
+
+    # 读取过滤后的消息：只有大佬的 2 条，且自动保留被引用路人的摘要
+    msgs = db.get_messages(gid, now - 3600, now + 60, allowed_senders=allowed)
+    assert len(msgs) == 2
+    assert all(m["sender_id"] == "10086" for m in msgs)
+    assert msgs[0]["reply_preview"] is not None
+    assert "路人甲" in msgs[0]["reply_preview"]
+    assert "量化回测" in msgs[0]["reply_preview"]
+
+    # 活跃成员列表不受白名单过滤，且合并同一 QQ 号的改名记录
+    members = db.get_group_members(gid)
+    assert len(members) == 3
+    boss_entry = next(m for m in members if m["sender_id"] == "10086")
+    assert boss_entry["msg_count"] == 2
+    assert boss_entry["sender_name"] == "策略大佬_新名片"
+
+    # 验证总结与问答严格过滤非白名单成员，同时把被引用摘要喂给 LLM
+    llm = LLMClient(db)
+    captured_prompts = []
+
+    async def fake_chat_completion(cfg, messages, task_type="summary", group_id="", max_tokens_override=None):
+        joined = "\n".join(m["content"] for m in messages)
+        captured_prompts.append((task_type, joined))
+        return LLMResult(
+            content="## 📊 今日概览\n大佬推荐了 NautilusTrader。",
+            model="mock-deepseek",
+            prompt_tokens=100,
+            completion_tokens=50,
+            total_tokens=150,
+            duration_ms=20,
+        )
+
+    monkeypatch.setattr(llm, "chat_completion", fake_chat_completion)
+    monkeypatch.setattr("app.archive.ARCHIVES_DIR", tmp_path / "archives")
+    monkeypatch.setattr("app.llm.CACHE_DIR", tmp_path / "cache")
+
+    svc = DigestService(cfg_mgr, db, llm)
+    res = asyncio.run(svc.run_summary(gid, range_mode="today"))
+    assert res["empty"] is False
+    assert res["raw_count"] == 2
+    assert res["sender_whitelist_active"] is True
+
+    summary_prompt_text = captured_prompts[0][1]
+    assert "NautilusTrader" in summary_prompt_text
+    assert "路人甲" in summary_prompt_text  # 引用摘要被完整保留
+    assert "水群王" not in summary_prompt_text  # 非白名单水群被彻底屏蔽
+
+    # 验证问答可通过被引用摘要里的关键词命中大佬回复，且不包含水群王
+    qa_res = asyncio.run(svc.run_qa(gid, "量化回测推荐用什么框架？"))
+    assert qa_res["matched_count"] == 2
+    qa_prompt_text = captured_prompts[1][1]
+    assert "NautilusTrader" in qa_prompt_text
+    assert "水群王" not in qa_prompt_text
+
+
+def test_sender_whitelist_api_endpoints(tmp_path: Path, monkeypatch):
+    import app.main as main_mod
+
+    test_cfg_mgr = ConfigManager(tmp_path / "api_cfg.json")
+    gid = "888002"
+    test_cfg_mgr.save(
+        AppConfig(
+            whitelist_groups=[WhitelistGroup(group_id=gid, name="API测试群", enabled=True)]
+        )
+    )
+    test_db = Database(tmp_path / "api.db")
+    now = int(time.time())
+    test_db.save_message(gid, "m1", "30001", "路人乙", "提问：怎么配代理？", now - 30)
+    test_db.save_message(gid, "m2", "30002", "技术大佬", "看文档配本地 3425 端口就行。", now - 10, reply_to_id="m1")
+
+    monkeypatch.setattr(main_mod, "config_manager", test_cfg_mgr)
+    monkeypatch.setattr(main_mod, "db", test_db)
+
+    with TestClient(main_mod.app) as client:
+        # 1) 拉取成员列表
+        r_mem = client.get(f"/api/groups/{gid}/members")
+        assert r_mem.status_code == 200
+        assert len(r_mem.json()["members"]) == 2
+
+        # 2) 设置成员白名单只看 30002
+        r_put = client.put(
+            f"/api/groups/{gid}/allowed-senders",
+            json={"allowed_senders": ["30002", "30002", " "]},
+        )
+        assert r_put.status_code == 200
+        assert r_put.json()["allowed_senders"] == ["30002"]
+        assert r_put.json()["stats"]["total_messages_7d"] == 1
+        assert r_put.json()["stats"]["total_messages_unfiltered"] == 2
+
+        # 3) 默认预览原消息：只返回白名单成员，且自动保留被引用摘要
+        r_msg = client.get(f"/api/groups/{gid}/messages")
+        assert r_msg.status_code == 200
+        payload = r_msg.json()
+        assert payload["sender_whitelist_active"] is True
+        assert len(payload["items"]) == 1
+        assert payload["items"][0]["sender_id"] == "30002"
+        assert "路人乙" in (payload["items"][0]["reply_preview"] or "")
+
+        # 4) 临时展开全员预览 (include_all=true)
+        r_all = client.get(f"/api/groups/{gid}/messages?include_all=true")
+        assert r_all.status_code == 200
+        assert len(r_all.json()["items"]) == 2

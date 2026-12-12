@@ -221,16 +221,22 @@ class OneBotHub:
 
         raw_msgs = (resp.get("data") or {}).get("messages") or []
         parsed_list: List[Dict[str, Any]] = []
+        batch_by_id: Dict[str, Dict[str, Any]] = {}
+
+        def _lookup(gid: str, mid: str) -> Optional[Dict[str, Any]]:
+            return batch_by_id.get(str(mid)) or self.db.get_message_by_id(gid, mid)
+
         for m in raw_msgs:
             # 补全群消息事件结构便于统一解析
             event_like = dict(m)
             event_like.setdefault("post_type", "message")
             event_like.setdefault("message_type", "group")
             event_like.setdefault("group_id", group_id)
-            parsed = parse_onebot_group_event(event_like, lookup_message=self.db.get_message_by_id)
+            parsed = parse_onebot_group_event(event_like, lookup_message=_lookup)
             if parsed:
                 parsed["source"] = "onebot_history"
                 parsed_list.append(parsed)
+                batch_by_id[str(parsed["message_id"])] = parsed
 
         inserted, skipped = self.db.save_messages_bulk(parsed_list)
         return {
@@ -365,9 +371,11 @@ class OneBotHub:
         if cmd in ("状态", "status"):
             lines = ["【监听群聊状态】"]
             for g in cfg.whitelist_groups:
-                st = self.db.get_group_stats(g.group_id)
+                allowed = g.normalized_allowed_senders()
+                st = self.db.get_group_stats(g.group_id, allowed_senders=allowed)
+                wl_tag = f" [仅看{len(allowed)}人]" if allowed else ""
                 lines.append(
-                    f"- {g.name} ({g.group_id}): 今日 {st['today_messages']} 条 | 待总结 {st['pending_messages']} 条 | 7天共 {st['total_messages_7d']} 条"
+                    f"- {g.name} ({g.group_id}){wl_tag}: 今日 {st['today_messages']} 条 | 待总结 {st['pending_messages']} 条 | 7天共 {st['total_messages_7d']} 条"
                 )
             tok = self.db.get_token_stats()
             lines.append(f"\n今日 Token 消耗：{tok['today_tokens']} ({tok['today_calls']} 次调用)")

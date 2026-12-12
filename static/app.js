@@ -2,7 +2,8 @@ let currentConfig = null;
 let currentDashboard = null;
 let currentArchive = null;
 let currentArchiveSource = null;
-let currentModalGroup = null; // { groupId, groupName, items }
+let currentModalGroup = null; // { groupId, groupName, items, senderWhitelistActive, allowedSenders, includeAll }
+let memberPickerState = null; // { mode, groupId, groupName, members, selected: Set, targetInputEl }
 let sourceSortOrder = "asc"; // "asc" | "desc"
 let modalSortOrder = "asc"; // "asc" | "desc"
 let readerViewMode = "summary"; // "summary" | "source"
@@ -36,6 +37,23 @@ function escapeHtml(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function escapeJsArg(str) {
+  return escapeHtml(String(str || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'"));
+}
+
+function parseSenderList(raw) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw || "").split(/[,，\n\r]+/)) {
+    const val = part.trim();
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      out.push(val);
+    }
+  }
+  return out;
 }
 
 function formatTime(ts) {
@@ -403,16 +421,30 @@ function renderGroupCards(groups, onebotConnected) {
     return;
   }
 
-  container.innerHTML = groups.map((g) => `
+  container.innerHTML = groups.map((g) => {
+    const allowed = g.allowed_senders || [];
+    const hasWl = allowed.length > 0;
+    const gidArg = escapeJsArg(g.group_id);
+    const gnameArg = escapeJsArg(g.name);
+    const filteredDiff = Math.max(0, (g.total_messages_unfiltered || 0) - (g.total_messages_7d || 0));
+    const metricTitle = hasWl
+      ? `成员白名单生效中（仅看 ${allowed.length} 人），已自动屏蔽 ${filteredDiff} 条非白名单消息`
+      : "当前接收群内全员消息";
+    return `
     <div class="group-card">
       <div class="group-card-head">
         <div>
           <div class="group-name">${escapeHtml(g.name)}</div>
           <div class="group-id">群号: ${escapeHtml(g.group_id)}</div>
         </div>
-        <span class="pill ${g.enabled ? "pill-safe" : "pill-muted"}">${g.enabled ? "监听中" : "已暂停"}</span>
+        <div class="group-head-badges">
+          <button type="button" class="pill pill-clickable ${hasWl ? "pill-info" : "pill-muted"}" onclick="openMemberPickerForDashboard('${gidArg}', '${gnameArg}')" title="${hasWl ? `仅关注 ${allowed.length} 位白名单成员，点击修改` : "点击设置只看指定成员，屏蔽其他人"}">
+            ${hasWl ? `👤 仅看 ${allowed.length} 人` : "👤 全员"}
+          </button>
+          <span class="pill ${g.enabled ? "pill-safe" : "pill-muted"}">${g.enabled ? "监听中" : "已暂停"}</span>
+        </div>
       </div>
-      <div class="group-metrics">
+      <div class="group-metrics" title="${escapeHtml(metricTitle)}">
         <div>
           <div class="metric-num">${g.pending_messages}</div>
           <div class="metric-lbl">待总结新消息</div>
@@ -423,10 +455,10 @@ function renderGroupCards(groups, onebotConnected) {
         </div>
         <div>
           <div class="metric-num">${g.total_messages_7d}</div>
-          <div class="metric-lbl">7天库存 / ${g.archive_count}存档</div>
+          <div class="metric-lbl">${hasWl ? `白名单库存 / ${g.archive_count}存档` : `库存消息 / ${g.archive_count}存档`}</div>
         </div>
       </div>
-      <div class="muted small">上次总结：${formatTime(g.last_summary_ts)}</div>
+      <div class="muted small">上次总结：${formatTime(g.last_summary_ts)}${hasWl ? ` · 🛡️ 已屏蔽非白名单` : ""}</div>
       <div class="group-actions">
         <select id="range-${escapeHtml(g.group_id)}">
           <option value="incremental">增量（上次至今）</option>
@@ -435,12 +467,14 @@ function renderGroupCards(groups, onebotConnected) {
           <option value="3days">最近 3 天</option>
           <option value="7days">最近 7 天</option>
         </select>
-        <button class="btn btn-primary btn-sm" onclick="startSummary('${escapeHtml(g.group_id)}')">⚡ 生成总结</button>
-        <button class="btn btn-ghost btn-sm" onclick="previewGroupMessages('${escapeHtml(g.group_id)}', '${escapeHtml(g.name)}')">👀 原消息</button>
-        ${onebotConnected && /^\d+$/.test(g.group_id) ? `<button class="btn btn-secondary btn-sm" onclick="pullHistory('${escapeHtml(g.group_id)}')">📥 补抓</button>` : ""}
+        <button class="btn btn-primary btn-sm" onclick="startSummary('${gidArg}')">⚡ 生成总结</button>
+        <button class="btn btn-ghost btn-sm" onclick="previewGroupMessages('${gidArg}', '${gnameArg}')">👀 原消息</button>
+        <button class="btn ${hasWl ? "btn-secondary" : "btn-ghost"} btn-sm" onclick="openMemberPickerForDashboard('${gidArg}', '${gnameArg}')" title="设置只看该群指定成员的消息，屏蔽其他人">👤 ${hasWl ? `白名单(${allowed.length})` : "成员白名单"}</button>
+        ${onebotConnected && /^\d+$/.test(g.group_id) ? `<button class="btn btn-secondary btn-sm" onclick="pullHistory('${gidArg}')">📥 补抓</button>` : ""}
       </div>
     </div>
-  `).join("");
+  `;
+  }).join("");
 }
 
 async function startSummary(groupId, overrideRange = null) {
@@ -707,16 +741,40 @@ function jumpToFloorInContainer(containerEl, floorInputEl) {
   scrollAndFlashElement(target, containerEl);
 }
 
-async function previewGroupMessages(groupId, groupName) {
+async function previewGroupMessages(groupId, groupName, includeAll = false) {
   const limit = Number(document.getElementById("modal-msg-limit").value) || 200;
   try {
-    const res = await api(`/api/groups/${encodeURIComponent(groupId)}/messages?limit=${limit}`);
+    const res = await api(`/api/groups/${encodeURIComponent(groupId)}/messages?limit=${limit}&include_all=${includeAll ? "true" : "false"}`);
     const items = (res.items || []).map((m, idx) => ({ ...m, floor: m.floor || idx + 1 }));
-    currentModalGroup = { groupId, groupName, items };
+    const wlActive = Boolean(res.sender_whitelist_active);
+    const allowedSenders = res.allowed_senders || [];
+    currentModalGroup = {
+      groupId,
+      groupName,
+      items,
+      senderWhitelistActive: wlActive,
+      allowedSenders,
+      includeAll: Boolean(res.include_all),
+    };
 
-    document.getElementById("modal-messages-title").textContent = `${groupName} · 最近 ${items.length} 条原消息`;
+    const suffix = wlActive && !includeAll ? `（仅白名单 ${allowedSenders.length} 人）` : "";
+    document.getElementById("modal-messages-title").textContent = `${groupName} · 最近 ${items.length} 条原消息${suffix}`;
     document.getElementById("modal-search-input").value = "";
     document.getElementById("modal-jump-floor").value = "";
+
+    const wlBadge = document.getElementById("modal-wl-badge");
+    const incWrap = document.getElementById("modal-include-all-wrap");
+    const incCb = document.getElementById("modal-include-all");
+    if (wlActive) {
+      wlBadge.textContent = includeAll ? `已临时展开全员` : `🛡️ 仅看白名单 ${allowedSenders.length} 人 · 含引用摘要`;
+      wlBadge.classList.remove("hidden");
+      incWrap.classList.remove("hidden");
+      incCb.checked = includeAll;
+    } else {
+      wlBadge.classList.add("hidden");
+      incWrap.classList.add("hidden");
+      incCb.checked = false;
+    }
 
     const senders = buildSenderCounts(items);
     const sel = document.getElementById("modal-sender-filter");
@@ -798,7 +856,18 @@ document.getElementById("modal-scroll-bottom").addEventListener("click", () => {
   el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
 });
 document.getElementById("modal-msg-limit").addEventListener("change", () => {
-  if (currentModalGroup) previewGroupMessages(currentModalGroup.groupId, currentModalGroup.groupName);
+  if (currentModalGroup) {
+    previewGroupMessages(
+      currentModalGroup.groupId,
+      currentModalGroup.groupName,
+      document.getElementById("modal-include-all").checked
+    );
+  }
+});
+document.getElementById("modal-include-all").addEventListener("change", (e) => {
+  if (currentModalGroup) {
+    previewGroupMessages(currentModalGroup.groupId, currentModalGroup.groupName, e.target.checked);
+  }
 });
 
 document.getElementById("btn-cleanup-now").addEventListener("click", async () => {
@@ -1025,15 +1094,34 @@ async function switchReaderMode(mode) {
   }
 }
 
-async function ensureAndRenderSource() {
+async function ensureAndRenderSource(forceReload = false) {
   if (!currentArchive) return;
   const timeline = document.getElementById("source-timeline");
+  const incCb = document.getElementById("source-include-all");
+  const includeAll = forceReload ? incCb.checked : false;
 
-  if (!currentArchiveSource || currentArchiveSource.summary_id !== currentArchive.id) {
+  if (forceReload || !currentArchiveSource || currentArchiveSource.summary_id !== currentArchive.id) {
+    if (!forceReload) incCb.checked = false;
     timeline.innerHTML = `<div class="empty-state" style="padding: 40px 0;">⏳ 正在加载原始聊天记录...</div>`;
     try {
-      const data = await api(`/api/archives/${currentArchive.id}/messages`);
+      const data = await api(`/api/archives/${currentArchive.id}/messages?include_all=${includeAll ? "true" : "false"}`);
       currentArchiveSource = data;
+
+      const wlBadge = document.getElementById("source-wl-badge");
+      const incWrap = document.getElementById("source-include-all-wrap");
+      if (data.sender_whitelist_active) {
+        wlBadge.textContent = data.include_all
+          ? `已临时展开全员`
+          : `🛡️ 仅看白名单 ${(data.allowed_senders || []).length} 人 · 含引用摘要`;
+        wlBadge.classList.remove("hidden");
+        incWrap.classList.remove("hidden");
+        incCb.checked = Boolean(data.include_all);
+      } else {
+        wlBadge.classList.add("hidden");
+        incWrap.classList.add("hidden");
+        incCb.checked = false;
+      }
+
       // 填充按群友筛选下拉框
       const sel = document.getElementById("source-sender-filter");
       sel.innerHTML = `<option value="">全部群友 (${data.actual_count} 条)</option>` + (data.senders || []).map(
@@ -1098,6 +1186,7 @@ document.getElementById("mode-tab-source").addEventListener("click", () => switc
 document.getElementById("source-search-input").addEventListener("input", renderSourceTimeline);
 document.getElementById("source-sender-filter").addEventListener("change", renderSourceTimeline);
 document.getElementById("source-hide-noise").addEventListener("change", renderSourceTimeline);
+document.getElementById("source-include-all").addEventListener("change", () => ensureAndRenderSource(true));
 document.getElementById("source-sort-btn").addEventListener("click", () => {
   sourceSortOrder = sourceSortOrder === "asc" ? "desc" : "asc";
   document.getElementById("source-sort-btn").textContent = sourceSortOrder === "desc" ? "⇅ 最新在前" : "⇅ 最早在前";
@@ -1280,38 +1369,278 @@ async function loadSettings() {
   }
 }
 
+function buildWhitelistRowHtml(g = {}) {
+  const sendersVal = (g.allowed_senders || []).join(", ");
+  return `
+    <div class="wl-row">
+      <div class="wl-row-main">
+        <input type="text" class="wl-gid" placeholder="QQ 群号" value="${escapeHtml(g.group_id || "")}" />
+        <input type="text" class="wl-name" placeholder="群聊显示名称" value="${escapeHtml(g.name || "")}" />
+        <input type="text" class="wl-focus" placeholder="专属关注点（可选，如：AI工具、股市干货）" value="${escapeHtml(g.custom_focus || "")}" />
+        <label class="checkbox-label"><input type="checkbox" class="wl-enabled" ${g.enabled !== false ? "checked" : ""} /> 采集</label>
+        <label class="checkbox-label"><input type="checkbox" class="wl-auto" ${g.auto_summary !== false ? "checked" : ""} /> 定时</label>
+        <button type="button" class="btn btn-danger btn-sm" onclick="this.closest('.wl-row').remove()">删除</button>
+      </div>
+      <div class="wl-row-senders">
+        <span class="wl-senders-label">👤 成员白名单：</span>
+        <input type="text" class="wl-senders" placeholder="留空 = 接收全员；填 QQ 号或昵称（逗号隔开），屏蔽其他人但保留被引用摘要" value="${escapeHtml(sendersVal)}" />
+        <button type="button" class="btn btn-secondary btn-sm" onclick="openMemberPickerForSettingsRow(this)">👥 从群成员勾选</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderWhitelistEditor(groups) {
   const wrap = document.getElementById("whitelist-editor");
   if (!groups.length) {
     wrap.innerHTML = `<div class="muted small">当前白名单为空，点击右上角「+ 添加白名单群」填入 QQ 群号和名称。</div>`;
     return;
   }
-  wrap.innerHTML = groups.map((g, idx) => `
-    <div class="wl-row" data-idx="${idx}">
-      <input type="text" class="wl-gid" placeholder="QQ 群号" value="${escapeHtml(g.group_id)}" />
-      <input type="text" class="wl-name" placeholder="群聊显示名称" value="${escapeHtml(g.name)}" />
-      <input type="text" class="wl-focus" placeholder="专属关注点（可选，如：AI工具、股市干货）" value="${escapeHtml(g.custom_focus || "")}" />
-      <label class="checkbox-label"><input type="checkbox" class="wl-enabled" ${g.enabled ? "checked" : ""} /> 采集</label>
-      <label class="checkbox-label"><input type="checkbox" class="wl-auto" ${g.auto_summary ? "checked" : ""} /> 定时</label>
-      <button type="button" class="btn btn-danger btn-sm" onclick="this.parentElement.remove()">删除</button>
-    </div>
-  `).join("");
+  wrap.innerHTML = groups.map((g) => buildWhitelistRowHtml(g)).join("");
 }
 
 document.getElementById("btn-add-group-row").addEventListener("click", () => {
   const wrap = document.getElementById("whitelist-editor");
   if (wrap.querySelector(".muted")) wrap.innerHTML = "";
-  const div = document.createElement("div");
-  div.className = "wl-row";
-  div.innerHTML = `
-    <input type="text" class="wl-gid" placeholder="QQ 群号" />
-    <input type="text" class="wl-name" placeholder="群聊显示名称" />
-    <input type="text" class="wl-focus" placeholder="专属关注点（可选）" />
-    <label class="checkbox-label"><input type="checkbox" class="wl-enabled" checked /> 采集</label>
-    <label class="checkbox-label"><input type="checkbox" class="wl-auto" checked /> 定时</label>
-    <button type="button" class="btn btn-danger btn-sm" onclick="this.parentElement.remove()">删除</button>
-  `;
-  wrap.appendChild(div);
+  const tpl = document.createElement("div");
+  tpl.innerHTML = buildWhitelistRowHtml({ enabled: true, auto_summary: true, allowed_senders: [] }).trim();
+  wrap.appendChild(tpl.firstElementChild);
+});
+
+// ---------- 成员白名单勾选弹窗 ----------
+
+async function openMemberPickerModal({ mode, groupId, groupName, initialSelected, targetInputEl }) {
+  const modal = document.getElementById("modal-member-picker");
+  const listEl = document.getElementById("mp-member-list");
+  document.getElementById("mp-title").textContent = `👤 成员白名单 · ${groupName || `群${groupId}`}`;
+  document.getElementById("mp-search-input").value = "";
+  document.getElementById("mp-manual-input").value = "";
+  document.getElementById("mp-confirm-btn").textContent =
+    mode === "dashboard" ? "💾 保存并立即生效" : "✅ 确认填入设置";
+
+  memberPickerState = {
+    mode,
+    groupId,
+    groupName: groupName || `群${groupId}`,
+    members: [],
+    selected: new Set(initialSelected || []),
+    targetInputEl: targetInputEl || null,
+  };
+
+  listEl.innerHTML = `<div class="empty-state" style="padding: 36px 0;">⏳ 正在读取该群历史发言成员...</div>`;
+  modal.classList.remove("hidden");
+
+  try {
+    const res = await api(`/api/groups/${encodeURIComponent(groupId)}/members`);
+    memberPickerState.members = res.members || [];
+    if (mode === "dashboard" && (!initialSelected || initialSelected.length === 0) && res.allowed_senders) {
+      memberPickerState.selected = new Set(res.allowed_senders);
+    }
+    renderMemberPicker();
+  } catch (err) {
+    listEl.innerHTML = `<div class="empty-state" style="padding: 36px 0;">❌ 读取成员列表失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function openMemberPickerForDashboard(groupId, groupName) {
+  const grp = ((currentDashboard && currentDashboard.groups) || []).find((g) => g.group_id === groupId);
+  openMemberPickerModal({
+    mode: "dashboard",
+    groupId,
+    groupName,
+    initialSelected: (grp && grp.allowed_senders) || [],
+    targetInputEl: null,
+  });
+}
+
+function openMemberPickerForSettingsRow(btnEl) {
+  const row = btnEl.closest(".wl-row");
+  const gid = row.querySelector(".wl-gid").value.trim();
+  const gname = row.querySelector(".wl-name").value.trim();
+  const sendersInput = row.querySelector(".wl-senders");
+  if (!gid) {
+    showToast("请先填写 QQ 群号再勾选成员", "error");
+    return;
+  }
+  openMemberPickerModal({
+    mode: "settings",
+    groupId: gid,
+    groupName: gname || `群${gid}`,
+    initialSelected: parseSenderList(sendersInput.value),
+    targetInputEl: sendersInput,
+  });
+}
+
+function isMemberChecked(member, selectedSet) {
+  if (member.sender_id && selectedSet.has(member.sender_id)) return true;
+  if (member.sender_name && selectedSet.has(member.sender_name)) return true;
+  return false;
+}
+
+function renderMemberPicker() {
+  if (!memberPickerState) return;
+  const kw = document.getElementById("mp-search-input").value.trim().toLowerCase();
+  const { members, selected } = memberPickerState;
+
+  // 渲染已选成员胶囊
+  const chipsWrap = document.getElementById("mp-selected-chips");
+  const nameById = new Map();
+  for (const m of members) {
+    if (m.sender_id) nameById.set(m.sender_id, m.sender_name);
+  }
+  if (selected.size > 0) {
+    chipsWrap.classList.remove("hidden");
+    chipsWrap.innerHTML =
+      `<span class="muted small" style="margin-right:4px;">已选 (${selected.size})：</span>` +
+      Array.from(selected).map((val) => {
+        const displayName = nameById.get(val) ? `${nameById.get(val)} (${val})` : val;
+        return `<span class="mp-chip">${escapeHtml(displayName)}<button type="button" onclick="removeSelectedMember('${escapeJsArg(val)}')" title="移除">×</button></span>`;
+      }).join("");
+  } else {
+    chipsWrap.classList.add("hidden");
+    chipsWrap.innerHTML = "";
+  }
+
+  // 渲染成员勾选列表
+  const listEl = document.getElementById("mp-member-list");
+  const filtered = members.filter((m) => {
+    if (!kw) return true;
+    return (
+      String(m.sender_name || "").toLowerCase().includes(kw) ||
+      String(m.sender_id || "").toLowerCase().includes(kw)
+    );
+  });
+
+  if (!filtered.length) {
+    listEl.innerHTML = `
+      <div class="empty-state" style="padding: 36px 16px;">
+        <div style="font-size: 28px; margin-bottom: 6px;">👥</div>
+        <div>${members.length ? "没有匹配该关键词的群友" : "该群暂无已采集的发言记录，你可以先在上方手动添加 QQ 号或昵称"}</div>
+      </div>
+    `;
+  } else {
+    listEl.innerHTML = filtered.map((m) => {
+      const checked = isMemberChecked(m, selected);
+      const pal = getAvatarStyle(m.sender_name);
+      const initial = Array.from(String(m.sender_name || "群"))[0];
+      const hasRealQQ = /^\d{5,13}$/.test(m.sender_id || "");
+      const avatarImg = hasRealQQ
+        ? `<img class="chat-avatar-img" src="/api/avatar/${m.sender_id}" loading="lazy" alt="" onerror="this.remove()" />`
+        : "";
+      const idArg = escapeJsArg(m.sender_id || "");
+      const nameArg = escapeJsArg(m.sender_name || "");
+      return `
+        <label class="mp-member-item ${checked ? "selected" : ""}">
+          <input type="checkbox" ${checked ? "checked" : ""} onchange="toggleMemberSelection('${idArg}', '${nameArg}', this.checked)" />
+          <div class="chat-avatar" style="background:${pal.bg}; color:${pal.fg}; width:34px; height:34px; font-size:13px;">${escapeHtml(initial)}${avatarImg}</div>
+          <div class="mp-member-info">
+            <div class="mp-member-name">${escapeHtml(m.sender_name)}</div>
+            <div class="mp-member-sub">${m.sender_id ? `QQ: ${escapeHtml(m.sender_id)}` : "无 QQ 号（按昵称匹配）"}</div>
+          </div>
+          <div class="mp-member-stats">
+            <div><strong>${m.msg_count}</strong> 条消息</div>
+            <div class="muted" style="font-size:11px;">最近 ${formatTime(m.last_ts)}</div>
+          </div>
+        </label>
+      `;
+    }).join("");
+  }
+
+  document.getElementById("mp-count-stat").textContent = selected.size
+    ? `已选 ${selected.size} 位白名单成员（其余人将自动屏蔽，引用摘要保留）`
+    : "当前未选任何人（将接收群内所有人的消息）";
+}
+
+function toggleMemberSelection(senderId, senderName, checked) {
+  if (!memberPickerState) return;
+  const { selected } = memberPickerState;
+  const primary = senderId || senderName;
+  if (checked) {
+    // 优先用 QQ 号存储，若之前手填过昵称则替换成更稳的 QQ 号
+    if (senderId && selected.has(senderName)) selected.delete(senderName);
+    selected.add(primary);
+  } else {
+    if (senderId) selected.delete(senderId);
+    if (senderName) selected.delete(senderName);
+  }
+  renderMemberPicker();
+}
+
+function removeSelectedMember(val) {
+  if (!memberPickerState) return;
+  memberPickerState.selected.delete(val);
+  renderMemberPicker();
+}
+
+function addManualMember() {
+  if (!memberPickerState) return;
+  const input = document.getElementById("mp-manual-input");
+  const vals = parseSenderList(input.value);
+  if (!vals.length) return;
+  for (const v of vals) memberPickerState.selected.add(v);
+  input.value = "";
+  renderMemberPicker();
+}
+
+function closeMemberPicker() {
+  document.getElementById("modal-member-picker").classList.add("hidden");
+  memberPickerState = null;
+}
+
+document.getElementById("mp-search-input").addEventListener("input", renderMemberPicker);
+document.getElementById("mp-manual-add-btn").addEventListener("click", addManualMember);
+document.getElementById("mp-manual-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    addManualMember();
+  }
+});
+document.getElementById("mp-clear-btn").addEventListener("click", () => {
+  if (!memberPickerState) return;
+  memberPickerState.selected.clear();
+  renderMemberPicker();
+});
+document.getElementById("mp-confirm-btn").addEventListener("click", async () => {
+  if (!memberPickerState) return;
+  const list = Array.from(memberPickerState.selected);
+
+  if (memberPickerState.mode === "settings") {
+    if (memberPickerState.targetInputEl) {
+      memberPickerState.targetInputEl.value = list.join(", ");
+    }
+    closeMemberPicker();
+    showToast(
+      list.length
+        ? `已填入 ${list.length} 位白名单成员，记得点击右上角「保存全部设置」生效`
+        : "已清空成员白名单（接收全员），记得点击右上角「保存全部设置」生效",
+      "info"
+    );
+    return;
+  }
+
+  // Dashboard 快捷保存模式：直接调用 API 立即生效
+  const btn = document.getElementById("mp-confirm-btn");
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/groups/${encodeURIComponent(memberPickerState.groupId)}/allowed-senders`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ allowed_senders: list }),
+    });
+    const gname = memberPickerState.groupName;
+    closeMemberPicker();
+    showToast(
+      res.allowed_senders.length
+        ? `「${gname}」已启用成员白名单（仅看 ${res.allowed_senders.length} 人，含引用摘要）`
+        : `「${gname}」已恢复接收全员消息`,
+      "success"
+    );
+    await loadDashboard();
+  } catch (err) {
+    showToast(`保存成员白名单失败: ${err.message}`, "error");
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 document.getElementById("btn-fetch-models").addEventListener("click", async () => {
@@ -1373,12 +1702,14 @@ document.getElementById("btn-save-config").addEventListener("click", async () =>
     const gid = r.querySelector(".wl-gid").value.trim();
     const name = r.querySelector(".wl-name").value.trim();
     if (!gid) continue;
+    const sendersEl = r.querySelector(".wl-senders");
     groups.push({
       group_id: gid,
       name: name || `群${gid}`,
       custom_focus: r.querySelector(".wl-focus").value.trim(),
       enabled: r.querySelector(".wl-enabled").checked,
       auto_summary: r.querySelector(".wl-auto").checked,
+      allowed_senders: sendersEl ? parseSenderList(sendersEl.value) : [],
     });
   }
 

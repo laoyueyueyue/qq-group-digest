@@ -179,6 +179,11 @@
                   <input id="source-hide-noise" type="checkbox" checked />
                   <span>隐藏噪音</span>
                 </label>
+                <span id="source-wl-badge" class="pill pill-info hidden"></span>
+                <label id="source-include-all-wrap" class="checkbox-label small hidden" title="临时查看未过滤的全员消息（不影响白名单设置）">
+                  <input id="source-include-all" type="checkbox" />
+                  <span>临时看全员</span>
+                </label>
                 <span id="source-match-stat" class="muted small"></span>
                 <div id="source-hour-bar" class="hour-jump-bar hidden"></div>
               </div>
@@ -470,10 +475,46 @@
           <input id="modal-hide-noise" type="checkbox" checked />
           <span>隐藏噪音</span>
         </label>
+        <span id="modal-wl-badge" class="pill pill-info hidden"></span>
+        <label id="modal-include-all-wrap" class="checkbox-label small hidden" title="临时查看未过滤的全员消息（不影响白名单设置）">
+          <input id="modal-include-all" type="checkbox" />
+          <span>临时看全员</span>
+        </label>
         <span id="modal-match-stat" class="muted small"></span>
         <div id="modal-hour-bar" class="hour-jump-bar hidden"></div>
       </div>
       <div id="modal-messages-body" class="modal-body modal-timeline-body"></div>
+    </div>
+  </div>
+
+  <!-- 群成员白名单选择弹窗 -->
+  <div id="modal-member-picker" class="modal hidden">
+    <div class="modal-backdrop" onclick="closeMemberPicker()"></div>
+    <div class="modal-dialog modal-dialog-mp">
+      <div class="modal-header">
+        <h3 id="mp-title">成员白名单管理</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeMemberPicker()">✕ 关闭</button>
+      </div>
+      <div class="mp-hint">
+        🛡️ 勾选后，该群在<strong>统计、原消息预览、AI 总结、问答与导出</strong>中仅保留所选成员的消息；当白名单成员<strong>引用回复</strong>其他人时，会自动保留被回复的原文摘要。留空则默认接收全员。
+      </div>
+      <div class="mp-toolbar">
+        <input id="mp-search-input" type="text" placeholder="🔍 搜索群友昵称或 QQ 号..." style="flex: 1; min-width: 170px;" />
+        <div class="mp-manual-add">
+          <input id="mp-manual-input" type="text" placeholder="手动添加 QQ 号或昵称" />
+          <button id="mp-manual-add-btn" type="button" class="btn btn-secondary btn-sm">+ 添加</button>
+        </div>
+        <button id="mp-clear-btn" type="button" class="btn btn-ghost btn-sm">清空（接收全员）</button>
+      </div>
+      <div id="mp-selected-chips" class="mp-selected-chips hidden"></div>
+      <div id="mp-member-list" class="modal-body mp-member-list"></div>
+      <div class="mp-footer">
+        <span id="mp-count-stat" class="muted small"></span>
+        <div class="reader-actions">
+          <button type="button" class="btn btn-ghost btn-sm" onclick="closeMemberPicker()">取消</button>
+          <button id="mp-confirm-btn" type="button" class="btn btn-primary btn-sm">💾 保存并立即生效</button>
+        </div>
+      </div>
     </div>
   </div>
 
