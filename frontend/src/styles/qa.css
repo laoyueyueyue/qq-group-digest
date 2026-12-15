@@ -424,9 +424,12 @@
 
 .qa-lib-layout {
   display: grid;
-  grid-template-columns: 350px 1fr;
+  grid-template-columns: 300px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
+}
+.qa-lib-layout.is-list-collapsed {
+  grid-template-columns: minmax(0, 1fr);
 }
 .qa-lib-list {
   display: flex;

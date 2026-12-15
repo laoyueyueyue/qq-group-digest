@@ -11,6 +11,7 @@ from app.storage.message_repo import MessageRepository
 from app.storage.migrations import get_schema_version, run_migrations
 from app.storage.qa_repo import QASessionRepository
 from app.storage.summary_repo import SummaryRepository
+from app.storage.synthesis_repo import SynthesisRepository
 from app.storage.token_repo import TokenUsageRepository
 from app.tz import DEFAULT_TIMEZONE
 
@@ -34,6 +35,7 @@ class Database:
         self.knowledge = KnowledgeRepository(self.conn_mgr)
         self.messages = MessageRepository(self.conn_mgr, blocked_by_group)
         self.summaries = SummaryRepository(self.conn_mgr)
+        self.syntheses = SynthesisRepository(self.conn_mgr)
         self.cursors = CursorRepository(self.conn_mgr)
         self.tokens = TokenUsageRepository(self.conn_mgr)
         self.qa = QASessionRepository(self.conn_mgr)

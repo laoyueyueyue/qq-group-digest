@@ -98,6 +98,8 @@ async def cancel_task(task_id: str, container: AppContainer = Depends(get_contai
         raise HTTPException(status_code=404, detail="任务不存在")
     if task.get("kind") == "pull":
         ok = container.onebot_hub.cancel_pull_task(task_id)
+    elif task.get("kind") == "synthesis":
+        ok = container.task_manager.request_cancel(task_id, "已请求停止知识整合，正在安全中断...")
     else:
         ok = container.digest_service.cancel_task(task_id)
     if not ok:

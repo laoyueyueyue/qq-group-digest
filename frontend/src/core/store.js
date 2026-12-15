@@ -62,6 +62,8 @@ export const store = reactive({
   activeTimeZone: "Asia/Shanghai",
   pendingOpenArchiveId: null,
   pendingOpenQaSessionId: null,
+  pendingOpenSynthesisId: null,
+  pendingSynthesisBuilder: null,
   availableModels: [],
   lastUsedQaModel: loadSavedQaModel(),
   qaChangeVersion: 0,
@@ -137,6 +139,18 @@ export function openArchiveInTab(summaryId) {
   store.qaDrawer.open = false;
   store.pendingOpenArchiveId = summaryId;
   store.activeTab = "archives";
+}
+
+export function openSynthesisInTab(synthesisId) {
+  store.qaDrawer.open = false;
+  store.pendingOpenSynthesisId = synthesisId;
+  store.activeTab = "syntheses";
+}
+
+export function openSynthesisBuilder(preset = {}) {
+  store.qaDrawer.open = false;
+  store.pendingSynthesisBuilder = { ts: Date.now(), ...preset };
+  store.activeTab = "syntheses";
 }
 
 export function openQaHistorySession(sessionId) {

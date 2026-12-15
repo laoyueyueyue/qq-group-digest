@@ -198,10 +198,11 @@ def test_schema_migration_from_legacy_v0_and_fts5_rebuild(tmp_path: Path):
     conn.commit()
     conn.close()
 
-    # 打开新版 Database：自动无损升级至 v5，补齐 range_mode、创建 qa_* 表，并自动 rebuild FTS5 索引
+    # 打开新版 Database：自动无损升级至最新版本，补齐 range_mode、创建 qa_* / knowledge / syntheses 表，并自动 rebuild FTS5 索引
     db = Database(db_path)
     try:
-        assert db.get_schema_version() == 5
+        from app.storage.migrations import LATEST_SCHEMA_VERSION
+        assert db.get_schema_version() == LATEST_SCHEMA_VERSION
         # 旧数据应立即被 FTS5 (3字词) 和短词混合检索 (2字词) 命中
         hits_3char = db.search_messages("g1", ["能繁母猪"], days=7)
         assert len(hits_3char) == 1

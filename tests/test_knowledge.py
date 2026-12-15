@@ -199,7 +199,8 @@ def test_migration_of_v4_quote_with_exact_sources(tmp_path):
         conn.commit()
     db = Database(path, tz_name='UTC')
     try:
-        assert db.get_schema_version() == 5
+        from app.storage.migrations import LATEST_SCHEMA_VERSION
+        assert db.get_schema_version() == LATEST_SCHEMA_VERSION
         ref, = db.knowledge.citations(1)
         assert ref["message_row"] == 2 and ref["excerpt"] == TEXT
     finally:

@@ -1,6 +1,87 @@
 import { escapeHtml } from "./utils";
 
-export function inlineFormat(line, isQuote = false) {
+function escapeRegExp(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function parseFilterTerms(keyword) {
+  const seen = new Set();
+  const terms = [];
+  for (const part of String(keyword || "").trim().split(/\s+/)) {
+    const clean = part.trim();
+    const low = clean.toLowerCase();
+    if (clean && !seen.has(low)) {
+      seen.add(low);
+      terms.push(clean);
+    }
+  }
+  return terms;
+}
+
+export function matchesAllTerms(text, terms) {
+  if (!terms || !terms.length) return true;
+  const hay = String(text || "").toLowerCase();
+  return terms.every((t) => hay.includes(t.toLowerCase()));
+}
+
+export function highlightHtmlKeywords(html, terms) {
+  if (!html || !terms || !terms.length) return html;
+  const pattern = terms
+    .slice()
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join("|");
+  if (!pattern) return html;
+  const regex = new RegExp(`(${pattern})`, "gi");
+  let inButton = 0;
+  return String(html)
+    .split(/(<[^>]+>)/g)
+    .map((seg) => {
+      if (seg.startsWith("<")) {
+        if (/^<button\b/i.test(seg)) inButton++;
+        else if (/^<\/button>/i.test(seg)) inButton = Math.max(0, inButton - 1);
+        return seg;
+      }
+      if (inButton > 0) return seg;
+      return seg.replace(regex, '<mark class="reader-hl">$1</mark>');
+    })
+    .join("");
+}
+
+function injectSourceBadges(html, sourceMap) {
+  if (!sourceMap || !sourceMap.size) return html;
+  let inCode = 0;
+  let inAnchor = 0;
+  return html
+    .split(/(<[^>]+>)/g)
+    .map((seg) => {
+      if (seg.startsWith("<")) {
+        if (/^<code\b/i.test(seg)) inCode++;
+        else if (/^<\/code>/i.test(seg)) inCode = Math.max(0, inCode - 1);
+        else if (/^<a\b/i.test(seg)) inAnchor++;
+        else if (/^<\/a>/i.test(seg)) inAnchor = Math.max(0, inAnchor - 1);
+        return seg;
+      }
+      if (inCode > 0 || inAnchor > 0) return seg;
+      return seg.replace(/\[([DFQ]\d+)\]/g, (full, refKey) => {
+        const src = sourceMap.get(refKey);
+        if (!src) return full;
+        const kindMap = { summary: "日报", favorite: "收藏", qa: "问答" };
+        const tipParts = [
+          kindMap[src.source_kind] || src.source_kind,
+          src.source_group_name,
+          src.source_date,
+          src.source_title,
+          src.exists === false ? "（原记录已删除）" : "",
+        ].filter(Boolean);
+        const cls = src.exists === false ? "syn-ref-badge is-missing" : "syn-ref-badge";
+        return `<button type="button" class="${cls}" data-syn-ref="${escapeHtml(refKey)}" title="${escapeHtml(tipParts.join(" · "))}">[${escapeHtml(refKey)}]</button>`;
+      });
+    })
+    .join("");
+}
+
+export function inlineFormat(line, isQuote = false, sourceMap = null) {
   let s = escapeHtml(line);
   s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
@@ -10,10 +91,14 @@ export function inlineFormat(line, isQuote = false) {
   if (isQuote) {
     s = s.replace(/(\s*[—\-]{2}\s*)(.+)$/, ' <span class="quote-author">— $2</span>');
   }
+  if (sourceMap && sourceMap.size) {
+    s = injectSourceBadges(s, sourceMap);
+  }
   return s;
 }
 
-export function renderMarkdown(md, citationMap = null) {
+export function renderMarkdown(md, citationMap = null, sourceMap = null) {
+  const fmt = (text, isQuote = false) => inlineFormat(text, isQuote, sourceMap);
   const src = String(md || "").replace(/\r\n/g, "\n");
   const codeBlocks = [];
   const withPlaceholders = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
@@ -46,7 +131,7 @@ export function renderMarkdown(md, citationMap = null) {
       } else if (citationMap && /^[「“"]/.test(q)) {
         link = '<small class="muted kb-unverified"> · 未核对</small>';
       }
-      return `<p>${inlineFormat(q, true)}${link}</p>`;
+      return `<p>${fmt(q, true)}${link}</p>`;
     }).join("");
     out.push(`<blockquote>${body}</blockquote>`);
     quoteBuf = [];
@@ -54,15 +139,15 @@ export function renderMarkdown(md, citationMap = null) {
 
   const flushTable = () => {
     if (tableBuf.length < 2) {
-      for (const r of tableBuf) out.push(`<p>${inlineFormat(r)}</p>`);
+      for (const r of tableBuf) out.push(`<p>${fmt(r)}</p>`);
       tableBuf = [];
       return;
     }
     const splitRow = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
     const headers = splitRow(tableBuf[0]);
     const bodyRows = tableBuf.slice(2).map(splitRow);
-    const thead = `<thead><tr>${headers.map((h) => `<th>${inlineFormat(h)}</th>`).join("")}</tr></thead>`;
-    const tbody = `<tbody>${bodyRows.map((row) => `<tr>${row.map((c) => `<td>${inlineFormat(c)}</td>`).join("")}</tr>`).join("")}</tbody>`;
+    const thead = `<thead><tr>${headers.map((h) => `<th>${fmt(h)}</th>`).join("")}</tr></thead>`;
+    const tbody = `<tbody>${bodyRows.map((row) => `<tr>${row.map((c) => `<td>${fmt(c)}</td>`).join("")}</tr>`).join("")}</tbody>`;
     out.push(`<table>${thead}${tbody}</table>`);
     tableBuf = [];
   };
@@ -113,7 +198,7 @@ export function renderMarkdown(md, citationMap = null) {
     if (hMatch) {
       closeListsTo(-1);
       const lvl = hMatch[1].length;
-      out.push(`<h${lvl}>${inlineFormat(hMatch[2])}</h${lvl}>`);
+      out.push(`<h${lvl}>${fmt(hMatch[2])}</h${lvl}>`);
       continue;
     }
 
@@ -137,12 +222,12 @@ export function renderMarkdown(md, citationMap = null) {
           out.push(`<${tag}>`);
         }
       }
-      out.push(`<li>${inlineFormat(content)}</li>`);
+      out.push(`<li>${fmt(content)}</li>`);
       continue;
     }
 
     closeListsTo(-1);
-    out.push(`<p>${inlineFormat(trimmed)}</p>`);
+    out.push(`<p>${fmt(trimmed)}</p>`);
   }
 
   closeListsTo(-1);
@@ -151,11 +236,25 @@ export function renderMarkdown(md, citationMap = null) {
   return out.join("\n");
 }
 
-export function renderDigestCards(md, citations = []) {
-  const byQuote = new Map(citations.map(c => [c.anchor.replace(/^>\s*/, "").replace(/\t/g, "  ").trim(), c]));
-  const render = (body) => renderMarkdown(body, byQuote);
+export function renderDigestCards(md, citations = [], sources = [], options = {}) {
+  const byQuote = sources.length && !citations.length
+    ? null
+    : new Map(citations.map(c => [c.anchor.replace(/^>\s*/, "").replace(/\t/g, "  ").trim(), c]));
+  const byRef = sources.length
+    ? new Map(sources.map(s => [String(s.ref_key || ""), s]))
+    : null;
+  const terms = parseFilterTerms(options?.filterKeyword || "");
+  const render = (body) => renderMarkdown(body, byQuote, byRef);
+  const hl = (html) => (terms.length ? highlightHtmlKeywords(html, terms) : html);
   const src = String(md || "").replace(/\r\n/g, "\n").trim();
-  if (!src) return { html: "", toc: [] };
+  if (!src) {
+    return {
+      html: "",
+      toc: [],
+      items: {},
+      filterStats: { active: terms.length > 0, matchedCount: 0, totalCount: 0 },
+    };
+  }
 
   const lines = src.split("\n");
   const sections = [];
@@ -174,30 +273,51 @@ export function renderDigestCards(md, citations = []) {
   if (current.title || current.lines.some((l) => l.trim())) sections.push(current);
 
   if (sections.length === 1 && !sections[0].title) {
+    const cleanBody = render(src);
+    const matched = matchesAllTerms(src, terms);
     return {
-      html: `<section class="digest-section"><div class="digest-body">${render(src)}</div></section>`,
+      html: `<section class="digest-section${matched ? "" : " is-filtered-out"}"><div class="digest-body">${hl(cleanBody)}</div></section>`,
       toc: [],
+      items: {
+        "digest-sec-0": {
+          id: "digest-sec-0",
+          kind: "section",
+          badge: "全文",
+          title: "正文内容",
+          sectionTitle: "",
+          html: cleanBody,
+          plainText: src,
+        },
+      },
+      filterStats: { active: terms.length > 0, matchedCount: matched ? 1 : 0, totalCount: 1 },
     };
   }
 
   const classifySection = (title) => {
-    if (/精选群友|观点与预期/.test(title)) return "sec-featured";
-    if (/概览|速览|摘要|总览/.test(title)) return "sec-overview";
-    if (/干货|深度|讨论|核心|主题|要点/.test(title)) return "sec-insights";
+    if (/精选群友|观点与预期|精选观点/.test(title)) return "sec-featured";
+    if (/概览|速览|摘要|总览|主线|核心结论/.test(title)) return "sec-overview";
+    if (/干货|深度|讨论|核心|主题|要点|议题|演化|时间线|共识|分歧|依据/.test(title)) return "sec-insights";
     if (/资源|工具|文件|链接|推荐/.test(title)) return "sec-resources";
     if (/闲聊|水群|热梗|日常/.test(title)) return "sec-chatter";
-    if (/问题|跟进|待解|思考/.test(title)) return "sec-questions";
+    if (/问题|跟进|待解|思考|延伸关注|待答/.test(title)) return "sec-questions";
     return "sec-default";
   };
 
   const toc = [];
+  const items = {};
   const htmlParts = [];
+  let matchedCount = 0;
+  let totalCount = 0;
 
   sections.forEach((sec, sIdx) => {
     const bodyMd = sec.lines.join("\n").trim();
     if (!sec.title) {
       if (bodyMd) {
-        htmlParts.push(`<section class="digest-section"><div class="digest-body">${render(bodyMd)}</div></section>`);
+        totalCount++;
+        const matched = matchesAllTerms(bodyMd, terms);
+        if (matched) matchedCount++;
+        const cleanBody = render(bodyMd);
+        htmlParts.push(`<section class="digest-section${matched ? "" : " is-filtered-out"}"><div class="digest-body">${hl(cleanBody)}</div></section>`);
       }
       return;
     }
@@ -205,7 +325,6 @@ export function renderDigestCards(md, citations = []) {
     const secId = `digest-sec-${sIdx}`;
     const secClass = classifySection(sec.title);
     if (secClass === "sec-featured" && !bodyMd) return;
-    toc.push({ id: secId, label: sec.title });
 
     const subParts = [];
     let subCur = { title: "", lines: [] };
@@ -223,60 +342,159 @@ export function renderDigestCards(md, citations = []) {
 
     const hasTopics = subParts.some((p) => p.title);
     if (hasTopics && (secClass === "sec-insights" || secClass === "sec-featured")) {
+      const secTocIdx = toc.length;
+      toc.push({
+        id: secId,
+        label: sec.title,
+        level: "section",
+        badge: "",
+        sectionTitle: sec.title,
+        matched: true,
+      });
+
+      let secMatchedAny = false;
+      const secCleanBlocks = [];
+
       const topicCardsHtml = subParts
         .map((tp, tIdx) => {
           const tpMd = tp.lines.join("\n").trim();
           if (!tp.title) {
-            return tpMd ? `<div class="topic-card"><div class="digest-body">${render(tpMd)}</div></div>` : "";
+            if (!tpMd) return "";
+            const cleanLead = render(tpMd);
+            secCleanBlocks.push(cleanLead);
+            const leadMatched = matchesAllTerms(`${sec.title}\n${tpMd}`, terms);
+            if (leadMatched) secMatchedAny = true;
+            return `<div class="topic-card${leadMatched ? "" : " is-filtered-out"}"><div class="digest-body">${hl(cleanLead)}</div></div>`;
           }
+          totalCount++;
           const tpId = `digest-topic-${sIdx}-${tIdx}`;
           const numMatch = tp.title.match(/^(\d+)[\.、\s]+(.+)$/);
           const badge = numMatch ? numMatch[1] : String(tIdx + 1);
           const cleanTitle = numMatch ? numMatch[2] : tp.title;
+          const matched = matchesAllTerms(`${sec.title}\n${tp.title}\n${tpMd}`, terms);
+          if (matched) {
+            matchedCount++;
+            secMatchedAny = true;
+          }
+
+          const cleanTpBody = render(tpMd);
+          secCleanBlocks.push(`<h4>${escapeHtml(badge)}. ${inlineFormat(cleanTitle)}</h4>${cleanTpBody}`);
+
+          items[tpId] = {
+            id: tpId,
+            kind: "topic",
+            badge: `第 ${badge} 条`,
+            title: cleanTitle,
+            sectionTitle: sec.title,
+            html: cleanTpBody,
+            plainText: `${cleanTitle}\n\n${tpMd}`,
+          };
+
           toc.push({
             id: tpId,
-            label: `${badge}. ${cleanTitle.slice(0, 16)}${cleanTitle.length > 16 ? "…" : ""}`,
+            label: `${badge}. ${cleanTitle.slice(0, 18)}${cleanTitle.length > 18 ? "…" : ""}`,
+            fullTitle: `${badge}. ${cleanTitle}`,
+            level: "topic",
+            badge,
+            sectionTitle: sec.title,
+            matched,
           });
 
+          const cardClass = matched ? "topic-card" : "topic-card is-filtered-out";
           return `
-            <details open id="${tpId}" class="topic-card" data-section-title="${escapeHtml(sec.title)}" data-topic-title="${escapeHtml(cleanTitle)}">
+            <details open id="${tpId}" class="${cardClass}" data-section-title="${escapeHtml(sec.title)}" data-topic-title="${escapeHtml(cleanTitle)}">
               <summary><h3 class="topic-card-title">
                 <span class="topic-num-badge">${escapeHtml(badge)}</span>
-                <span>${inlineFormat(cleanTitle)}</span>
-                <button type="button" class="inline-ask-btn" data-quick-ask="topic" title="引用此话题向 AI 追问">💬 追问</button>
+                <span class="topic-title-text">${hl(inlineFormat(cleanTitle))}</span>
+                <span class="topic-head-actions">
+                  <button type="button" class="inline-pin-btn" data-pin-item="${tpId}" title="钉住此条到右侧分屏对照">📌 对照</button>
+                  <button type="button" class="inline-ask-btn" data-quick-ask="topic" title="引用此话题向 AI 追问">💬 追问</button>
+                </span>
               </h3></summary>
-              <div class="digest-body">${render(tpMd)}</div>
+              <div class="digest-body">${hl(cleanTpBody)}</div>
             </details>
           `;
         })
         .join("\n");
 
+      const secVisible = !terms.length || secMatchedAny;
+      toc[secTocIdx].matched = secVisible;
+      items[secId] = {
+        id: secId,
+        kind: "section",
+        badge: "章节",
+        title: sec.title,
+        sectionTitle: sec.title,
+        html: secCleanBlocks.join("\n"),
+        plainText: `${sec.title}\n\n${bodyMd}`,
+      };
+
+      const secFullClass = secVisible
+        ? `digest-section ${secClass}`
+        : `digest-section ${secClass} is-filtered-out`;
       htmlParts.push(`
-        <details open id="${secId}" class="digest-section ${secClass}" data-section-title="${escapeHtml(sec.title)}">
-          <summary><h2 class="digest-section-title">${inlineFormat(sec.title)}</h2></summary>
+        <details open id="${secId}" class="${secFullClass}" data-section-title="${escapeHtml(sec.title)}">
+          <summary><h2 class="digest-section-title">${hl(inlineFormat(sec.title))}</h2></summary>
           <div class="topics-stack">${topicCardsHtml}</div>
         </details>
       `);
     } else {
-      let bodyHtml = render(bodyMd);
+      totalCount++;
+      const matched = matchesAllTerms(`${sec.title}\n${bodyMd}`, terms);
+      if (matched) matchedCount++;
+
+      let cleanBodyHtml = render(bodyMd);
       if (secClass === "sec-questions") {
         // 在「❓ 待跟进的好问题」每条列表项末尾自动挂上「💬 追问」快捷按钮
-        bodyHtml = bodyHtml.replace(
+        cleanBodyHtml = cleanBodyHtml.replace(
           /<li>([\s\S]*?)<\/li>/g,
           '<li><span class="question-item-text">$1</span><button type="button" class="inline-ask-btn" data-quick-ask="question" title="直接引用此问题向 AI 提问">💬 追问</button></li>'
         );
       }
+
+      items[secId] = {
+        id: secId,
+        kind: "section",
+        badge: "章节",
+        title: sec.title,
+        sectionTitle: sec.title,
+        html: cleanBodyHtml,
+        plainText: `${sec.title}\n\n${bodyMd}`,
+      };
+      toc.push({
+        id: secId,
+        label: sec.title,
+        fullTitle: sec.title,
+        level: "section",
+        badge: "",
+        sectionTitle: sec.title,
+        matched,
+      });
+
       const foldable = secClass === "sec-featured" || secClass === "sec-insights";
       const tag = foldable ? "details" : "section";
-      const heading = `<h2 class="digest-section-title">${inlineFormat(sec.title)}</h2>`;
+      const pinBtn = `<button type="button" class="inline-pin-btn" data-pin-item="${secId}" title="钉住本节到右侧分屏对照">📌 对照</button>`;
+      const heading = `<h2 class="digest-section-title"><span>${hl(inlineFormat(sec.title))}</span>${pinBtn}</h2>`;
+      const secFullClass = matched
+        ? `digest-section ${secClass}`
+        : `digest-section ${secClass} is-filtered-out`;
       htmlParts.push(`
-        <${tag} ${foldable ? "open " : ""}id="${secId}" class="digest-section ${secClass}" data-section-title="${escapeHtml(sec.title)}">
+        <${tag} ${foldable ? "open " : ""}id="${secId}" class="${secFullClass}" data-section-title="${escapeHtml(sec.title)}">
           ${foldable ? `<summary>${heading}</summary>` : heading}
-          <div class="digest-body">${bodyHtml}</div>
+          <div class="digest-body">${hl(cleanBodyHtml)}</div>
         </${tag}>
       `);
     }
   });
 
-  return { html: htmlParts.join("\n"), toc };
+  return {
+    html: htmlParts.join("\n"),
+    toc,
+    items,
+    filterStats: {
+      active: terms.length > 0,
+      matchedCount,
+      totalCount,
+    },
+  };
 }

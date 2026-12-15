@@ -22,7 +22,7 @@ class FavoriteFields(BaseModel):
 
 
 class AddFavorite(FavoriteFields):
-    kind: Literal["message", "summary", "qa", "citation"]
+    kind: Literal["message", "summary", "qa", "citation", "synthesis"]
     source_id: int = Field(gt=0)
     excerpt: str = Field(default="", max_length=50000)
     summary_revision: str = Field(default="", max_length=64)

@@ -3,12 +3,16 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { collect, showCitation } from "@/core/knowledge";
 import ChatTimeline from "@/components/ChatTimeline.vue";
 import FeaturedHistoryModal from "@/components/FeaturedHistoryModal.vue";
+import ReadingOutline from "@/components/ReadingOutline.vue";
 import { api } from "@/core/api";
-import { renderDigestCards } from "@/core/markdown";
+import { renderDigestCards, renderMarkdown } from "@/core/markdown";
+import { compareStore, isComparePinned, togglePinCompareItem } from "@/core/reading";
+import { useArticleReading } from "@/core/useArticleReading";
 import {
   getModeLabel,
   openExistingQaDrawer,
   openQuoteAskDrawer,
+  openSynthesisBuilder,
   showToast,
   startPullTask,
   store,
@@ -47,11 +51,85 @@ const groups = computed(() => store.dashboard?.groups || []);
 const archiveGroup = computed(() => groups.value.find((g) => g.group_id === currentArchive.value?.group_id));
 const historySender = ref("");
 const onebotConnected = computed(() => Boolean(store.dashboard?.onebot?.connected));
+const tocForOutline = computed(() => renderedDigest.value.toc || []);
+const {
+  inPageFilter,
+  allCollapsed,
+  activeOutlineId,
+  prevScrollY,
+  resetReadingState,
+  scrollToAnchor,
+  jumpBack,
+  toggleAllCollapse,
+} = useArticleReading(articleEl, tocForOutline);
+
 const renderedDigest = computed(() =>
-  renderDigestCards(currentArchive.value?.content || "", currentArchive.value?.citations || [])
+  renderDigestCards(currentArchive.value?.content || "", currentArchive.value?.citations || [], [], {
+    filterKeyword: inPageFilter.value,
+  })
 );
+
+const pinnedAnchorIds = computed(() => {
+  const sid = currentArchive.value?.id;
+  if (!sid) return [];
+  const prefix = `archive:${sid}:`;
+  return compareStore.items
+    .filter((x) => x.key.startsWith(prefix))
+    .map((x) => x.key.slice(prefix.length));
+});
+
+const wholeArchivePinned = computed(() => {
+  const sid = currentArchive.value?.id;
+  return Boolean(sid && isComparePinned(`archive:${sid}:full`));
+});
 let openRequest = 0;
 let sourceRequest = 0;
+
+function makeArchiveContentClickHandler(rec) {
+  return (ev) => {
+    const cite = ev.target?.closest?.("[data-citation]");
+    if (!cite || !rec) return;
+    const refItem = rec.citations?.find((c) => c.id === Number(cite.dataset.citation));
+    if (refItem) showCitation(rec, refItem);
+  };
+}
+
+function pinDigestItem(itemId) {
+  const rec = currentArchive.value;
+  if (!rec) return;
+  const item = renderedDigest.value.items?.[itemId];
+  if (!item) return;
+  togglePinCompareItem({
+    key: `archive:${rec.id}:${itemId}`,
+    kind: item.kind,
+    badge: item.badge || "条目",
+    title: item.title,
+    meta: `${rec.group_name} · ${rec.summary_date}`,
+    html: item.html,
+    plainText: item.plainText,
+    sourceAction: { type: "archive", id: rec.id, anchorId: itemId },
+    onContentClick: makeArchiveContentClickHandler(rec),
+  });
+}
+
+function pinWholeArchive() {
+  const rec = currentArchive.value;
+  if (!rec) return;
+  const byQuote = new Map(
+    (rec.citations || []).map((c) => [c.anchor.replace(/^>\s*/, "").replace(/\t/g, "  ").trim(), c])
+  );
+  togglePinCompareItem({
+    key: `archive:${rec.id}:full`,
+    kind: "summary",
+    badge: "整篇日报",
+    title: `${rec.group_name} · ${rec.summary_date}`,
+    meta: `${getModeLabel(rec.range_mode || "incremental")} · ${rec.message_count} 条消息`,
+    html: renderMarkdown(rec.content || "", byQuote),
+    plainText: rec.content || "",
+    sourceAction: { type: "archive", id: rec.id },
+    onContentClick: makeArchiveContentClickHandler(rec),
+  });
+}
 
 function saveSummary(excerpt = "") {
   const rec = currentArchive.value;
@@ -114,6 +192,7 @@ async function openArchive(id) {
     sourceRequest++;
     linkedQaSessions.value = [];
     hideSelectionPop();
+    resetReadingState();
     currentArchive.value = rec;
     sourceData.value = null;
     sourceIncludeAll.value = false;
@@ -254,6 +333,13 @@ function openQuoteDrawerWith(quotedText, quoteSection = "", initialQuestion = ""
 }
 
 function onArticleClick(e) {
+  const pinBtn = e.target?.closest?.("[data-pin-item]");
+  if (pinBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    pinDigestItem(pinBtn.dataset.pinItem);
+    return;
+  }
   const cite = e.target?.closest?.("[data-citation]");
   if (cite) {
     const rec = currentArchive.value;
@@ -287,15 +373,6 @@ async function onCopySelectedText() {
   const ok = await copyToClipboard(selectionPop.value.text);
   hideSelectionPop();
   showToast(ok ? "已复制选中内容" : "复制失败", ok ? "success" : "error");
-}
-
-function scrollToSection(id) {
-  const target = document.getElementById(id);
-  if (!target) return;
-  for (let node = target; node && node !== articleEl.value; node = node.parentElement) {
-    if (node.tagName === "DETAILS") node.open = true;
-  }
-  target.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 async function onCopyMd() {
@@ -368,6 +445,13 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="header-actions">
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          @click="openSynthesisBuilder({ groupIds: filterGroup ? [filterGroup] : [] })"
+        >
+          🧩 跨日报整合
+        </button>
         <button type="button" class="btn btn-secondary btn-sm" @click="store.zenMode = !store.zenMode">
           {{ store.zenMode ? "↩️ 退出沉浸阅读" : "🖥️ 沉浸宽屏阅读" }}
         </button>
@@ -487,6 +571,15 @@ onBeforeUnmount(() => {
               >
                 {{ fontLarge ? "Aa 标准字号" : "Aa 放大字号" }}
               </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                :class="{ 'btn-secondary': wholeArchivePinned }"
+                title="把整篇日报钉到右侧对照栏（方便跨日报并排对照）"
+                @click="pinWholeArchive"
+              >
+                {{ wholeArchivePinned ? "📌 已钉对照" : "📌 对照整篇" }}
+              </button>
               <button type="button" class="btn btn-ghost btn-sm" @click="saveSummary()">☆ 收藏整篇</button>
               <button type="button" class="btn btn-ghost btn-sm" @click="onCopyMd">📋 复制</button>
               <a
@@ -543,17 +636,6 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <div v-if="readerMode === 'summary' && renderedDigest.toc.length >= 2" class="reader-toc">
-            <a
-              v-for="item in renderedDigest.toc"
-              :key="item.id"
-              class="toc-pill"
-              :href="`#${item.id}`"
-              @click.prevent="scrollToSection(item.id)"
-            >
-              {{ item.label }}
-            </a>
-          </div>
           <button v-if="archiveGroup?.featured_members?.length" type="button"
             class="tool-link-btn tool-featured-active archive-members"
             @click="historySender = archiveGroup.featured_members[0].identifier">
@@ -606,15 +688,45 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <article
-          v-if="readerMode === 'summary'"
-          ref="articleEl"
-          class="digest-article"
-          :class="{ 'font-lg': fontLarge }"
-          @mouseup="onArticleMouseUp"
-          @click="onArticleClick"
-          v-html="renderedDigest.html"
-        ></article>
+        <div v-if="readerMode === 'summary'" class="reading-with-outline">
+          <div class="reading-main-col">
+            <div
+              v-if="renderedDigest.filterStats.active && renderedDigest.filterStats.matchedCount === 0"
+              class="reader-filter-empty"
+            >
+              <div>未在本篇日报中找到包含「<strong>{{ inPageFilter }}</strong>」的条目</div>
+              <button type="button" class="btn btn-secondary btn-sm" @click="inPageFilter = ''">
+                清空篇内筛选
+              </button>
+            </div>
+            <article
+              ref="articleEl"
+              class="digest-article"
+              :class="{ 'font-lg': fontLarge }"
+              @mouseup="onArticleMouseUp"
+              @click="onArticleClick"
+              v-html="renderedDigest.html"
+            ></article>
+          </div>
+
+          <ReadingOutline
+            v-if="renderedDigest.toc.length >= 1"
+            v-model:filter-keyword="inPageFilter"
+            :toc="renderedDigest.toc"
+            :filter-stats="renderedDigest.filterStats"
+            :active-id="activeOutlineId"
+            :has-prev-jump="prevScrollY !== null"
+            :all-collapsed="allCollapsed"
+            :can-pin-whole="true"
+            :whole-pinned="wholeArchivePinned"
+            :pinned-ids="pinnedAnchorIds"
+            @jump="scrollToAnchor"
+            @jump-prev="jumpBack"
+            @toggle-all-collapse="toggleAllCollapse"
+            @pin-item="pinDigestItem"
+            @pin-whole="pinWholeArchive"
+          />
+        </div>
 
         <ChatTimeline
           v-else

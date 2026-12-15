@@ -2,7 +2,8 @@
 import { collect } from "@/core/knowledge";
 import { computed, nextTick, ref, watch } from "vue";
 import { api, apiJson, streamSsePost } from "@/core/api";
-import { renderMarkdown } from "@/core/markdown";
+import { highlightHtmlKeywords, matchesAllTerms, parseFilterTerms, renderMarkdown } from "@/core/markdown";
+import { isComparePinned, togglePinCompareItem } from "@/core/reading";
 import {
   notifyQaChanged,
   openArchiveInTab,
@@ -12,13 +13,14 @@ import {
   store,
 } from "@/core/store";
 import { formatTime } from "@/core/time";
-import { copyToClipboard } from "@/core/utils";
+import { copyToClipboard, escapeHtml } from "@/core/utils";
 
 const props = defineProps({
   sessionId: { type: Number, default: null },
   draft: { type: Object, default: null },
   showCloseButton: { type: Boolean, default: false },
   showJumpToHistory: { type: Boolean, default: false },
+  enableReadingTools: { type: Boolean, default: false },
 });
 
 const emit = defineEmits(["close", "deleted", "sessionCreated", "jumpToHistory"]);
@@ -42,6 +44,170 @@ const liveReasoning = ref("");
 const liveContent = ref("");
 const liveModel = ref("");
 const scrollEl = ref(null);
+
+// 长对话轮次阅读增强：篇内筛词、折叠回答、轮次速跳与上一轮返回
+const turnFilter = ref("");
+const allAnswersCollapsed = ref(false);
+const collapsedTurnKeys = ref(new Set());
+const activeTurnAnchor = ref("");
+const prevTurnScrollTop = ref(null);
+
+function resetTurnReading() {
+  turnFilter.value = "";
+  allAnswersCollapsed.value = false;
+  collapsedTurnKeys.value = new Set();
+  activeTurnAnchor.value = "";
+  prevTurnScrollTop.value = null;
+}
+
+const turns = computed(() => {
+  const list = messages.value || [];
+  const out = [];
+  let i = 0;
+  while (i < list.length) {
+    const m = list[i];
+    if (m.role === "user") {
+      const next = list[i + 1];
+      if (next && next.role !== "user") {
+        out.push({ userMsg: m, assistantMsg: next });
+        i += 2;
+      } else {
+        out.push({ userMsg: m, assistantMsg: null });
+        i += 1;
+      }
+    } else {
+      out.push({ userMsg: null, assistantMsg: m });
+      i += 1;
+    }
+  }
+  const sid = session.value?.id || "draft";
+  return out.map((t, idx) => {
+    const num = idx + 1;
+    const rawQ = String(t.userMsg?.content || "").trim().replace(/\s+/g, " ");
+    const preview = rawQ ? rawQ.slice(0, 18) + (rawQ.length > 18 ? "…" : "") : `第 ${num} 轮`;
+    return {
+      ...t,
+      turnNumber: num,
+      key: `t-${t.userMsg?.id ?? t.assistantMsg?.id ?? idx}`,
+      anchorId: `qa-turn-${sid}-${num}`,
+      questionPreview: preview,
+      searchText: [
+        t.userMsg?.quoted_text,
+        t.userMsg?.content,
+        t.assistantMsg?.content,
+        t.assistantMsg?.model,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    };
+  });
+});
+
+const filterTerms = computed(() => parseFilterTerms(turnFilter.value));
+
+const filteredTurns = computed(() => {
+  if (!filterTerms.value.length) return turns.value;
+  return turns.value.filter((t) => matchesAllTerms(t.searchText, filterTerms.value));
+});
+
+const showReadingBar = computed(
+  () => turns.value.length >= 2 || (props.enableReadingTools && turns.value.length >= 1)
+);
+
+function renderQuestionHtml(text) {
+  const safe = escapeHtml(String(text || "")).replace(/\n/g, "<br>");
+  return filterTerms.value.length ? highlightHtmlKeywords(safe, filterTerms.value) : safe;
+}
+
+function renderAnswerHtml(md) {
+  const html = renderMarkdown(md || "");
+  return filterTerms.value.length ? highlightHtmlKeywords(html, filterTerms.value) : html;
+}
+
+function isTurnCollapsed(turnKey) {
+  return collapsedTurnKeys.value.has(turnKey);
+}
+
+function toggleTurnCollapse(turnKey) {
+  const next = new Set(collapsedTurnKeys.value);
+  if (next.has(turnKey)) next.delete(turnKey);
+  else next.add(turnKey);
+  collapsedTurnKeys.value = next;
+  allAnswersCollapsed.value =
+    turns.value.length > 0 && turns.value.every((t) => !t.assistantMsg || next.has(t.key));
+}
+
+function toggleAllAnswersCollapse() {
+  const nextCollapsed = !allAnswersCollapsed.value;
+  allAnswersCollapsed.value = nextCollapsed;
+  if (nextCollapsed) {
+    collapsedTurnKeys.value = new Set(turns.value.filter((t) => t.assistantMsg).map((t) => t.key));
+  } else {
+    collapsedTurnKeys.value = new Set();
+  }
+}
+
+function jumpToTurn(turn) {
+  if (!turn || !scrollEl.value) return;
+  prevTurnScrollTop.value = scrollEl.value.scrollTop;
+  activeTurnAnchor.value = turn.anchorId;
+  // 跳到目标轮次时自动展开它的回答
+  if (collapsedTurnKeys.value.has(turn.key)) {
+    const next = new Set(collapsedTurnKeys.value);
+    next.delete(turn.key);
+    collapsedTurnKeys.value = next;
+  }
+  nextTick(() => {
+    const el = document.getElementById(turn.anchorId);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+    el.classList.remove("reader-jump-flash");
+    void el.offsetWidth;
+    el.classList.add("reader-jump-flash");
+    setTimeout(() => el.classList.remove("reader-jump-flash"), 1400);
+  });
+}
+
+function jumpPrevTurn() {
+  if (prevTurnScrollTop.value === null || !scrollEl.value) return;
+  const dest = prevTurnScrollTop.value;
+  prevTurnScrollTop.value = scrollEl.value.scrollTop;
+  scrollEl.value.scrollTo({ top: dest, behavior: "smooth" });
+}
+
+function turnPinKey(turn) {
+  return `qa:${session.value?.id || "draft"}:${turn.key}`;
+}
+
+function isTurnPinned(turn) {
+  return isComparePinned(turnPinKey(turn));
+}
+
+function pinTurn(turn) {
+  const sid = session.value?.id || null;
+  const qText = turn.userMsg?.content || "";
+  const aText = turn.assistantMsg?.content || "";
+  const parts = [];
+  if (qText) {
+    parts.push(`<blockquote><p><strong>🙋 Q${turn.turnNumber}：</strong>${escapeHtml(qText).replace(/\n/g, "<br>")}</p></blockquote>`);
+  }
+  if (aText) {
+    parts.push(renderMarkdown(aText));
+  }
+  const plainParts = [];
+  if (qText) plainParts.push(`Q${turn.turnNumber}：${qText}`);
+  if (aText) plainParts.push(aText);
+  togglePinCompareItem({
+    key: turnPinKey(turn),
+    kind: "qa_turn",
+    badge: `Q${turn.turnNumber}`,
+    title: qText ? qText.slice(0, 60) + (qText.length > 60 ? "…" : "") : `第 ${turn.turnNumber} 轮回答`,
+    meta: [session.value?.title || "历史问答", turn.assistantMsg?.model].filter(Boolean).join(" · "),
+    html: parts.join("\n"),
+    plainText: plainParts.join("\n\n"),
+    sourceAction: sid ? { type: "qa", id: sid, anchorId: turn.anchorId } : null,
+  });
+}
 
 const SOURCE_LABELS = {
   summary_quote: "📝 日报引用追问",
@@ -103,12 +269,14 @@ function initFromDraft(d) {
   pendingTurnQuote.value = "";
   liveReasoning.value = "";
   liveContent.value = "";
+  resetTurnReading();
 }
 
 async function loadSession(id) {
   const current = ++request;
   if (!id) return;
   loading.value = true;
+  resetTurnReading();
   try {
     const data = await api(`/api/qa/sessions/${id}`);
     if (current !== request) return;
@@ -426,6 +594,61 @@ defineExpose({
       <div class="qa-quote-banner-body">{{ activeQuoteText }}</div>
     </div>
 
+    <!-- 多轮对话阅读工具条：篇内筛词 + 折叠全部回答 + 轮次目录速跳 -->
+    <div v-if="showReadingBar" class="qa-reading-bar">
+      <div class="qa-reading-row">
+        <input
+          v-model="turnFilter"
+          type="text"
+          class="qa-reading-search"
+          placeholder="🔍 筛查本会话轮次（空格分隔多词）..."
+          aria-label="筛查本会话轮次"
+          @keydown.esc="turnFilter = ''"
+        />
+        <span v-if="filterTerms.length" class="small muted">
+          命中 <strong>{{ filteredTurns.length }}</strong> / {{ turns.length }} 轮
+        </span>
+        <button
+          v-if="turnFilter"
+          type="button"
+          class="kb-link"
+          @click="turnFilter = ''"
+        >
+          清空
+        </button>
+        <button
+          type="button"
+          class="reading-tool-btn"
+          :title="allAnswersCollapsed ? '展开全部轮次的 AI 回答' : '折叠全部长回答，快速浏览所有提问'"
+          @click="toggleAllAnswersCollapse"
+        >
+          {{ allAnswersCollapsed ? "📂 展开回答" : "📁 折叠回答" }}
+        </button>
+        <button
+          type="button"
+          class="reading-tool-btn"
+          :disabled="prevTurnScrollTop === null"
+          title="返回跳转前刚才阅读的轮次位置"
+          @click="jumpPrevTurn"
+        >
+          ↩ 上一轮
+        </button>
+      </div>
+      <div v-if="filteredTurns.length >= 2" class="qa-turn-pills">
+        <button
+          v-for="t in filteredTurns"
+          :key="t.key"
+          type="button"
+          class="qa-turn-pill"
+          :class="{ active: activeTurnAnchor === t.anchorId }"
+          :title="`Q${t.turnNumber}: ${t.userMsg?.content || t.questionPreview}`"
+          @click="jumpToTurn(t)"
+        >
+          <strong>Q{{ t.turnNumber }}</strong> {{ t.questionPreview }}
+        </button>
+      </div>
+    </div>
+
     <!-- 多轮消息流 -->
     <div ref="scrollEl" class="qa-messages-scroll">
       <div v-if="loading" class="empty-state" style="padding: 40px 0;">
@@ -443,45 +666,86 @@ defineExpose({
       </div>
 
       <template v-else>
-        <template v-for="m in messages" :key="m.id">
-          <div v-if="m.role === 'user'" class="qa-turn-user">
-            <div v-if="m.quoted_text" class="qa-turn-quote">📌 引用：{{ m.quoted_text }}</div>
-            <div style="white-space: pre-wrap;">{{ m.content }}</div>
+        <div v-if="filterTerms.length && !filteredTurns.length" class="reader-filter-empty">
+          <div>未在本会话中找到包含「<strong>{{ turnFilter }}</strong>」的轮次</div>
+          <button type="button" class="btn btn-secondary btn-sm" @click="turnFilter = ''">清空筛选</button>
+        </div>
+
+        <div
+          v-for="turn in filteredTurns"
+          :id="turn.anchorId"
+          :key="turn.key"
+          class="qa-turn-block"
+        >
+          <div v-if="turn.userMsg" class="qa-turn-user">
+            <div v-if="turn.userMsg.quoted_text" class="qa-turn-quote">📌 引用：{{ turn.userMsg.quoted_text }}</div>
+            <div style="white-space: pre-wrap;" v-html="renderQuestionHtml(turn.userMsg.content)"></div>
             <div class="qa-turn-meta">
-              <span>🙋 提问</span>
-              <button class="kb-link" type="button" @click="collect('qa', m.id, m.content, m.content)">☆ 收藏提问</button>
-              <span>{{ formatTime(m.created_at, store.activeTimeZone) }}</span>
+              <span class="qa-turn-num">Q{{ turn.turnNumber }}</span>
+              <button class="kb-link" type="button" @click="pinTurn(turn)">
+                {{ isTurnPinned(turn) ? "📌 已钉对照" : "📌 对照本轮" }}
+              </button>
+              <button class="kb-link" type="button" @click="collect('qa', turn.userMsg.id, turn.userMsg.content, turn.userMsg.content)">☆ 收藏提问</button>
+              <span>{{ formatTime(turn.userMsg.created_at, store.activeTimeZone) }}</span>
             </div>
           </div>
 
-          <div v-else class="qa-turn-assistant">
+          <div v-if="turn.assistantMsg" class="qa-turn-assistant">
             <div class="qa-turn-assistant-head">
-              <span>🤖 <strong>{{ m.model || "AI" }}</strong></span>
+              <span class="kb-line" style="gap: 6px;">
+                <span v-if="!turn.userMsg" class="qa-turn-num">Q{{ turn.turnNumber }}</span>
+                <span>🤖 <strong>{{ turn.assistantMsg.model || "AI" }}</strong></span>
+              </span>
               <div class="kb-line">
-                <button class="kb-link" type="button" @click="collectTurn(m)">☆ 收藏本轮</button>
-                <span v-if="m.total_tokens">⚡ {{ m.total_tokens.toLocaleString() }} Token</span>
-                <span v-if="m.context_refs?.matched_messages">
-                  💬 参考 {{ m.context_refs.matched_messages }} 条群消息
+                <button
+                  class="kb-link"
+                  type="button"
+                  title="钉住本轮提问与回答到右侧并排对照"
+                  @click="pinTurn(turn)"
+                >
+                  {{ isTurnPinned(turn) ? "📌 已钉对照" : "📌 对照" }}
+                </button>
+                <button
+                  class="kb-link"
+                  type="button"
+                  @click="toggleTurnCollapse(turn.key)"
+                >
+                  {{ isTurnCollapsed(turn.key) ? "展开回答 ⌄" : "收起回答 ⌃" }}
+                </button>
+                <button class="kb-link" type="button" @click="collectTurn(turn.assistantMsg)">☆ 收藏本轮</button>
+                <span v-if="turn.assistantMsg.total_tokens">⚡ {{ turn.assistantMsg.total_tokens.toLocaleString() }} Token</span>
+                <span v-if="turn.assistantMsg.context_refs?.matched_messages">
+                  💬 参考 {{ turn.assistantMsg.context_refs.matched_messages }} 条群消息
                 </span>
                 <button
                   type="button"
                   class="btn btn-ghost btn-sm"
                   style="padding: 2px 7px; font-size: 11px;"
-                  @click="copyAnswer(m.content)"
+                  @click="copyAnswer(turn.assistantMsg.content)"
                 >
                   📋 复制
                 </button>
               </div>
             </div>
 
-            <details v-if="m.reasoning" class="qa-reasoning-box">
-              <summary>💭 查看深度思考过程 ({{ m.reasoning.length }} 字)</summary>
-              <div class="qa-reasoning-body">{{ m.reasoning }}</div>
-            </details>
+            <div
+              v-if="isTurnCollapsed(turn.key)"
+              class="qa-answer-collapsed-bar"
+              @click="toggleTurnCollapse(turn.key)"
+            >
+              <span>已折叠回答（约 {{ (turn.assistantMsg.content || "").length }} 字）</span>
+              <span>点击展开 ⌄</span>
+            </div>
+            <template v-else>
+              <details v-if="turn.assistantMsg.reasoning" class="qa-reasoning-box">
+                <summary>💭 查看深度思考过程 ({{ turn.assistantMsg.reasoning.length }} 字)</summary>
+                <div class="qa-reasoning-body">{{ turn.assistantMsg.reasoning }}</div>
+              </details>
 
-            <article class="markdown-body" v-html="renderMarkdown(m.content)"></article>
+              <article class="markdown-body" v-html="renderAnswerHtml(turn.assistantMsg.content)"></article>
+            </template>
           </div>
-        </template>
+        </div>
 
         <!-- 实时流式生成气泡 -->
         <div v-if="streaming" class="qa-turn-assistant">

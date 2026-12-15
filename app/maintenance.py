@@ -9,7 +9,13 @@ from collections import Counter
 from contextlib import ExitStack, closing
 from pathlib import Path
 
-from app.archive import is_archive_path, matches_archive, write_archive_markdown
+from app.archive import (
+    is_archive_path,
+    matches_archive,
+    matches_synthesis_archive,
+    write_archive_markdown,
+    write_synthesis_markdown,
+)
 from app.config import AppConfig, BASE_DIR
 from app.paths import AppPaths
 from app.storage.migrations import LATEST_SCHEMA_VERSION, get_schema_version, run_migrations
@@ -74,6 +80,58 @@ def _scan(conn, paths, timezone, *, repair=False, rebuild=False):
                 )
                 rollback.callback(new_path.unlink, missing_ok=True)
                 conn.execute("UPDATE summaries SET archive_path=? WHERE id=?", (str(new_path), sid))
+            has_syntheses = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='syntheses'"
+            ).fetchone()
+            if has_syntheses:
+                syn_counts = Counter() if rebuild else Counter(
+                    Path(r[0]) for r in conn.execute("SELECT archive_path FROM syntheses") if r[0]
+                )
+                syn_ids = [r[0] for r in conn.execute("SELECT id FROM syntheses ORDER BY id")]
+                for sid in syn_ids:
+                    row = dict(conn.execute("SELECT * FROM syntheses WHERE id=?", (sid,)).fetchone())
+                    path = Path(row["archive_path"]) if row.get("archive_path") else Path()
+                    if rebuild:
+                        reason = "重新生成"
+                    elif not row.get("archive_path") or not is_archive_path(path, paths.archives_dir):
+                        reason = "路径不在归档目录"
+                    elif syn_counts[path] > 1:
+                        reason = "共用路径"
+                    elif not path.is_file():
+                        reason = "文件缺失"
+                    elif not matches_synthesis_archive(path, row):
+                        reason = "文件内容与数据库不同"
+                    else:
+                        continue
+                    issues[f"S{sid}"] = reason
+                    if not repair:
+                        continue
+                    src_rows = [
+                        dict(r) for r in conn.execute(
+                            "SELECT * FROM synthesis_sources WHERE synthesis_id=? ORDER BY id ASC",
+                            (sid,),
+                        ).fetchall()
+                    ]
+                    group_names = json.loads(row.get("group_names_json") or "[]")
+                    new_path = write_synthesis_markdown(
+                        synthesis_id=sid,
+                        mode=row["mode"],
+                        title=row["title"],
+                        topic_query=row.get("topic_query", ""),
+                        period_label=row.get("period_label", ""),
+                        start_date=row.get("start_date", ""),
+                        end_date=row.get("end_date", ""),
+                        group_names=group_names,
+                        model=row.get("model", ""),
+                        total_tokens=row.get("total_tokens", 0),
+                        content=row.get("content", ""),
+                        sources=src_rows,
+                        created_at=row.get("created_at"),
+                        tz_name=timezone,
+                        archives_dir=paths.archives_dir,
+                    )
+                    rollback.callback(new_path.unlink, missing_ok=True)
+                    conn.execute("UPDATE syntheses SET archive_path=? WHERE id=?", (str(new_path), sid))
         rollback.pop_all()
     return issues
 

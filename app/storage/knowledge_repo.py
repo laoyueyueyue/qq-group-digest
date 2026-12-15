@@ -36,6 +36,7 @@ class KnowledgeRepository:
                       AND q.id=COALESCE(json_extract(m.context_refs_json, '$.question_id'), q.id)
                       ORDER BY q.id DESC LIMIT 1) AS question
                      FROM qa_messages m JOIN qa_sessions s ON m.session_id=s.id WHERE m.id=?""",
+            "synthesis": "SELECT * FROM syntheses WHERE id=?",
         }
         with self.conn_mgr.read() as conn:
             row = conn.execute(queries[kind], (source_id,)).fetchone()
@@ -53,11 +54,11 @@ class KnowledgeRepository:
                 INSERT INTO favorites (
                     fingerprint, kind, title, content, category, tags_json, note,
                     source_label, source_ts, group_ids_json, summary_id, message_row,
-                    session_id, created_at, updated_at
+                    session_id, synthesis_id, created_at, updated_at
                 ) VALUES (
                     :fingerprint, :kind, :title, :content, :category, :tags_json, :note,
                     :source_label, :source_ts, :group_ids_json, :summary_id, :message_row,
-                    :session_id, :now, :now
+                    :session_id, :synthesis_id, :now, :now
                 ) ON CONFLICT(fingerprint) DO NOTHING
             """, {**fields, "now": now})
             row = conn.execute("SELECT * FROM favorites WHERE fingerprint=?", (fields["fingerprint"],)).fetchone()

@@ -16,6 +16,7 @@ from app.api import (
     search,
     settings,
     summaries,
+    syntheses,
 )
 
 
@@ -26,6 +27,7 @@ def register_routers(app: FastAPI) -> None:
     app.include_router(dashboard.router)
     app.include_router(settings.router)
     app.include_router(summaries.router)
+    app.include_router(syntheses.router)
     app.include_router(archives.router)
     app.include_router(groups.router)
     app.include_router(knowledge.router)

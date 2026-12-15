@@ -68,6 +68,7 @@ class SearchService:
         messages_out: List[Dict[str, Any]] = []
         summaries_out: List[Dict[str, Any]] = []
         qa_out: List[Dict[str, Any]] = []
+        syntheses_out: List[Dict[str, Any]] = []
 
         if scope_norm in ("all", "messages"):
             wl_map: Dict[str, List[str]] = {}
@@ -128,10 +129,33 @@ class SearchService:
                 sessions = [s for s in sessions if gid_set.intersection(s.get("group_ids") or [])]
             qa_out = sessions
 
+        if scope_norm in ("all", "syntheses"):
+            raw_syns = self.db.syntheses.search(
+                keywords,
+                group_ids=target_gids or None,
+                limit=lim,
+            )
+            for syn in raw_syns:
+                syntheses_out.append(
+                    {
+                        "id": syn["id"],
+                        "mode": syn["mode"],
+                        "title": syn["title"],
+                        "topic_query": syn.get("topic_query") or "",
+                        "period_label": syn.get("period_label") or "",
+                        "group_names": syn.get("group_names") or [],
+                        "source_count": syn.get("source_count") or 0,
+                        "model": syn.get("model") or "",
+                        "updated_at": syn.get("updated_at") or syn.get("created_at") or 0,
+                        "snippet": _make_snippet(syn.get("content", ""), keywords, max_len=200),
+                    }
+                )
+
         return {
             "query": query,
             "keywords": keywords,
             "messages": messages_out,
             "summaries": summaries_out,
             "qa_sessions": qa_out,
+            "syntheses": syntheses_out,
         }

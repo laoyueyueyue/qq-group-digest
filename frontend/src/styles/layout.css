@@ -71,8 +71,9 @@
 /* Main Content */
 .main-content {
   flex: 1;
-  padding: 28px 34px;
-  max-width: 1320px;
+  min-width: 0;
+  padding: 24px 28px;
+  max-width: 1680px;
   margin: 0 auto;
   width: 100%;
 }
@@ -93,8 +94,8 @@
   display: none;
 }
 .app-shell.zen-mode .main-content {
-  max-width: 1180px;
-  padding: 24px 36px 48px;
+  max-width: none;
+  padding: 20px 28px 48px;
 }
 
 /* 右下角悬浮顶/底直达胶囊 */

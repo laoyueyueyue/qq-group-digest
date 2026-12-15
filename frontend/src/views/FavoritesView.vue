@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { api } from "@/core/api";
 import { kinds, editor, favoritesVersion, askAbout, showContext } from "@/core/knowledge";
-import { openArchiveInTab, openQaHistorySession, store, showToast } from "@/core/store";
+import { openArchiveInTab, openQaHistorySession, openSynthesisInTab, store, showToast } from "@/core/store";
 import { formatTime } from "@/core/time";
 
 const search = ref("");
@@ -121,6 +121,7 @@ watch([query, offset, favoritesVersion], ([qs, start], _, onCleanup) => {
           <button v-if="item.message_row" class="btn btn-ghost btn-sm" @click="showContext(item)">查看上下文</button>
           <span v-else-if="['message', 'citation'].includes(item.kind)" class="small muted">原消息已清理</span>
           <button v-if="item.summary_id" class="btn btn-ghost btn-sm" @click="openArchiveInTab(item.summary_id)">打开日报</button>
+          <button v-if="item.synthesis_id" class="btn btn-ghost btn-sm" @click="openSynthesisInTab(item.synthesis_id)">打开整合</button>
           <button v-if="item.session_id" class="btn btn-ghost btn-sm" @click="openQaHistorySession(item.session_id)">继续问答</button>
           <button class="btn btn-ghost btn-sm" @click="editor = item">编辑</button>
           <a class="btn btn-ghost btn-sm" download :href="'/api/favorites/export?item_id=' + item.id">导出 .md</a>

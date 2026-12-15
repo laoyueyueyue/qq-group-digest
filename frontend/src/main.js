@@ -8,6 +8,8 @@ import "./styles/timeline.css";
 import "./styles/modals.css";
 import "./styles/qa.css";
 import "./styles/knowledge.css";
+import "./styles/synthesis.css";
+import "./styles/reading.css";
 
 import App from "./App.vue";
 

@@ -9,7 +9,13 @@ from app.database import Database
 from app.tz import fmt_ts
 
 
-KIND_LABELS = {"message": "聊天消息", "summary": "日报", "citation": "原话摘录", "qa": "问答"}
+KIND_LABELS = {
+    "message": "聊天消息",
+    "summary": "日报",
+    "citation": "原话摘录",
+    "qa": "问答",
+    "synthesis": "知识整合",
+}
 
 
 def revision(content):
@@ -34,7 +40,7 @@ class KnowledgeService:
             if row is None:
                 return None
             fields = metadata(**details)
-            fields.update(kind=kind, message_row=None, summary_id=None, session_id=None)
+            fields.update(kind=kind, message_row=None, summary_id=None, session_id=None, synthesis_id=None)
             if kind == "qa":
                 group_ids = json.loads(row["group_ids_json"])
                 content = row["content"]
@@ -42,6 +48,17 @@ class KnowledgeService:
                     content = f"提问\n\n{row['question']}\n\n回答\n\n{content}"
                 fields.update(session_id=row["session_id"], summary_id=row["summary_id"],
                               source_label=row["title"] or "历史问答", source_ts=row["created_at"])
+            elif kind == "synthesis":
+                if summary_revision and summary_revision != revision(row["content"]):
+                    raise ValueError("知识整合已更新，请重新打开后选择片段")
+                group_ids = json.loads(row.get("group_ids_json") or "[]")
+                content = excerpt.strip() or row["content"]
+                mode_lbl = "专题整合" if row.get("mode") == "topic" else "周期综述"
+                fields.update(
+                    synthesis_id=source_id,
+                    source_ts=row["updated_at"] or row["created_at"],
+                    source_label=f"{mode_lbl} · {row['title']}",
+                )
             else:
                 group_ids = [row["group_id"]]
                 if kind == "summary":

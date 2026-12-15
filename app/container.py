@@ -16,6 +16,7 @@ from app.services.group_service import GroupService
 from app.services.knowledge_service import KnowledgeService
 from app.services.qa_service import QAService
 from app.services.search_service import SearchService
+from app.services.synthesis_service import SynthesisService
 from app.services.task_manager import TaskManager
 
 
@@ -62,6 +63,14 @@ class AppContainer:
         self.group_service = GroupService(self.config_manager, self.db)
         self.search_service = SearchService(self.config_manager, self.db)
         self.knowledge_service = KnowledgeService(self.config_manager, self.db)
+        self.synthesis_service = SynthesisService(
+            self.config_manager,
+            self.db,
+            self.llm_client,
+            self.search_service,
+            self.task_manager,
+            self.paths,
+        )
         self.qa_service = QAService(
             self.config_manager, self.db, self.llm_client, self.search_service
         )

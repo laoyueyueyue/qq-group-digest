@@ -4,7 +4,7 @@
 
 > **English Overview** | [中文详细文档](#中文文档)
 >
-> **QQ Group Digest (v2.1.0)** is a local-first, privacy-focused assistant for high-volume QQ group chats — built with **FastAPI**, **SQLite WAL + FTS5**, **APScheduler**, **OneBot v11**, and a **Vue 3 + Vite offline SPA** (zero external CDN, zero Node.js required at daily runtime).
+> **QQ Group Digest (v2.2.0)** is a local-first, privacy-focused assistant for high-volume QQ group chats — built with **FastAPI**, **SQLite WAL + FTS5**, **APScheduler**, **OneBot v11**, and a **Vue 3 + Vite offline SPA** (zero external CDN, zero Node.js required at daily runtime).
 >
 > - **Zero-Token Collection**: Silently archives whitelisted group messages into local SQLite (WAL + FTS5 trigram full-text index) with zero LLM consumption during ingestion; supports paginated offline catch-up (up to 5,000 messages), timeline gap backfill, per-group sender whitelists (with on-demand QQ member roster sync), and manual `.txt` imports.
 > - **Read-Only Account Safety**: Enforces strict read-only protection by default so no automated messages are ever sent back to QQ groups.
@@ -24,6 +24,20 @@
 专为每日上千条消息的高活跃 QQ 群打造的 Windows 本地效率工具。无需云服务器、无需 Docker，在个人电脑上即可全自动静默收集白名单群聊消息；需要回顾时一键调用 **Magpie 代理（如 WorkBuddy DeepSeek / Codex / Claude 等）** 或任意 OpenAI 兼容接口，把水群闲聊一句带过，将高价值知识、工具链接、实操经验详细提炼并**适当引用群友原话**，永久存档为 Obsidian 兼容的 Markdown 日报；还可以直接在日报里**划词引用 / 一键追问**，沉淀为可分类、可检索的个人知识库。
 
 ---
+
+## v2.2.0 跨日报知识整合与长文并排对照阅读
+
+左侧菜单新增 **🧩 知识整合**（也可在「日报归档阅读」顶部点击 **「🧩 跨日报整合」** 快速进入），并同步升级日报归档、知识整合与历史提问库的长文阅读与对照体验：
+
+- **周期综述 & 专题整合双模式**：
+  - **周期综述**：支持按业务时区手动选择本周、上周、近 7 天、近 30 天、本月、上月或自定义时段，跨单群或多群汇总历史日报；同群同日同时存在全天日报与增量日报时，默认优先勾选全天日报防止重复喂料。
+  - **专题整合**：按专题名称与关键词在历史日报、知识收藏、历史问答中召回相关素材，跨日跨群串联「专题核心结论 → 观点演化时间线 → 共识与分歧对照 → 关键依据与验证节点 → 延伸关注与待答问题」。
+- **0 Token 预览 + 复用双模型管线**：整合前先 0 Token 预览候选素材、总字数和预计分段数，用户确认后再触发后台生成，复用 Map 快模型 + Reduce 主模型、分段缓存与中途安全停止；整合基于已归档产物，原始聊天清理后仍可随时整合，不推进任何群的增量进度。
+- **可点击来源追溯与长期归档**：输入素材自动分配确定性编号（`[D#]` 日报、`[F#]` 收藏、`[Q#]` 问答），正文中已登记编号渲染为可点击来源角标，直达原日报/问答或一键在右侧对照栏加载完整原文；整合笔记同步归档为 Obsidian 兼容 Markdown（`archives/知识整合/`），支持划词追问、收藏整篇或片段，并随 SQLite v6 自动纳入 `app.maintenance` 私密快照、检查与恢复。
+- **长文阅读与真分屏并排对照（日报归档 / 知识整合 / 历史提问库通用）**：
+  - **右侧常驻悬浮大纲**：随滚动高亮当前条目，支持 **一键「📁 全折叠 / 全展开」**（将话题卡收成一屏紧凑标题清单）与双向 **「↩ 上一处 / 上一轮」** 快速来回跳转；
+  - **🔍 篇内关键词即时筛选**：0 请求本地筛词（支持空格分隔多词），仅保留命中条目/轮次并高亮关键词；
+  - **📌 右侧真分屏并排对照栏**：点击任意话题、章节、问答轮次、整篇日报或引用来源的「📌 对照」，即可钉在右侧独立滚动对照栏，支持同篇条对条、跨日报/跨页对照、宽屏双栏与列表一键收起。
 
 ## v2.1.0 原话溯源与知识收藏
 
@@ -188,13 +202,13 @@
 │   ├── factory.py           # FastAPI 应用工厂、生命周期与路由注册
 │   ├── container.py         # 依赖注入容器（集中装配配置/存储/服务/协议端）
 │   ├── paths.py             # 统一运行时路径管理（支持测试全隔离）
-│   ├── api/                 # 按业务域拆分的 REST / SSE 路由（dashboard/groups/summaries/archives/qa/search/settings/onebot/backup/media/meta/pages）
-│   ├── services/            # 领域服务（TaskManager、QaService、SearchService、GroupService、BackupService、AvatarService）
-│   ├── storage/             # SQLite WAL 连接池、版本化迁移（v1→v5 + FTS5）与独立 Repository
+│   ├── api/                 # 按业务域拆分的 REST / SSE 路由（dashboard/groups/summaries/archives/syntheses/knowledge/qa/search/settings/onebot/backup/media/meta/pages）
+│   ├── services/            # 领域服务（TaskManager、SynthesisService、KnowledgeService、QaService、SearchService、GroupService、BackupService、AvatarService）
+│   ├── storage/             # SQLite WAL 连接池、版本化迁移（v1→v6 + FTS5）与独立 Repository
 │   ├── llm/                 # 纯 HTTP/SSE 传输层（断流自动重试）、分段缓存、Map-Reduce 管线与门面客户端
 │   ├── onebot/              # OneBot v11 传输与只读护栏、分页补抓引擎、私聊指令路由、完整群成员同步
 │   ├── parsers/             # QQ 表情映射、OneBot 消息段解析与导出 TXT 解析
-│   ├── prompts/             # 总结风格预设与问答系统 Prompt 模板
+│   ├── prompts/             # 总结风格预设、知识整合与问答系统 Prompt 模板
 │   ├── service.py           # 总结编排、重叠预检与手动导入核心服务
 │   ├── database.py          # 存储层统一兼容门面
 │   ├── archive.py           # Obsidian 兼容 Markdown 永久归档（安全 YAML 转义）
@@ -204,9 +218,9 @@
 │   ├── tz.py                # 独立时区工具（默认 Asia/Shanghai）
 │   └── sample_data.py       # 内置模拟群聊数据生成器
 ├── frontend/                # Vue 3 + Vite 离线 SPA 前端源码（开发修改处）
-│   ├── src/views/           # 7 大视图（控制台 / 历史归档 / 知识收藏 / 历史提问库 / 跨群检索与问答 / 导入 / 系统设置）
-│   ├── src/components/      # 复用组件（ChatTimeline、QaThreadPanel、QuoteAskDrawer、MemberPickerModal 等）
-│   └── src/core/            # API 封装、状态管理、Markdown 渲染与时区工具
+│   ├── src/views/           # 8 大视图（控制台 / 历史归档 / 知识收藏 / 知识整合 / 历史提问库 / 跨群检索与问答 / 导入 / 系统设置）
+│   ├── src/components/      # 复用组件（CompareDock、ReadingOutline、SynthesisBuilderModal、ChatTimeline、QaThreadPanel、QuoteAskDrawer、MemberPickerModal 等）
+│   └── src/core/            # API 封装、状态管理、并排对照/大纲阅读增强、Markdown 渲染与时区工具
 ├── static/dist/             # Vite 预编译离线静态产物（日常 start.bat 直接托管，无需 Node）
 ├── tests/                   # 按模块拆分的 pytest 自动化测试套件（100% tmp_path 隔离）
 ├── start.bat                # 单启总结助手

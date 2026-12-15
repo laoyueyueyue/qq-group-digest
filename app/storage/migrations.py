@@ -8,7 +8,7 @@ from app.tz import DEFAULT_TIMEZONE
 
 logger = logging.getLogger("qq_digest.storage.migrations")
 
-LATEST_SCHEMA_VERSION = 5
+LATEST_SCHEMA_VERSION = 6
 
 
 def _migrate_v1_core_tables(conn: sqlite3.Connection) -> None:
@@ -337,12 +337,122 @@ def _migrate_v5_knowledge(conn: sqlite3.Connection) -> None:
         conn.execute(f"CREATE INDEX idx_favorites_{column} ON favorites({column})")
 
 
+def _migrate_v6_syntheses(conn: sqlite3.Connection) -> None:
+    """v6: 跨日报知识整合（周期综述与专题整合）、结构化来源追溯与 FTS5 全文索引。"""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    conn.execute("""
+        CREATE TABLE syntheses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            mode TEXT NOT NULL DEFAULT 'period',
+            title TEXT NOT NULL DEFAULT '',
+            topic_query TEXT NOT NULL DEFAULT '',
+            period_label TEXT NOT NULL DEFAULT '',
+            start_date TEXT NOT NULL DEFAULT '',
+            end_date TEXT NOT NULL DEFAULT '',
+            group_ids_json TEXT NOT NULL DEFAULT '[]',
+            group_names_json TEXT NOT NULL DEFAULT '[]',
+            style TEXT NOT NULL DEFAULT 'auto',
+            model TEXT NOT NULL DEFAULT '',
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            source_count INTEGER NOT NULL DEFAULT 0,
+            archive_path TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX idx_syntheses_mode_updated ON syntheses(mode, updated_at DESC)")
+    conn.execute("CREATE INDEX idx_syntheses_pinned_updated ON syntheses(pinned DESC, updated_at DESC)")
+    conn.execute("""
+        CREATE TABLE synthesis_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            synthesis_id INTEGER NOT NULL REFERENCES syntheses(id) ON DELETE CASCADE,
+            ref_key TEXT NOT NULL,
+            source_kind TEXT NOT NULL,
+            source_id INTEGER NOT NULL,
+            source_title TEXT NOT NULL DEFAULT '',
+            source_group_name TEXT NOT NULL DEFAULT '',
+            source_date TEXT NOT NULL DEFAULT '',
+            source_excerpt TEXT NOT NULL DEFAULT '',
+            UNIQUE(synthesis_id, ref_key)
+        )
+    """)
+    conn.execute("CREATE INDEX idx_synthesis_sources_parent ON synthesis_sources(synthesis_id, id ASC)")
+    conn.execute("CREATE INDEX idx_synthesis_sources_ref ON synthesis_sources(source_kind, source_id)")
+    conn.execute("""
+        CREATE VIRTUAL TABLE syntheses_fts USING fts5(
+            title,
+            topic_query,
+            period_label,
+            content,
+            content='syntheses',
+            content_rowid='id',
+            tokenize='trigram'
+        )
+    """)
+    conn.execute("""
+        CREATE TRIGGER trg_syntheses_ai AFTER INSERT ON syntheses BEGIN
+            INSERT INTO syntheses_fts(rowid, title, topic_query, period_label, content)
+            VALUES (
+                new.id,
+                COALESCE(new.title, ''),
+                COALESCE(new.topic_query, ''),
+                COALESCE(new.period_label, ''),
+                COALESCE(new.content, '')
+            );
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER trg_syntheses_ad AFTER DELETE ON syntheses BEGIN
+            INSERT INTO syntheses_fts(syntheses_fts, rowid, title, topic_query, period_label, content)
+            VALUES (
+                'delete',
+                old.id,
+                COALESCE(old.title, ''),
+                COALESCE(old.topic_query, ''),
+                COALESCE(old.period_label, ''),
+                COALESCE(old.content, '')
+            );
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER trg_syntheses_au AFTER UPDATE ON syntheses BEGIN
+            INSERT INTO syntheses_fts(syntheses_fts, rowid, title, topic_query, period_label, content)
+            VALUES (
+                'delete',
+                old.id,
+                COALESCE(old.title, ''),
+                COALESCE(old.topic_query, ''),
+                COALESCE(old.period_label, ''),
+                COALESCE(old.content, '')
+            );
+            INSERT INTO syntheses_fts(rowid, title, topic_query, period_label, content)
+            VALUES (
+                new.id,
+                COALESCE(new.title, ''),
+                COALESCE(new.topic_query, ''),
+                COALESCE(new.period_label, ''),
+                COALESCE(new.content, '')
+            );
+        END
+    """)
+    fav_cols = {row[1] for row in conn.execute("PRAGMA table_info(favorites)").fetchall()}
+    if "synthesis_id" not in fav_cols:
+        conn.execute("ALTER TABLE favorites ADD COLUMN synthesis_id INTEGER REFERENCES syntheses(id) ON DELETE SET NULL")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_favorites_synthesis_id ON favorites(synthesis_id)")
+
+
 MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1_core_tables),
     (2, _migrate_v2_qa_history_tables),
     (3, _migrate_v3_fts5_indexes),
     (4, _migrate_v4_message_coverage),
     (5, _migrate_v5_knowledge),
+    (6, _migrate_v6_syntheses),
 ]
 
 

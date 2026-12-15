@@ -62,6 +62,8 @@ class SummarizationPipeline:
         custom_focus: str = "",
         summary_style: str = "auto",
         allowed_senders_count: int = 0,
+        append_citation_instruction: bool = True,
+        task_type_prefix: str = "summary",
         on_progress: Optional[ProgressCallback] = None,
         should_cancel: Optional[Callable[[], bool]] = None,
     ) -> LLMResult:
@@ -74,13 +76,14 @@ class SummarizationPipeline:
             allowed_senders_count=allowed_senders_count,
         )
         # 对已保存的自定义提示词同样生效，Map 提示词也参与分段缓存键。
-        citation_instruction = (
-            "\n\n关键结论如有明确依据，请在对应观点下方单独一行注明来源，格式严格为"
-            " > 「连续逐字原文」 —— 昵称 (HH:MM)。保留原昵称和时间，原文取 8~160 字，"
-            "不得改写、拼接或引用回复预览。缺少可靠原话就省略，禁止编造。"
-        )
-        summary_prompt += citation_instruction
-        map_prompt += citation_instruction
+        if append_citation_instruction:
+            citation_instruction = (
+                "\n\n关键结论如有明确依据，请在对应观点下方单独一行注明来源，格式严格为"
+                " > 「连续逐字原文」 —— 昵称 (HH:MM)。保留原昵称和时间，原文取 8~160 字，"
+                "不得改写、拼接或引用回复预览。缺少可靠原话就省略，禁止编造。"
+            )
+            summary_prompt += citation_instruction
+            map_prompt += citation_instruction
         total_prompt = 0
         total_completion = 0
         total_tokens = 0
@@ -91,10 +94,11 @@ class SummarizationPipeline:
         if len(chunks) == 1:
             if on_progress:
                 on_progress("summarizing", 1, 1, f"正在调用 {cfg.model} 生成结构化总结...")
+            material_label = "清洗后的群聊记录" if task_type_prefix == "summary" else "待整合的历史素材"
             user_content = (
                 f"群聊名称：{group_name}\n"
                 f"时间范围：{time_range_label}\n"
-                f"以下是清洗后的群聊记录：\n\n"
+                f"以下是{material_label}：\n\n"
                 f"```text\n{chunks[0]}\n```"
             )
             return await self._chat_completion(
@@ -103,7 +107,7 @@ class SummarizationPipeline:
                     {"role": "system", "content": summary_prompt + focus_note},
                     {"role": "user", "content": user_content},
                 ],
-                task_type="summary_direct",
+                task_type=f"{task_type_prefix}_direct",
                 group_id=group_id,
             )
 
@@ -147,7 +151,7 @@ class SummarizationPipeline:
                     {"role": "system", "content": map_prompt + focus_note},
                     {"role": "user", "content": user_content},
                 ],
-                task_type="summary_map",
+                task_type=f"{task_type_prefix}_map",
                 group_id=group_id,
             )
             partials.append(res.content)
@@ -189,7 +193,7 @@ class SummarizationPipeline:
                 {"role": "system", "content": summary_prompt + focus_note},
                 {"role": "user", "content": reduce_user},
             ],
-            task_type="summary_reduce",
+            task_type=f"{task_type_prefix}_reduce",
             group_id=group_id,
         )
 

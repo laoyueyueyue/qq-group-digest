@@ -13,6 +13,7 @@ const filterModel = ref("");
 const filterKeyword = ref("");
 
 const loading = ref(false);
+const listCollapsed = ref(false);
 const sessions = ref([]);
 const facets = ref({ categories: [], tags: [], models: [] });
 const selectedSessionId = ref(null);
@@ -117,6 +118,17 @@ onMounted(async () => {
         </p>
       </div>
       <div class="header-actions">
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          :title="listCollapsed ? '展开左侧提问列表' : '收起左侧列表，获得更大阅读宽度'"
+          @click="listCollapsed = !listCollapsed"
+        >
+          {{ listCollapsed ? "📂 展开列表" : "◀ 收起列表" }}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" @click="store.zenMode = !store.zenMode">
+          {{ store.zenMode ? "↩️ 退出宽屏" : "🖥️ 沉浸宽屏" }}
+        </button>
         <button type="button" class="btn btn-ghost btn-sm" @click="resetFilters">🔄 重置筛选</button>
       </div>
     </div>
@@ -196,8 +208,8 @@ onMounted(async () => {
     </div>
 
     <!-- 左列表 + 右多轮对话详情双栏 -->
-    <div class="qa-lib-layout">
-      <div class="qa-lib-list">
+    <div class="qa-lib-layout" :class="{ 'is-list-collapsed': listCollapsed }">
+      <div v-if="!listCollapsed" class="qa-lib-list">
         <div v-if="loading && !sessions.length" class="card empty-state" style="padding: 40px 16px;">
           ⏳ 正在加载历史提问记录...
         </div>
@@ -245,6 +257,7 @@ onMounted(async () => {
         <QaThreadPanel
           v-if="selectedSessionId"
           :session-id="selectedSessionId"
+          :enable-reading-tools="true"
           @deleted="onDeleted"
         />
         <div v-else class="empty-state" style="margin: auto; padding: 60px 20px;">

@@ -232,7 +232,8 @@ def test_upgrade_v3_cursor_and_cleanup(tmp_path):
         conn.commit()
     db = Database(db_path)
     try:
-        assert db.get_schema_version() == 5
+        from app.storage.migrations import LATEST_SCHEMA_VERSION
+        assert db.get_schema_version() == LATEST_SCHEMA_VERSION
         assert db.get_group_stats("g")["pending_messages"] == 2
         db.save_message("g", "same", "a", "A", "同秒补抓", 500)
         assert db.get_group_stats("g")["pending_messages"] == 3

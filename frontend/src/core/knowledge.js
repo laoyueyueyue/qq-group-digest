@@ -1,7 +1,13 @@
 import { ref } from "vue";
 import { openQuoteAskDrawer } from "./store";
 
-export const kinds = { message: "聊天消息", summary: "日报", citation: "原话摘录", qa: "问答" };
+export const kinds = {
+  message: "聊天消息",
+  summary: "日报",
+  citation: "原话摘录",
+  qa: "问答",
+  synthesis: "知识整合",
+};
 export const editor = ref(null);
 export const evidence = ref(null);
 export const favoritesVersion = ref(0);

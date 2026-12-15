@@ -155,3 +155,178 @@ def delete_archive_file(archive_path: str) -> bool:
     except Exception:
         pass
     return False
+
+
+_SYNTHESIS_MODE_LABELS = {
+    "period": "周期综述",
+    "topic": "专题整合",
+}
+
+_SOURCE_KIND_LABELS = {
+    "summary": "日报",
+    "favorite": "知识收藏",
+    "qa": "历史问答",
+}
+
+
+def render_synthesis_markdown(
+    *,
+    synthesis_id: int,
+    mode: str,
+    title: str,
+    topic_query: str = "",
+    period_label: str = "",
+    start_date: str = "",
+    end_date: str = "",
+    group_names: Optional[list[str]] = None,
+    model: str = "",
+    total_tokens: int = 0,
+    content: str = "",
+    sources: Optional[list[dict]] = None,
+    created_at: int = 0,
+    tz_name: Optional[str] = DEFAULT_TIMEZONE,
+    **_metadata,
+) -> str:
+    now = dt_from_ts(created_at, tz_name) if created_at else now_in_tz(tz_name)
+    created_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    mode_label = _SYNTHESIS_MODE_LABELS.get(mode, mode or "知识整合")
+    groups = [str(g) for g in (group_names or []) if str(g).strip()]
+    src_list = list(sources or [])
+    period_text = period_label or (f"{start_date} ~ {end_date}" if start_date and end_date else "")
+
+    tag_lines = ["  - QQ群知识整合", f"  - {_yaml_quote(mode_label)}"]
+    for g in groups[:10]:
+        tag_lines.append(f"  - {_yaml_quote(g)}")
+
+    frontmatter = (
+        "---\n"
+        f"synthesis_id: {int(synthesis_id)}\n"
+        f"title: {_yaml_quote(title)}\n"
+        f"mode: {_yaml_quote(mode)}\n"
+        f"mode_label: {_yaml_quote(mode_label)}\n"
+        f"topic: {_yaml_quote(topic_query)}\n"
+        f"period: {_yaml_quote(period_text)}\n"
+        f"groups: {json.dumps(groups, ensure_ascii=False)}\n"
+        f"source_count: {len(src_list)}\n"
+        f"model: {_yaml_quote(model)}\n"
+        f"tokens_used: {int(total_tokens)}\n"
+        f"created_at: {_yaml_quote(created_str)}\n"
+        "tags:\n"
+        + "\n".join(tag_lines)
+        + "\n---\n\n"
+    )
+
+    meta_parts = [f"类型：**{mode_label}**"]
+    if period_text:
+        meta_parts.append(f"周期：`{period_text}`")
+    if topic_query:
+        meta_parts.append(f"专题：`{topic_query}`")
+    if groups:
+        meta_parts.append(f"群聊：{'、'.join(groups)}")
+    meta_parts.append(f"来源素材：**{len(src_list)}** 份")
+    meta_parts.append(f"模型：`{model}`")
+    meta_parts.append(f"消耗 Token：`{int(total_tokens)}`")
+
+    header = f"# {title}\n\n> {' | '.join(meta_parts)}\n\n"
+    body = content.strip()
+
+    sources_block = ""
+    if src_list:
+        src_lines = ["\n\n---\n\n## 引用来源清单\n"]
+        for s in src_list:
+            ref = s.get("ref_key", "")
+            kind_lbl = _SOURCE_KIND_LABELS.get(s.get("source_kind", ""), s.get("source_kind", ""))
+            gname = s.get("source_group_name") or ""
+            sdate = s.get("source_date") or ""
+            stitle = (s.get("source_title") or "").replace("\n", " ").strip()
+            detail = " · ".join(part for part in (kind_lbl, gname, sdate, stitle) if part)
+            src_lines.append(f"- `[{ref}]` {detail}")
+        sources_block = "\n".join(src_lines)
+
+    return frontmatter + header + body + sources_block + "\n"
+
+
+def matches_synthesis_archive(path: Path, row: dict) -> bool:
+    """校验整合归档文件的标识与主体正文是否与数据库一致。"""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return False
+    front, separator, rest = text.partition("\n---\n\n")
+    if not separator or not front.startswith("---\n"):
+        return False
+    lines = front.splitlines()
+    if f"synthesis_id: {int(row['id'])}" not in lines:
+        return False
+    if f"mode: {_yaml_quote(row['mode'])}" not in lines:
+        return False
+    parts = rest.split("\n\n", 2)
+    if len(parts) < 3:
+        return False
+    body_section = parts[2].split("\n\n---\n\n## 引用来源清单\n", 1)[0]
+    return body_section.strip() == row["content"].replace("\r\n", "\n").strip()
+
+
+def write_synthesis_markdown(
+    *,
+    synthesis_id: int,
+    mode: str,
+    title: str,
+    topic_query: str = "",
+    period_label: str = "",
+    start_date: str = "",
+    end_date: str = "",
+    group_names: Optional[list[str]] = None,
+    model: str = "",
+    total_tokens: int = 0,
+    content: str = "",
+    sources: Optional[list[dict]] = None,
+    created_at: Optional[int] = None,
+    tz_name: Optional[str] = DEFAULT_TIMEZONE,
+    archives_dir: Optional[Path] = None,
+    replace_owned: Optional[Path] = None,
+) -> Path:
+    """将知识整合笔记写入 archives/知识整合/<YYYY-MM>/ 目录（Obsidian 兼容）。"""
+    root = archives_dir or ARCHIVES_DIR
+    now = dt_from_ts(created_at, tz_name) if created_at is not None else now_in_tz(tz_name)
+    data = render_synthesis_markdown(
+        synthesis_id=synthesis_id,
+        mode=mode,
+        title=title,
+        topic_query=topic_query,
+        period_label=period_label,
+        start_date=start_date,
+        end_date=end_date,
+        group_names=group_names,
+        model=model,
+        total_tokens=total_tokens,
+        content=content,
+        sources=sources,
+        created_at=int(now.timestamp()),
+        tz_name=tz_name,
+    ).encode("utf-8")
+    if replace_owned and is_archive_path(replace_owned, root):
+        atomic_replace(replace_owned, data)
+        return replace_owned
+
+    folder = root / "知识整合" / f"{now:%Y-%m}"
+    if not folder.resolve().is_relative_to(root.resolve()):
+        raise ValueError("归档目录超出项目范围")
+    folder.mkdir(parents=True, exist_ok=True)
+    safe_title = sanitize_name(title)[:48]
+    stem = f"{now:%Y-%m-%d}_{safe_title}_s{int(synthesis_id)}"
+    seq = 0
+    while True:
+        path = folder / (f"{stem}_{seq}.md" if seq else f"{stem}.md")
+        try:
+            file = path.open("xb")
+        except FileExistsError:
+            seq += 1
+            continue
+        try:
+            with file:
+                file.write(data)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return path
