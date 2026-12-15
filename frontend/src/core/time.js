@@ -13,12 +13,14 @@ export function getTimezoneBadgeLabel(tz) {
   return TIMEZONE_BADGE_LABELS[key] || `🕒 ${key}`;
 }
 
+const dateFormatters = new Map();
+
 export function getDatePartsInTz(tsSec, tz = "Asia/Shanghai") {
   const d = new Date(Number(tsSec) * 1000);
   const pad = (n) => String(n).padStart(2, "0");
   if (tz && tz !== "local") {
     try {
-      const parts = new Intl.DateTimeFormat("en-CA", {
+      if (!dateFormatters.has(tz)) dateFormatters.set(tz, new Intl.DateTimeFormat("en-CA", {
         timeZone: tz,
         year: "numeric",
         month: "2-digit",
@@ -27,7 +29,8 @@ export function getDatePartsInTz(tsSec, tz = "Asia/Shanghai") {
         minute: "2-digit",
         second: "2-digit",
         hour12: false,
-      }).formatToParts(d);
+      }));
+      const parts = dateFormatters.get(tz).formatToParts(d);
       const map = {};
       for (const p of parts) {
         if (p.type !== "literal") map[p.type] = p.value;
@@ -72,9 +75,9 @@ export function formatClock(ts, tz = "Asia/Shanghai") {
 }
 
 export function getDateOffsetStr(daysOffset = 0, tz = "Asia/Shanghai") {
-  const targetSec = Math.floor(Date.now() / 1000) + daysOffset * 86400;
-  const p = getDatePartsInTz(targetSec, tz);
-  return `${p.year}-${p.month}-${p.day}`;
+  // 先取工作时区的日历日期，再按天偏移，避免夏令时切换导致跨日偏差。
+  const p = getDatePartsInTz(Date.now() / 1000, tz);
+  return new Date(Date.UTC(+p.year, +p.month - 1, +p.day + daysOffset)).toISOString().slice(0, 10);
 }
 
 export function formatRelativeTime(ts, tz = "Asia/Shanghai") {

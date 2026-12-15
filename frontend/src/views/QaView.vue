@@ -1,4 +1,5 @@
 <script setup>
+import { collectMessage } from "@/core/knowledge";
 import { computed, ref } from "vue";
 import QaThreadPanel from "@/components/QaThreadPanel.vue";
 import { api } from "@/core/api";
@@ -283,6 +284,7 @@ function onChatCreated(sess) {
                   <strong>{{ m.sender_name }}</strong>
                   <span class="muted small">{{ formatTime(m.timestamp, store.activeTimeZone) }}</span>
                 </div>
+                <button type="button" class="kb-link" @click="collectMessage(m)">☆ 收藏</button>
                 <button type="button" class="btn btn-ghost btn-sm" @click="askAboutMessage(m)">
                   💬 引用向 AI 追问
                 </button>

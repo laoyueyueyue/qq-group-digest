@@ -73,6 +73,14 @@ class SummarizationPipeline:
             summary_style=summary_style,
             allowed_senders_count=allowed_senders_count,
         )
+        # 对已保存的自定义提示词同样生效，Map 提示词也参与分段缓存键。
+        citation_instruction = (
+            "\n\n关键结论如有明确依据，请在对应观点下方单独一行注明来源，格式严格为"
+            " > 「连续逐字原文」 —— 昵称 (HH:MM)。保留原昵称和时间，原文取 8~160 字，"
+            "不得改写、拼接或引用回复预览。缺少可靠原话就省略，禁止编造。"
+        )
+        summary_prompt += citation_instruction
+        map_prompt += citation_instruction
         total_prompt = 0
         total_completion = 0
         total_tokens = 0

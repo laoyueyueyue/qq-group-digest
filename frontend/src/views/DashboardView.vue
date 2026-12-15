@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from "vue";
 import TaskBannerStack from "@/components/TaskBannerStack.vue";
+import FeaturedHistoryModal from "@/components/FeaturedHistoryModal.vue";
 import { apiJson } from "@/core/api";
 import {
   getModeLabel,
@@ -20,6 +21,7 @@ import { formatRelativeTime, formatShortTime, getDateOffsetStr } from "@/core/ti
 const groupSortMode = ref("custom");
 const draggedGroupId = ref(null);
 const dragOverGroupId = ref(null);
+const history = ref(null);
 
 // 每个群独立维护所选总结范围与自定义起止日期
 const groupRangeState = reactive({});
@@ -59,10 +61,15 @@ function fmtTok(n) {
 }
 
 function metricTitleOf(g) {
-  const allowed = g.allowed_senders || [];
-  if (!allowed.length) return "当前接收群内全员消息";
+  const allowed = g.allowed_senders?.length || 0;
+  const blocked = g.blocked_senders?.length || 0;
+  if (!allowed && !blocked) return "成员筛选 · 设置白名单或黑名单";
   const diff = Math.max(0, (g.total_messages_unfiltered || 0) - (g.total_messages_7d || 0));
-  return `成员白名单生效中（仅看 ${allowed.length} 人），已自动屏蔽 ${diff} 条非白名单消息`;
+  const names = (g.allowed_sender_names || []).map((name, i) =>
+    name === g.allowed_senders?.[i] ? name : `${name} (${g.allowed_senders[i]})`
+  );
+  const wl = names.length ? `白名单 ${allowed} 人（${names.join("、")}）` : `白名单 ${allowed} 人`;
+  return `${wl} · 黑名单 ${blocked} 人 · 共过滤 ${diff} 条消息`;
 }
 
 async function onStartSummary(groupId) {
@@ -116,12 +123,21 @@ async function onBackupSnooze() {
   }
 }
 
-function onOpenMemberPicker(g) {
+function openFeatured(g) {
+  const first = g.featured_members?.[0];
+  if (first) history.value = { group: g, sender: first.identifier };
+  else onOpenMemberPicker(g, true);
+}
+
+function onOpenMemberPicker(g, featured = false) {
   openMemberPicker({
     mode: "dashboard",
+    featured,
     groupId: g.group_id,
     groupName: g.name,
-    initialSelected: g.allowed_senders || [],
+    initialSelected: (featured ? g.featured_senders : g.allowed_senders) || [],
+    initialBlocked: g.blocked_senders || [],
+    blockTab: !featured && (!g.allowed_senders?.length || !!g.blocked_senders?.length),
   });
 }
 
@@ -438,7 +454,7 @@ onMounted(() => {
             >
               {{ (g.pending_messages || 0).toLocaleString() }}
             </div>
-            <div class="metric-lbl">待总结新消息</div>
+            <div class="metric-lbl">待总结消息</div>
           </div>
           <div>
             <div class="metric-num">{{ (g.today_messages || 0).toLocaleString() }}</div>
@@ -455,7 +471,7 @@ onMounted(() => {
 
         <div class="group-actions-primary">
           <select v-model="groupRangeState[g.group_id].mode">
-            <option value="incremental">增量（未读新消息）</option>
+            <option value="incremental">增量（含补抓消息）</option>
             <option value="today">今天全天</option>
             <option value="yesterday">昨天全天</option>
             <option value="this_week">本周汇总（周一至今）</option>
@@ -504,15 +520,20 @@ onMounted(() => {
             <button
               type="button"
               class="tool-link-btn"
-              :class="{ 'tool-wl-active': (g.allowed_senders || []).length > 0 }"
-              :title="
-                (g.allowed_senders || []).length
-                  ? `已屏蔽非白名单成员，当前仅看 ${g.allowed_senders.length} 人（点击修改）`
-                  : '点击设置只看指定成员，屏蔽其他人'
-              "
+              :class="{ 'tool-wl-active': g.allowed_senders?.length || g.blocked_senders?.length }"
+              :title="metricTitleOf(g)"
               @click="onOpenMemberPicker(g)"
             >
-              👤 {{ (g.allowed_senders || []).length ? `仅看 ${g.allowed_senders.length} 人` : "成员白名单" }}
+              👤 成员筛选<span v-if="g.blocked_senders?.length" class="blocked-count">屏蔽 {{ g.blocked_senders.length }}</span>
+            </button>
+            <button
+              type="button"
+              class="tool-link-btn"
+              :class="{ 'tool-featured-active': g.featured_senders?.length }"
+              title="查看历史发言、生成深度报告或管理精选群友"
+              @click="openFeatured(g)"
+            >
+              ⭐ 精选群友{{ g.featured_senders?.length ? ` (${g.featured_senders.length})` : "" }}
             </button>
             <button
               v-if="onebot?.connected && /^\d+$/.test(g.group_id)"
@@ -524,11 +545,13 @@ onMounted(() => {
             </button>
           </div>
           <span class="group-last-sum" title="上次总结时间">
-            上次总结: {{ formatShortTime(g.last_summary_ts, store.activeTimeZone) }}
+            上次总结 {{ formatShortTime(g.latest_summary_created_at, store.activeTimeZone) }}
           </span>
         </div>
       </div>
     </div>
+
+    <FeaturedHistoryModal v-if="history" v-bind="history" @close="history = null" />
 
     <!-- 最近生成日报速览 -->
     <div v-if="recentArchives.length" class="recent-archives-section">

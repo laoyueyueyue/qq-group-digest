@@ -4,9 +4,11 @@ import logging
 import sqlite3
 from typing import Callable, List, Tuple
 
+from app.tz import DEFAULT_TIMEZONE
+
 logger = logging.getLogger("qq_digest.storage.migrations")
 
-LATEST_SCHEMA_VERSION = 3
+LATEST_SCHEMA_VERSION = 5
 
 
 def _migrate_v1_core_tables(conn: sqlite3.Connection) -> None:
@@ -274,10 +276,73 @@ def _migrate_v3_fts5_indexes(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v4_message_coverage(conn: sqlite3.Connection) -> None:
+    """旧游标仅作升级基线。新消息按实际入选的行记录，保留期清理时同步释放。"""
+    # v1-v3 executescript 可能已经结束了外层事务。
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    conn.execute("""
+        CREATE TABLE processed_messages (
+            message_row INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        INSERT INTO processed_messages(message_row)
+        SELECT m.id FROM messages m JOIN group_cursors c ON c.group_id = m.group_id
+        WHERE m.timestamp <= c.last_summary_ts AND m.created_at <= c.last_summary_at
+    """)
+    # 标记区分没有来源映射的旧归档与原文已全部过期的新归档。
+    conn.execute("ALTER TABLE summaries ADD COLUMN exact_sources INTEGER NOT NULL DEFAULT 0")
+    conn.execute("""
+        CREATE TABLE summary_sources (
+            summary_id INTEGER NOT NULL REFERENCES summaries(id) ON DELETE CASCADE,
+            message_row INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            PRIMARY KEY(summary_id, message_row)
+        ) WITHOUT ROWID
+    """)
+    conn.execute("CREATE INDEX idx_sources_message ON summary_sources(message_row)")
+    conn.execute("CREATE INDEX idx_messages_sender ON messages(group_id, sender_id, timestamp, id)")
+
+
+def _migrate_v5_knowledge(conn: sqlite3.Connection) -> None:
+    """过期原文解除关联，用户主动保存的知识独立于原文、日报和问答的生命周期。"""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    conn.execute("""
+        CREATE TABLE citations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            summary_id INTEGER NOT NULL REFERENCES summaries(id) ON DELETE CASCADE,
+            message_row INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+            anchor TEXT NOT NULL, excerpt TEXT NOT NULL,
+            sender_name TEXT NOT NULL, sent_at INTEGER NOT NULL,
+            legacy INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(summary_id, anchor)
+        )
+    """)
+    conn.execute("CREATE INDEX idx_citation_message ON citations(message_row)")
+    conn.execute("""
+        CREATE TABLE favorites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fingerprint TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,
+            category TEXT NOT NULL, tags_json TEXT NOT NULL, note TEXT NOT NULL,
+            source_label TEXT NOT NULL, source_ts INTEGER NOT NULL, group_ids_json TEXT NOT NULL,
+            summary_id INTEGER REFERENCES summaries(id) ON DELETE SET NULL,
+            message_row INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+            session_id INTEGER REFERENCES qa_sessions(id) ON DELETE SET NULL,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        )
+    """)
+    for column in ("summary_id", "message_row", "session_id", "updated_at"):
+        conn.execute(f"CREATE INDEX idx_favorites_{column} ON favorites({column})")
+
+
 MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1_core_tables),
     (2, _migrate_v2_qa_history_tables),
     (3, _migrate_v3_fts5_indexes),
+    (4, _migrate_v4_message_coverage),
+    (5, _migrate_v5_knowledge),
 ]
 
 
@@ -286,13 +351,16 @@ def get_schema_version(conn: sqlite3.Connection) -> int:
     return int(row[0]) if row else 0
 
 
-def run_migrations(conn: sqlite3.Connection) -> int:
+def run_migrations(conn: sqlite3.Connection, tz_name: str = DEFAULT_TIMEZONE) -> int:
     """按 PRAGMA user_version 顺序执行增量无损迁移，返回最新版本号。"""
     current = get_schema_version(conn)
     for version, fn in MIGRATIONS:
         if current < version:
             logger.info("执行 SQLite Schema 迁移: v%d -> v%d", current, version)
             fn(conn)
+            if version == 5:
+                from app.citations import link_existing_quotes
+                link_existing_quotes(conn, tz_name)
             conn.execute(f"PRAGMA user_version = {int(version)}")
             current = version
     return current

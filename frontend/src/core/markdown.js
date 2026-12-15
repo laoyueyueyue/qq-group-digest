@@ -13,7 +13,7 @@ export function inlineFormat(line, isQuote = false) {
   return s;
 }
 
-export function renderMarkdown(md) {
+export function renderMarkdown(md, citationMap = null) {
   const src = String(md || "").replace(/\r\n/g, "\n");
   const codeBlocks = [];
   const withPlaceholders = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
@@ -37,7 +37,17 @@ export function renderMarkdown(md) {
 
   const flushQuote = () => {
     if (!quoteBuf.length) return;
-    const body = quoteBuf.map((q) => `<p>${inlineFormat(q, true)}</p>`).join("");
+    const body = quoteBuf.map((q) => {
+      const ref = citationMap?.get(q.trim());
+      let link = "";
+      if (ref && Number.isSafeInteger(ref.id)) {
+        const label = !ref.message_row ? "查看保留摘录" : ref.legacy ? "查看历史匹配" : "查看原话";
+        link = `<button type="button" class="kb-cite" data-citation="${ref.id}">${label} ↗</button>`;
+      } else if (citationMap && /^[「“"]/.test(q)) {
+        link = '<small class="muted kb-unverified"> · 未核对</small>';
+      }
+      return `<p>${inlineFormat(q, true)}${link}</p>`;
+    }).join("");
     out.push(`<blockquote>${body}</blockquote>`);
     quoteBuf = [];
   };
@@ -141,7 +151,9 @@ export function renderMarkdown(md) {
   return out.join("\n");
 }
 
-export function renderDigestCards(md) {
+export function renderDigestCards(md, citations = []) {
+  const byQuote = new Map(citations.map(c => [c.anchor.replace(/^>\s*/, "").replace(/\t/g, "  ").trim(), c]));
+  const render = (body) => renderMarkdown(body, byQuote);
   const src = String(md || "").replace(/\r\n/g, "\n").trim();
   if (!src) return { html: "", toc: [] };
 
@@ -163,12 +175,13 @@ export function renderDigestCards(md) {
 
   if (sections.length === 1 && !sections[0].title) {
     return {
-      html: `<section class="digest-section"><div class="digest-body">${renderMarkdown(src)}</div></section>`,
+      html: `<section class="digest-section"><div class="digest-body">${render(src)}</div></section>`,
       toc: [],
     };
   }
 
   const classifySection = (title) => {
+    if (/精选群友|观点与预期/.test(title)) return "sec-featured";
     if (/概览|速览|摘要|总览/.test(title)) return "sec-overview";
     if (/干货|深度|讨论|核心|主题|要点/.test(title)) return "sec-insights";
     if (/资源|工具|文件|链接|推荐/.test(title)) return "sec-resources";
@@ -184,13 +197,14 @@ export function renderDigestCards(md) {
     const bodyMd = sec.lines.join("\n").trim();
     if (!sec.title) {
       if (bodyMd) {
-        htmlParts.push(`<section class="digest-section"><div class="digest-body">${renderMarkdown(bodyMd)}</div></section>`);
+        htmlParts.push(`<section class="digest-section"><div class="digest-body">${render(bodyMd)}</div></section>`);
       }
       return;
     }
 
     const secId = `digest-sec-${sIdx}`;
     const secClass = classifySection(sec.title);
+    if (secClass === "sec-featured" && !bodyMd) return;
     toc.push({ id: secId, label: sec.title });
 
     const subParts = [];
@@ -208,12 +222,12 @@ export function renderDigestCards(md) {
     if (subCur.title || subCur.lines.some((x) => x.trim())) subParts.push(subCur);
 
     const hasTopics = subParts.some((p) => p.title);
-    if (hasTopics && secClass === "sec-insights") {
+    if (hasTopics && (secClass === "sec-insights" || secClass === "sec-featured")) {
       const topicCardsHtml = subParts
         .map((tp, tIdx) => {
           const tpMd = tp.lines.join("\n").trim();
           if (!tp.title) {
-            return tpMd ? `<div class="topic-card"><div class="digest-body">${renderMarkdown(tpMd)}</div></div>` : "";
+            return tpMd ? `<div class="topic-card"><div class="digest-body">${render(tpMd)}</div></div>` : "";
           }
           const tpId = `digest-topic-${sIdx}-${tIdx}`;
           const numMatch = tp.title.match(/^(\d+)[\.、\s]+(.+)$/);
@@ -225,26 +239,26 @@ export function renderDigestCards(md) {
           });
 
           return `
-            <div id="${tpId}" class="topic-card" data-section-title="${escapeHtml(sec.title)}" data-topic-title="${escapeHtml(cleanTitle)}">
-              <h3 class="topic-card-title">
+            <details open id="${tpId}" class="topic-card" data-section-title="${escapeHtml(sec.title)}" data-topic-title="${escapeHtml(cleanTitle)}">
+              <summary><h3 class="topic-card-title">
                 <span class="topic-num-badge">${escapeHtml(badge)}</span>
                 <span>${inlineFormat(cleanTitle)}</span>
                 <button type="button" class="inline-ask-btn" data-quick-ask="topic" title="引用此话题向 AI 追问">💬 追问</button>
-              </h3>
-              <div class="digest-body">${renderMarkdown(tpMd)}</div>
-            </div>
+              </h3></summary>
+              <div class="digest-body">${render(tpMd)}</div>
+            </details>
           `;
         })
         .join("\n");
 
       htmlParts.push(`
-        <section id="${secId}" class="digest-section sec-insights" data-section-title="${escapeHtml(sec.title)}">
-          <h2 class="digest-section-title">${inlineFormat(sec.title)}</h2>
+        <details open id="${secId}" class="digest-section ${secClass}" data-section-title="${escapeHtml(sec.title)}">
+          <summary><h2 class="digest-section-title">${inlineFormat(sec.title)}</h2></summary>
           <div class="topics-stack">${topicCardsHtml}</div>
-        </section>
+        </details>
       `);
     } else {
-      let bodyHtml = renderMarkdown(bodyMd);
+      let bodyHtml = render(bodyMd);
       if (secClass === "sec-questions") {
         // 在「❓ 待跟进的好问题」每条列表项末尾自动挂上「💬 追问」快捷按钮
         bodyHtml = bodyHtml.replace(
@@ -252,11 +266,14 @@ export function renderDigestCards(md) {
           '<li><span class="question-item-text">$1</span><button type="button" class="inline-ask-btn" data-quick-ask="question" title="直接引用此问题向 AI 提问">💬 追问</button></li>'
         );
       }
+      const foldable = secClass === "sec-featured" || secClass === "sec-insights";
+      const tag = foldable ? "details" : "section";
+      const heading = `<h2 class="digest-section-title">${inlineFormat(sec.title)}</h2>`;
       htmlParts.push(`
-        <section id="${secId}" class="digest-section ${secClass}" data-section-title="${escapeHtml(sec.title)}">
-          <h2 class="digest-section-title">${inlineFormat(sec.title)}</h2>
+        <${tag} ${foldable ? "open " : ""}id="${secId}" class="digest-section ${secClass}" data-section-title="${escapeHtml(sec.title)}">
+          ${foldable ? `<summary>${heading}</summary>` : heading}
           <div class="digest-body">${bodyHtml}</div>
-        </section>
+        </${tag}>
       `);
     }
   });

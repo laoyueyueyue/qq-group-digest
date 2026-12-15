@@ -6,13 +6,29 @@ import { formatTime } from "@/core/time";
 import { getAvatarStyle, parseSenderList } from "@/core/utils";
 
 const mp = computed(() => store.memberPicker);
+const blockTab = ref(false);
+const primary = ref(new Set());
+const blocked = ref(new Set());
+const selected = computed({
+  get: () => blockTab.value ? blocked.value : primary.value,
+  set: value => {
+    if (blockTab.value) blocked.value = value;
+    else primary.value = value;
+  },
+});
+const listName = computed(() => mp.value.featured ? "精选群友" : blockTab.value ? "黑名单" : "白名单");
+const listField = computed(() => mp.value.featured ? "featured_senders" : "allowed_senders");
+
+function switchFilter(useBlocklist) {
+  blockTab.value = useBlocklist;
+  manualInput.value = "";
+}
 
 const loading = ref(false);
 const syncing = ref(false);
 const saving = ref(false);
 const errorMsg = ref("");
 const members = ref([]);
-const selected = ref(new Set());
 const searchKw = ref("");
 const manualInput = ref("");
 const failedAvatars = ref(new Set());
@@ -20,9 +36,14 @@ const qqRosterSynced = ref(false);
 const qqMemberCount = ref(0);
 const localMemberCount = ref(0);
 
+// 每次切群或重开弹窗都使上一轮异步响应失效。
+let session = 0;
 watch(
-  () => mp.value.open,
-  async (isOpen) => {
+  [() => mp.value.open, () => mp.value.groupId, () => mp.value.mode, () => mp.value.featured],
+  async ([isOpen, groupId]) => {
+    const current = ++session;
+    syncing.value = false;
+    saving.value = false;
     if (!isOpen) return;
     searchKw.value = "";
     manualInput.value = "";
@@ -31,27 +52,32 @@ watch(
     qqRosterSynced.value = false;
     qqMemberCount.value = 0;
     localMemberCount.value = 0;
-    selected.value = new Set(mp.value.initialSelected || []);
+    blockTab.value = !mp.value.featured && !!mp.value.blockTab;
+    primary.value = new Set(mp.value.initialSelected || []);
+    blocked.value = new Set(mp.value.initialBlocked || []);
     loading.value = true;
     try {
-      const res = await api(`/api/groups/${encodeURIComponent(mp.value.groupId)}/members`);
+      const res = await api(`/api/groups/${encodeURIComponent(groupId)}/members${mp.value.featured ? "?limit=2000" : ""}`);
+      if (current !== session) return;
       members.value = res.members || [];
       qqRosterSynced.value = !!res.qq_roster_synced;
       qqMemberCount.value = Number(res.qq_member_count || 0);
       localMemberCount.value = Number(res.local_member_count || members.value.length);
-      if (
-        mp.value.mode === "dashboard" &&
-        (!mp.value.initialSelected || mp.value.initialSelected.length === 0) &&
-        res.allowed_senders
-      ) {
-        selected.value = new Set(res.allowed_senders);
+      if (mp.value.mode === "dashboard") {
+        if (!primary.value.size && !mp.value.initialSelected?.length) {
+          primary.value = new Set(res[listField.value] || []);
+        }
+        if (!blocked.value.size && !mp.value.initialBlocked?.length) {
+          blocked.value = new Set(res.blocked_senders || []);
+        }
       }
     } catch (err) {
-      errorMsg.value = err.message;
+      if (current === session) errorMsg.value = err.message;
     } finally {
-      loading.value = false;
+      if (current === session) loading.value = false;
     }
-  }
+  },
+  { immediate: true }
 );
 
 const nameById = computed(() => {
@@ -77,7 +103,8 @@ const filteredMembers = computed(() => {
 });
 
 async function syncFromQQ(forceRefresh = false) {
-  if (syncing.value) return;
+  if (syncing.value || loading.value) return;
+  const current = session;
   syncing.value = true;
   try {
     const query = forceRefresh ? "?no_cache=true" : "";
@@ -86,6 +113,8 @@ async function syncFromQQ(forceRefresh = false) {
       "POST",
       {}
     );
+    if (current !== session) return;
+    errorMsg.value = "";
     members.value = res.members || [];
     qqRosterSynced.value = !!res.qq_roster_synced;
     qqMemberCount.value = Number(res.qq_member_count || 0);
@@ -95,9 +124,10 @@ async function syncFromQQ(forceRefresh = false) {
       "success"
     );
   } catch (err) {
+    if (current !== session) return;
     showToast(err.message || "同步 QQ 群成员失败", "error");
   } finally {
-    syncing.value = false;
+    if (current === session) syncing.value = false;
   }
 }
 
@@ -107,13 +137,17 @@ function addKeywordDirectly() {
   const next = new Set(selected.value);
   for (const v of vals) next.add(v);
   selected.value = next;
-  showToast(`已将「${vals.join("、")}」加入待保存白名单`, "success");
+  showToast(`已将「${vals.join("、")}」加入待保存的${listName.value}`, "success");
   searchKw.value = "";
+}
+
+function canMatchName(m) {
+  return m.sender_name && (!m.sender_id || !/^[0-9]+$/.test(m.sender_name));
 }
 
 function isChecked(m) {
   if (m.sender_id && selected.value.has(m.sender_id)) return true;
-  if (m.sender_name && selected.value.has(m.sender_name)) return true;
+  if (canMatchName(m) && selected.value.has(m.sender_name)) return true;
   return false;
 }
 
@@ -121,11 +155,11 @@ function toggleMember(m, checked) {
   const next = new Set(selected.value);
   const primary = m.sender_id || m.sender_name;
   if (checked) {
-    if (m.sender_id && next.has(m.sender_name)) next.delete(m.sender_name);
+    if (m.sender_id && canMatchName(m)) next.delete(m.sender_name);
     next.add(primary);
   } else {
     if (m.sender_id) next.delete(m.sender_id);
-    if (m.sender_name) next.delete(m.sender_name);
+    if (canMatchName(m)) next.delete(m.sender_name);
   }
   selected.value = next;
 }
@@ -154,39 +188,41 @@ function close() {
 }
 
 async function confirmSelection() {
-  const list = Array.from(selected.value);
+  const list = Array.from(primary.value);
+  const exclusions = Array.from(blocked.value);
   if (mp.value.mode === "settings") {
-    if (typeof mp.value.onConfirm === "function") mp.value.onConfirm(list);
+    if (typeof mp.value.onConfirm === "function") mp.value.onConfirm(list, exclusions);
     close();
-    showToast(
-      list.length
-        ? `已填入 ${list.length} 位白名单成员，记得点击右上角「保存全部设置」生效`
-        : "已清空成员白名单（接收全员），记得点击右上角「保存全部设置」生效",
-      "info"
-    );
+    showToast(`${mp.value.featured ? "精选群友" : "成员筛选"}已填入，点击「保存全部设置」生效`, "info");
     return;
   }
 
+  const current = session;
   saving.value = true;
   try {
+    const path = mp.value.featured ? "featured-senders" : "allowed-senders";
     const res = await apiJson(
-      `/api/groups/${encodeURIComponent(mp.value.groupId)}/allowed-senders`,
+      `/api/groups/${encodeURIComponent(mp.value.groupId)}/${path}`,
       "PUT",
-      { allowed_senders: list }
+      mp.value.featured ? { featured_senders: list } : { allowed_senders: list, blocked_senders: exclusions }
     );
+    if (current !== session) return loadDashboard();
     const gname = mp.value.groupName;
-    close();
-    showToast(
-      res.allowed_senders.length
-        ? `「${gname}」已启用成员白名单（仅看 ${res.allowed_senders.length} 人，含引用摘要）`
-        : `「${gname}」已恢复接收全员消息`,
-      "success"
-    );
+    store.memberPicker.open = false;
+    const count = res[listField.value].length;
+    if (mp.value.featured) {
+      showToast(count ? `「${gname}」已精选 ${count} 人，点击「精选群友」查看发言和深度报告` : `「${gname}」已清空精选群友`, "success");
+    } else {
+      const countBlocked = res.blocked_senders?.length || 0;
+      const scope = count ? `白名单 ${count} 人` : "不限白名单";
+      showToast(`「${gname}」成员筛选已生效 · ${scope} · 屏蔽 ${countBlocked} 人`, "success");
+    }
     await loadDashboard();
   } catch (err) {
-    showToast(`保存成员白名单失败: ${err.message}`, "error");
+    if (current !== session) return;
+    showToast(`保存${listName.value}失败: ${err.message}`, "error");
   } finally {
-    saving.value = false;
+    if (current === session) saving.value = false;
   }
 }
 
@@ -200,19 +236,35 @@ function onAvatarError(qq) {
 <template>
   <div v-if="mp.open" class="modal">
     <div class="modal-backdrop" @click="close"></div>
-    <div class="modal-dialog modal-dialog-mp">
+    <div class="modal-dialog modal-dialog-mp" :class="{ 'blocking-mode': blockTab }">
       <div class="modal-header">
-        <h3>👤 成员白名单 · {{ mp.groupName }}</h3>
+        <h3>{{ mp.featured ? "⭐ 精选群友" : "👤 成员筛选" }} · {{ mp.groupName }}</h3>
         <button type="button" class="btn btn-ghost btn-sm" @click="close">✕ 关闭</button>
       </div>
-      <div class="mp-hint">
-        🛡️ 勾选后，该群在<strong>统计、原消息预览、AI 总结、问答与导出</strong>中仅保留所选成员的消息；当白名单成员<strong>引用回复</strong>其他人时，会自动保留被回复的原文摘要。列表默认展示本地已有发言记录的群友，如需查找未发过言的群友，可直接手动输入 QQ 号添加，或点击「同步 QQ 完整群成员」。
+      <div v-if="mp.featured" class="mp-hint featured-hint">
+        可选多人。保存后，点击群卡片上的「精选群友」查看<strong>个人历史发言和深度报告</strong>。当他们在总结时段内表达观点，日报会单列<strong>观点、预期和群友讨论</strong>。精选不会屏蔽其他人，成员筛选仍限制日报范围，已屏蔽的发言不会进入个人分析。为避免同名，优先选择 QQ 号。
       </div>
+      <template v-else>
+        <div class="mp-filter-tabs">
+          <button type="button" :aria-pressed="blockTab" @click="switchFilter(true)">
+            黑名单 · 屏蔽 {{ blocked.size }} 人
+          </button>
+          <button type="button" :aria-pressed="!blockTab" @click="switchFilter(false)">
+            白名单 · {{ primary.size ? `仅看 ${primary.size} 人` : "不限" }}
+          </button>
+        </div>
+        <div class="mp-hint" v-if="blockTab">
+          勾选后，<strong>原消息和新总结</strong>会排除这些人的发言和引用摘要。仅本群生效，取消勾选并保存即可恢复查看保留的消息。
+        </div>
+        <div class="mp-hint" v-else>
+          只看勾选成员，留空则不限制。保留他们回复其他人的引用摘要，<strong>黑名单始终优先</strong>。
+        </div>
+      </template>
       <div class="mp-toolbar">
         <input
           v-model="searchKw"
           type="text"
-          placeholder="🔍 搜索群名片 / QQ 昵称 / QQ 号..."
+          placeholder="搜索名片、昵称或 QQ 号"
           style="flex: 1; min-width: 170px;"
         />
         <div class="mp-manual-add">
@@ -239,7 +291,9 @@ function onAvatarError(qq) {
                 : "🔄 同步 QQ 完整群成员"
           }}
         </button>
-        <button type="button" class="btn btn-ghost btn-sm" @click="clearAll">清空（接收全员）</button>
+        <button type="button" class="btn btn-ghost btn-sm" @click="clearAll">
+          {{ mp.featured ? "清空精选" : blockTab ? "清空黑名单" : "清空白名单" }}
+        </button>
       </div>
 
       <div v-if="selectedList.length" class="mp-selected-chips">
@@ -273,7 +327,7 @@ function onAvatarError(qq) {
                 class="btn btn-primary btn-sm"
                 @click="addKeywordDirectly"
               >
-                ➕ 将「{{ searchKw.trim() }}」直接加入白名单
+                ➕ 将「{{ searchKw.trim() }}」直接加入{{ listName }}
               </button>
               <button
                 v-if="!qqRosterSynced"
@@ -335,6 +389,8 @@ function onAvatarError(qq) {
           <div class="mp-member-info">
             <div class="mp-member-name">
               <span>{{ m.sender_name }}</span>
+              <span v-if="!blockTab && (blocked.has(m.sender_id) || (canMatchName(m) && blocked.has(m.sender_name)))"
+                class="blocked-count">已屏蔽</span>
               <span v-if="m.role === 'owner'" class="mp-role-tag owner">群主</span>
               <span v-else-if="m.role === 'admin'" class="mp-role-tag admin">管理员</span>
             </div>
@@ -366,19 +422,18 @@ function onAvatarError(qq) {
       </div>
 
       <div class="mp-footer">
-        <span class="muted small">
-          {{
-            selectedList.length
-              ? `已选 ${selectedList.length} 位白名单成员（其余人将自动屏蔽，引用摘要保留）`
-              : "当前未选任何人（将接收群内所有人的消息）"
-          }}
+        <span v-if="mp.featured" class="muted small">
+          已精选 {{ selectedList.length }} 人 · 不改变消息范围
+        </span>
+        <span v-else class="muted small">
+          同时保存两份名单 · 黑名单优先
         </span>
         <div class="reader-actions">
           <button type="button" class="btn btn-ghost btn-sm" @click="close">取消</button>
           <button
             type="button"
             class="btn btn-primary btn-sm"
-            :disabled="saving"
+            :disabled="saving || syncing || loading"
             @click="confirmSelection"
           >
             {{ mp.mode === "dashboard" ? "💾 保存并立即生效" : "✅ 确认填入设置" }}

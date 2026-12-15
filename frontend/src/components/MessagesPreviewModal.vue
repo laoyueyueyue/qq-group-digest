@@ -105,6 +105,7 @@ async function onPullGap(gf) {
         :loading="modal.loading"
         :sender-whitelist-active="modal.senderWhitelistActive"
         :allowed-senders="modal.allowedSenders"
+        :blocked-count="modal.blockedCount"
         :include-all="modal.includeAll"
         :onebot-connected="onebotConnected"
         @update:include-all="onIncludeAllChange"

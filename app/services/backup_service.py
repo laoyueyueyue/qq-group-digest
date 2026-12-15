@@ -112,7 +112,7 @@ class BackupService:
                     allowed = grp.normalized_allowed_senders() if grp else []
                     export_msgs = (
                         self.db.get_messages(gid, 0, int(time.time()) + 86400, allowed_senders=allowed)
-                        if allowed
+                        if allowed or (grp and grp.blocked_senders)
                         else msgs
                     )
                     wl_note = (

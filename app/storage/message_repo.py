@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from app.storage.connection import SQLiteConnectionManager
 from app.storage.migrations import build_fts_or_query
 from app.tz import DEFAULT_TIMEZONE, now_in_tz
 
 
+_PENDING = "NOT EXISTS (SELECT 1 FROM processed_messages p WHERE p.message_row = messages.id)"
+
+
 class MessageRepository:
     """原始群聊消息存储与检索仓库（支持成员白名单过滤、跨成员引用补齐、单次聚合统计与 FTS5 跨群检索）。"""
 
-    def __init__(self, conn_mgr: SQLiteConnectionManager):
+    def __init__(self, conn_mgr: SQLiteConnectionManager, blocked_by_group: Callable[[], Dict[str, List[str]]] = dict):
+        # 每次读取最新的群设置，保存后立即生效。采集、成员名册与原始备份保持完整。
+        self.blocked_by_group = blocked_by_group
         self.conn_mgr = conn_mgr
 
     @staticmethod
@@ -22,18 +27,34 @@ class MessageRepository:
             return "", []
         prefix = f"{alias}." if alias else ""
         placeholders = ",".join(["?"] * len(clean))
-        return f"({prefix}sender_id IN ({placeholders}) OR {prefix}sender_name IN ({placeholders}))", clean + clean
+        # QQ 号只匹配账号。无账号的导入记录仍支持按纯数字昵称筛选。
+        return (
+            f"({prefix}sender_id IN ({placeholders}) OR "
+            f"({prefix}sender_name IN ({placeholders}) AND "
+            f"({prefix}sender_id = '' OR {prefix}sender_name GLOB '*[^0-9]*')))",
+            clean + clean,
+        )
 
-    @staticmethod
+    def _visible_senders(self, group_id: str, allowed_senders: Optional[List[str]]) -> Tuple[str, List[Any]]:
+        allowed, params = self._sender_filter_clause(allowed_senders)
+        blocked, excluded = self._sender_filter_clause(self.blocked_by_group().get(str(group_id)))
+        if not blocked:
+            return allowed, params
+        return (allowed + " AND " if allowed else "") + "NOT " + blocked, params + excluded
+
     def _enrich_reply_previews(
-        conn: sqlite3.Connection, items: List[Dict[str, Any]], group_id: Optional[str] = None
+        self, conn: sqlite3.Connection, items: List[Dict[str, Any]], group_id: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """为缺少 reply_preview 但有 reply_to_id 的消息补齐被引用摘要（支持单群与跨群结果）。"""
+        blocked = self.blocked_by_group()
         missing_by_group: Dict[str, List[str]] = {}
         seen_pairs: set[Tuple[str, str]] = set()
         for item in items:
             rid = str(item.get("reply_to_id") or "").strip()
             gid = str(group_id or item.get("group_id") or "").strip()
+            if gid in blocked:
+                # 旧缓存可能含有已屏蔽的原文。仅从可核实、未屏蔽的父消息重建引用。
+                item["reply_preview"] = None
             if rid and gid and not item.get("reply_preview") and (gid, rid) not in seen_pairs:
                 seen_pairs.add((gid, rid))
                 missing_by_group.setdefault(gid, []).append(rid)
@@ -43,12 +64,14 @@ class MessageRepository:
 
         ref_map: Dict[Tuple[str, str], str] = {}
         for gid, missing_ids in missing_by_group.items():
+            hidden, params = self._sender_filter_clause(blocked.get(gid))
+            visible = f" AND NOT {hidden}" if hidden else ""
             for i in range(0, len(missing_ids), 200):
                 batch = missing_ids[i : i + 200]
                 placeholders = ",".join(["?"] * len(batch))
                 rows = conn.execute(
-                    f"SELECT message_id, sender_name, content FROM messages WHERE group_id = ? AND message_id IN ({placeholders})",
-                    [gid] + batch,
+                    f"SELECT message_id, sender_name, content FROM messages WHERE group_id = ? AND message_id IN ({placeholders}){visible}",
+                    [gid] + batch + params,
                 ).fetchall()
                 for r in rows:
                     snippet = str(r["content"] or "").replace("\n", " ")[:80]
@@ -172,6 +195,16 @@ class MessageRepository:
             ).fetchone()
             return dict(row) if row else None
 
+    def has_stored_messages(self, group_id, start_ts, end_ts, source_id=None) -> bool:
+        """区分原文已过期和被成员规则全部过滤，不返回原文。"""
+        sql = "SELECT 1 FROM messages WHERE group_id=? AND timestamp BETWEEN ? AND ?"
+        params = [group_id, start_ts, end_ts]
+        if source_id is not None:
+            sql += " AND id IN (SELECT message_row FROM summary_sources WHERE summary_id=?)"
+            params.append(source_id)
+        with self.conn_mgr.read() as conn:
+            return conn.execute(sql + " LIMIT 1", params).fetchone() is not None
+
     def get_messages(
         self,
         group_id: str,
@@ -179,15 +212,25 @@ class MessageRepository:
         end_ts: int,
         limit: Optional[int] = None,
         allowed_senders: Optional[List[str]] = None,
+        *,
+        pending_only: bool = False,
+        include_progress: bool = False,
+        source_summary_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         clauses = ["group_id = ?", "timestamp >= ?", "timestamp <= ?"]
         params: List[Any] = [str(group_id), int(start_ts), int(end_ts)]
-        sender_sql, sender_params = self._sender_filter_clause(allowed_senders)
+        if pending_only:
+            clauses.append(_PENDING)
+        if source_summary_id is not None:
+            clauses.append("id IN (SELECT message_row FROM summary_sources WHERE summary_id = ?)")
+            params.append(source_summary_id)
+        sender_sql, sender_params = self._visible_senders(group_id, allowed_senders)
         if sender_sql:
             clauses.append(sender_sql)
             params.extend(sender_params)
 
-        sql = f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY timestamp ASC, id ASC"
+        fields = f"*, {_PENDING} AS is_pending" if include_progress else "*"
+        sql = f"SELECT {fields} FROM messages WHERE {' AND '.join(clauses)} ORDER BY timestamp ASC, id ASC"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit))
@@ -195,6 +238,28 @@ class MessageRepository:
             rows = conn.execute(sql, params).fetchall()
             items = [dict(r) for r in rows]
             return self._enrich_reply_previews(conn, items, group_id=str(group_id))
+
+    def context(self, row_id: int, group_id: str, allowed_senders, radius: int):
+        """同群按 (时间, 行号) 双向取邻近消息，避免相同时间戳错位。"""
+        clause, senders = self._visible_senders(group_id, allowed_senders)
+        where = "group_id=?" + (" AND " + clause if clause else "")
+        with self.conn_mgr.read() as conn:
+            target = conn.execute(
+                f"SELECT * FROM messages WHERE {where} AND id=?", [group_id, *senders, row_id]
+            ).fetchone()
+            if not target:
+                return None
+
+            def side(op, direction):
+                rows = conn.execute(
+                    f"""SELECT * FROM messages WHERE {where} AND (timestamp,id) {op} (?,?)
+                        ORDER BY timestamp {direction}, id {direction} LIMIT ?""",
+                    [group_id, *senders, target["timestamp"], row_id, radius],
+                )
+                return [dict(r) for r in rows]
+
+            items = side("<", "DESC")[::-1] + [dict(target)] + side(">", "ASC")
+            return self._enrich_reply_previews(conn, items, group_id)
 
     def get_recent_messages(
         self,
@@ -204,7 +269,7 @@ class MessageRepository:
     ) -> List[Dict[str, Any]]:
         clauses = ["group_id = ?"]
         params: List[Any] = [str(group_id)]
-        sender_sql, sender_params = self._sender_filter_clause(allowed_senders)
+        sender_sql, sender_params = self._visible_senders(group_id, allowed_senders)
         if sender_sql:
             clauses.append(sender_sql)
             params.extend(sender_params)
@@ -214,6 +279,40 @@ class MessageRepository:
             rows = conn.execute(sql, params).fetchall()
             items = [dict(r) for r in reversed(rows)]
             return self._enrich_reply_previews(conn, items, group_id=str(group_id))
+
+    def get_member_history(
+        self, group_id: str, sender: str, *, start_ts: Optional[int], end_ts: Optional[int],
+        keyword: str, limit: int, offset: int, source_id: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        # 先按人筛选再分页。纯数字按 QQ 号匹配，避免混入把别人 QQ 号当昵称的账号。
+        identity, sender_params = self._sender_filter_clause([sender])
+        params: List[Any] = [group_id, *sender_params]
+        clauses = ["group_id = ?", identity]
+        visible, excluded = self._visible_senders(group_id, None)
+        if visible:
+            clauses.append(visible)
+            params.extend(excluded)
+        if source_id is not None:
+            clauses.append("id IN (SELECT message_row FROM summary_sources WHERE summary_id = ?)")
+            params.append(source_id)
+        if start_ts is not None:
+            clauses.append("timestamp >= ?")
+            params.append(start_ts)
+        if end_ts is not None:
+            clauses.append("timestamp <= ?")
+            params.append(end_ts)
+        if keyword:
+            clauses.append("instr(lower(content), lower(?)) > 0")
+            params.append(keyword)
+        where = " AND ".join(clauses)
+        with self.conn_mgr.read() as conn:
+            total = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {where}", params).fetchone()[0]
+            rows = conn.execute(
+                f"SELECT * FROM messages WHERE {where} ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+            items = [dict(row) for row in reversed(rows)]
+            return self._enrich_reply_previews(conn, items, group_id=group_id), total
 
     @staticmethod
     def _build_keyword_match_clause(keywords: List[str], alias: str = "m") -> Tuple[str, List[Any]]:
@@ -305,6 +404,15 @@ class MessageRepository:
                     params.extend(sender_params)
             clauses.extend(wl_clauses)
 
+        # 临时查看全员只放宽白名单，跨群时同一账号在其他群仍正常显示。
+        for gid, senders in self.blocked_by_group().items():
+            if clean_gids and gid not in clean_gids:
+                continue
+            hidden, excluded = self._sender_filter_clause(senders, alias="m")
+            if hidden:
+                clauses.append(f"(m.group_id != ? OR NOT {hidden})")
+                params.extend([gid, *excluded])
+
         kw_sql, kw_params = self._build_keyword_match_clause(keywords, alias="m")
         if kw_sql:
             clauses.append(kw_sql)
@@ -354,18 +462,17 @@ class MessageRepository:
         """单次聚合 SQL 统计群聊全部指标，替代旧版每群 6 条独立 SQL 的 N+1 查询。"""
         now = now_in_tz(tz_name)
         today_start = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        sender_sql, sender_params = self._sender_filter_clause(allowed_senders)
-        wl_active = bool(sender_sql)
+        sender_sql, sender_params = self._visible_senders(group_id, allowed_senders)
 
         with self.conn_mgr.read() as conn:
-            if wl_active:
+            if sender_sql:
                 msg_row = conn.execute(
                     f"""
                     SELECT
                         COUNT(*) AS total_unfiltered,
                         COALESCE(SUM(CASE WHEN {sender_sql} THEN 1 ELSE 0 END), 0) AS total_filtered,
                         COALESCE(SUM(CASE WHEN timestamp >= ? AND {sender_sql} THEN 1 ELSE 0 END), 0) AS today_cnt,
-                        COALESCE(SUM(CASE WHEN timestamp > ? AND {sender_sql} THEN 1 ELSE 0 END), 0) AS unread_cnt,
+                        COALESCE(SUM(CASE WHEN timestamp <= ? AND {sender_sql} AND {_PENDING} THEN 1 ELSE 0 END), 0) AS unread_cnt,
                         COALESCE(MAX(CASE WHEN {sender_sql} THEN timestamp ELSE 0 END), 0) AS last_msg_ts
                     FROM messages
                     WHERE group_id = ?
@@ -373,24 +480,24 @@ class MessageRepository:
                     sender_params
                     + [today_start]
                     + sender_params
-                    + [int(cursor_ts)]
+                    + [int(now.timestamp())]
                     + sender_params
                     + sender_params
                     + [str(group_id)],
                 ).fetchone()
             else:
                 msg_row = conn.execute(
-                    """
+                    f"""
                     SELECT
                         COUNT(*) AS total_unfiltered,
                         COUNT(*) AS total_filtered,
                         COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0) AS today_cnt,
-                        COALESCE(SUM(CASE WHEN timestamp > ? THEN 1 ELSE 0 END), 0) AS unread_cnt,
+                        COALESCE(SUM(CASE WHEN timestamp <= ? AND {_PENDING} THEN 1 ELSE 0 END), 0) AS unread_cnt,
                         COALESCE(MAX(timestamp), 0) AS last_msg_ts
                     FROM messages
                     WHERE group_id = ?
                     """,
-                    (today_start, int(cursor_ts), str(group_id)),
+                    (today_start, int(now.timestamp()), str(group_id)),
                 ).fetchone()
 
             arc_cnt_row = conn.execute(
@@ -415,25 +522,41 @@ class MessageRepository:
             "total_messages_7d": total_filtered,
             "total_messages_retained": total_filtered,
             "total_messages_unfiltered": total_unfiltered,
-            "sender_whitelist_active": wl_active,
+            "sender_whitelist_active": bool(allowed_senders),
             "today_messages": int(msg_row["today_cnt"] or 0),
             "pending_messages": int(msg_row["unread_cnt"] or 0),
             "last_message_ts": int(msg_row["last_msg_ts"] or 0),
             "last_summary_ts": int(cursor_ts),
+            "latest_summary_created_at": int(latest_arc["created_at"]) if latest_arc else 0,
             "archive_count": int(arc_cnt_row["cnt"] or 0) if arc_cnt_row else 0,
             "latest_summary_id": int(latest_arc["id"]) if latest_arc else None,
             "latest_summary_date": str(latest_arc["summary_date"]) if latest_arc else "",
             "latest_summary_mode": str(latest_arc["range_mode"]) if latest_arc else "",
         }
 
+    def selected_names(self, group_id: str, senders: List[str]) -> Dict[str, str]:
+        """只查询选中账号最近的群名片，不受成员列表分页限制。"""
+        if not senders:
+            return {}
+        values = ",".join("(?)" for _ in senders)
+        with self.conn_mgr.read() as conn:
+            rows = conn.execute(
+                f"""WITH selected(sid) AS (VALUES {values})
+                    SELECT sid, (SELECT sender_name FROM messages
+                        WHERE group_id=? AND sender_id=sid ORDER BY timestamp DESC, id DESC LIMIT 1)
+                    FROM selected""",
+                [*senders, str(group_id)],
+            )
+            return {sid: name for sid, name in rows if name}
+
     def get_group_members(self, group_id: str, limit: int = 300) -> List[Dict[str, Any]]:
         with self.conn_mgr.read() as conn:
             rows = conn.execute(
                 """
-                SELECT sender_id, sender_name, COUNT(*) AS msg_count, MAX(timestamp) AS last_ts
+                SELECT sender_id, sender_name, COUNT(*) AS msg_count, MAX(timestamp) AS last_ts, MAX(id) AS last_id
                 FROM messages
                 WHERE group_id = ?
-                GROUP BY sender_id, sender_name
+                GROUP BY sender_id, sender_name ORDER BY last_ts, last_id
                 """,
                 (str(group_id),),
             ).fetchall()

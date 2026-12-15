@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from app.config import DB_PATH
 from app.storage.connection import SQLiteConnectionManager
 from app.storage.cursor_repo import CursorRepository
+from app.storage.knowledge_repo import KnowledgeRepository
 from app.storage.message_repo import MessageRepository
 from app.storage.migrations import get_schema_version, run_migrations
 from app.storage.qa_repo import QASessionRepository
@@ -20,13 +21,18 @@ class Database:
     内部由 5 个独立领域 Repository 与版本化 Schema 迁移组成，对外保持向后兼容接口。
     """
 
-    def __init__(self, db_path: Path = DB_PATH):
+    def __init__(
+        self, db_path: Path = DB_PATH, *,
+        tz_name: str = DEFAULT_TIMEZONE,
+        blocked_by_group: Callable[[], Dict[str, List[str]]] = dict,
+    ):
         self.db_path = Path(db_path)
         self.conn_mgr = SQLiteConnectionManager(self.db_path)
         with self.conn_mgr.write() as conn:
-            self.schema_version = run_migrations(conn)
+            self.schema_version = run_migrations(conn, tz_name)
 
-        self.messages = MessageRepository(self.conn_mgr)
+        self.knowledge = KnowledgeRepository(self.conn_mgr)
+        self.messages = MessageRepository(self.conn_mgr, blocked_by_group)
         self.summaries = SummaryRepository(self.conn_mgr)
         self.cursors = CursorRepository(self.conn_mgr)
         self.tokens = TokenUsageRepository(self.conn_mgr)
@@ -162,7 +168,31 @@ class Database:
         return self.cursors.get_last_summary_ts(group_id)
 
     def update_last_summary_ts(self, group_id: str, end_ts: int) -> None:
-        self.cursors.update_last_summary_ts(group_id, end_ts)
+        """兼容旧调用方显式设置进度。正常总结通过 record_coverage 精确记录。"""
+        with self.conn_mgr.write() as conn:
+            self.cursors.update_last_summary_ts(group_id, end_ts)
+            conn.execute(
+                "INSERT OR IGNORE INTO processed_messages SELECT id FROM messages WHERE group_id=? AND timestamp<=?",
+                (str(group_id), int(end_ts)),
+            )
+
+    def record_coverage(
+        self, summary_id: int, group_id: str, messages: List[Dict[str, Any]], update_cursor: bool
+    ) -> None:
+        """只消费本次快照，推理期间新入库的消息留给下次。已过期的行不再建关联。"""
+        with self.conn_mgr.write() as conn:
+            conn.execute("UPDATE summaries SET exact_sources=1 WHERE id=?", (summary_id,))
+            conn.execute("DELETE FROM summary_sources WHERE summary_id=?", (summary_id,))
+            conn.executemany(
+                "INSERT INTO summary_sources SELECT ?, id FROM messages WHERE id=? AND group_id=?",
+                ((summary_id, m["id"], group_id) for m in messages),
+            )
+            if update_cursor:
+                conn.execute(
+                    "INSERT OR IGNORE INTO processed_messages SELECT message_row FROM summary_sources WHERE summary_id=?",
+                    (summary_id,),
+                )
+                self.cursors.update_last_summary_ts(group_id, int(messages[-1]["timestamp"]))
 
     # ---------- 总结归档索引 ----------
 

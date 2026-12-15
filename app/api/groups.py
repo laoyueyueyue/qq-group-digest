@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from datetime import date
 from typing import List, Optional
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.api.deps import get_container
 from app.container import AppContainer
+from app.services.member_reports import generate_report, list_reports, report_directory
 
 router = APIRouter(prefix="/api", tags=["groups"])
 
@@ -20,6 +24,18 @@ class ImportTextRequest(BaseModel):
 
 class AllowedSendersUpdateRequest(BaseModel):
     allowed_senders: List[str] = []
+    blocked_senders: Optional[List[str]] = None
+
+
+class FeaturedSendersUpdateRequest(BaseModel):
+    featured_senders: List[str]
+
+
+class MemberReportRequest(BaseModel):
+    sender: str
+    start_date: date
+    end_date: date
+    discussion: bool = True
 
 
 class GroupReorderRequest(BaseModel):
@@ -79,11 +95,100 @@ async def update_group_allowed_senders(
     req: AllowedSendersUpdateRequest,
     container: AppContainer = Depends(get_container),
 ):
-    """快捷更新单个群聊的成员白名单并立即生效。"""
-    res = container.group_service.update_allowed_senders(group_id, req.allowed_senders)
+    """同时保存白名单和黑名单。旧客户端省略黑名单时保留原设置。"""
+    res = container.group_service.update_allowed_senders(group_id, req.allowed_senders, req.blocked_senders)
     if res is None:
         raise HTTPException(status_code=404, detail="未在白名单群聊中找到该群")
     return res
+
+
+@router.put("/groups/{group_id}/featured-senders")
+async def update_group_featured_senders(
+    group_id: str,
+    req: FeaturedSendersUpdateRequest,
+    container: AppContainer = Depends(get_container),
+):
+    res = container.group_service.update_featured_senders(group_id, req.featured_senders)
+    if res is None:
+        raise HTTPException(status_code=404, detail="未在白名单群聊中找到该群")
+    return res
+
+
+@router.get("/groups/{group_id}/featured-history")
+async def get_featured_history(
+    group_id: str,
+    sender: str,
+    summary_id: Optional[int] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    keyword: str = "",
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        res = container.group_service.featured_history(
+            group_id, sender, summary_id=summary_id, start_date=start_date, end_date=end_date,
+            keyword=keyword, limit=limit, offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="请检查日期格式及起止顺序") from exc
+    if res is None:
+        raise HTTPException(status_code=404, detail="该群中找不到对应的精选群友或日报")
+    return res
+
+
+def _require_featured(container, group_id: str, sender: str):
+    group = container.config_manager.config.get_group(group_id)
+    if not group or group.group_id != group_id or sender not in group.featured_senders:
+        raise HTTPException(status_code=404, detail="请先将该成员添加为本群的精选群友")
+    return group
+
+
+@router.post("/groups/{group_id}/member-reports")
+async def start_member_report(
+    group_id: str, req: MemberReportRequest, background_tasks: BackgroundTasks,
+    container: AppContainer = Depends(get_container),
+):
+    group = _require_featured(container, group_id, req.sender)
+    if req.sender in group.blocked_senders:
+        raise HTTPException(status_code=400, detail="该成员已在本群黑名单中，请先解除屏蔽")
+    if req.start_date > req.end_date:
+        raise HTTPException(status_code=400, detail="结束日期不能早于开始日期")
+    fields = req.model_dump(mode="json")
+    tasks = container.task_manager
+    running = tasks.find_running("member_report", group_id)
+    if running:
+        if all(running[k] == v for k, v in fields.items()):
+            return {"task_id": running["task_id"]}
+        raise HTTPException(status_code=409, detail="本群正在生成另一份个人报告，请等完成后再试")
+    task_id = tasks.create_task(kind="member_report", group_id=group_id, group_name=group.name,
+                                initial_fields=fields)
+    background_tasks.add_task(generate_report, container, task_id)
+    return {"task_id": task_id}
+
+
+@router.get("/groups/{group_id}/member-reports")
+def member_report_list(group_id: str, sender: str, container: AppContainer = Depends(get_container)):
+    _require_featured(container, group_id, sender)
+    items = list_reports(report_directory(container, group_id, sender))
+    running = container.task_manager.find_running("member_report", group_id)
+    return {"items": items, "running": running if running and running["sender"] == sender else None}
+
+
+@router.get("/groups/{group_id}/member-reports/{report_id}")
+def member_report_detail(
+    group_id: str, sender: str, report_id: UUID, download: bool = False,
+    container: AppContainer = Depends(get_container),
+):
+    _require_featured(container, group_id, sender)
+    path = report_directory(container, group_id, sender) / f"{report_id.hex}.md"
+    if not path.is_file() or path.is_symlink():
+        raise HTTPException(status_code=404, detail="未找到这份个人报告")
+    if download:
+        return FileResponse(path, media_type="text/markdown", filename=f"深度报告-{report_id.hex[:8]}.md")
+    text = path.read_text(encoding="utf-8")
+    return {"content": text.partition("\n---\n")[2].strip()}
 
 
 @router.post("/import/text")

@@ -7,6 +7,7 @@ from app.api import (
     backup,
     dashboard,
     groups,
+    knowledge,
     media,
     meta,
     onebot,
@@ -27,6 +28,7 @@ def register_routers(app: FastAPI) -> None:
     app.include_router(summaries.router)
     app.include_router(archives.router)
     app.include_router(groups.router)
+    app.include_router(knowledge.router)
     app.include_router(onebot.router)
     app.include_router(backup.router)
     app.include_router(media.router)

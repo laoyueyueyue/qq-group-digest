@@ -8,6 +8,7 @@ from typing import Optional
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from app import __version__
 from app.api import register_routers
 from app.container import AppContainer
 from app.paths import AppPaths
@@ -48,7 +49,7 @@ def create_app(
             await container.onebot_hub.stop_forward_client()
             container.db.close()
 
-    app = FastAPI(title="QQ 群聊智能总结助手", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="QQ 群聊智能总结助手", version=__version__, lifespan=lifespan)
     app.state.container = container
 
     container.paths.static_dir.mkdir(parents=True, exist_ok=True)

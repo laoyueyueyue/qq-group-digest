@@ -386,7 +386,7 @@ def test_cross_group_fts5_search_and_archive_qa_count_badge(api_env, tmp_path: P
 
 def test_sync_group_members_from_onebot_merges_silent_members(api_env, monkeypatch):
     client, container = api_env
-    gid = "980927602"
+    gid = "90001"
     container.config_manager.save(
         AppConfig(whitelist_groups=[WhitelistGroup(group_id=gid, name="测试群", enabled=True)])
     )
@@ -398,17 +398,17 @@ def test_sync_group_members_from_onebot_merges_silent_members(api_env, monkeypat
     assert r_unconn.status_code == 400
     assert "尚未连接" in r_unconn.json()["detail"]
 
-    # 2) 模拟 OneBot 已连接并返回包含未发言成员 3575521470 的完整群名册
+    # 2) 模拟 OneBot 已连接并返回包含未发言成员 1002 的完整群名册
     monkeypatch.setattr(type(container.onebot_hub.transport), "is_connected", property(lambda self: True))
 
     async def fake_call_action(action, params, timeout=15.0):
         assert action == "get_group_member_list"
-        assert params["group_id"] == 980927602
+        assert params["group_id"] == 90001
         return {
             "status": "ok",
             "data": [
                 {"user_id": 1001, "card": "老发言人-群名片", "nickname": "老王", "role": "admin", "last_sent_time": now - 60},
-                {"user_id": 3575521470, "card": "潜水大佬", "nickname": "阿杰", "role": "member", "last_sent_time": 0},
+                {"user_id": 1002, "card": "潜水大佬", "nickname": "阿杰", "role": "member", "last_sent_time": 0},
             ],
         }
 
@@ -421,7 +421,7 @@ def test_sync_group_members_from_onebot_merges_silent_members(api_env, monkeypat
     assert sdata["qq_roster_synced"] is True
     assert sdata["qq_member_count"] == 2
     ids = [m["sender_id"] for m in sdata["members"]]
-    assert ids == ["1001", "3575521470"]  # 本地发过言的排在前面，潜水成员也能搜到
+    assert ids == ["1001", "1002"]  # 本地发过言的排在前面，潜水成员也能搜到
     silent = sdata["members"][1]
     assert silent["sender_name"] == "潜水大佬"
     assert silent["nickname"] == "阿杰"

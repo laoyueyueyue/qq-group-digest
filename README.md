@@ -4,7 +4,7 @@
 
 > **English Overview** | [中文详细文档](#中文文档)
 >
-> **QQ Group Digest (v2.0)** is a local-first, privacy-focused assistant for high-volume QQ group chats — built with **FastAPI**, **SQLite WAL + FTS5**, **APScheduler**, **OneBot v11**, and a **Vue 3 + Vite offline SPA** (zero external CDN, zero Node.js required at daily runtime).
+> **QQ Group Digest (v2.1.0)** is a local-first, privacy-focused assistant for high-volume QQ group chats — built with **FastAPI**, **SQLite WAL + FTS5**, **APScheduler**, **OneBot v11**, and a **Vue 3 + Vite offline SPA** (zero external CDN, zero Node.js required at daily runtime).
 >
 > - **Zero-Token Collection**: Silently archives whitelisted group messages into local SQLite (WAL + FTS5 trigram full-text index) with zero LLM consumption during ingestion; supports paginated offline catch-up (up to 5,000 messages), timeline gap backfill, per-group sender whitelists (with on-demand QQ member roster sync), and manual `.txt` imports.
 > - **Read-Only Account Safety**: Enforces strict read-only protection by default so no automated messages are ever sent back to QQ groups.
@@ -25,6 +25,60 @@
 
 ---
 
+## v2.1.0 原话溯源与知识收藏
+
+### 从日报核对原话
+
+- 日报中的「查看原话」会定位并高亮发言，显示同群前后各最多 5 条消息。默认遵循当前成员筛选，可临时查看全员。点击「引用追问」只打开提问草稿，发送后才调用模型。
+- 在单段总结和分段提炼、合并时，助手会要求模型为有依据的关键观点附上逐字引文。程序在本地核对原文，带署名的引文还会核对昵称和业务时区的分钟时间。只有唯一匹配的引文才提供定位入口。转述、重复且无法区分的发言、格式不符的引文不会强行关联。逐字匹配可以核实出处，不代表自动验证了观点是否正确。
+- 默认引文格式为 `> 「连续的原话片段」 —— 昵称 (HH:MM)`。未署名的引文仅在有准确入选记录且至少 8 字、唯一匹配时关联。修改过的提示词仍会保留，本版增加了引文格式要求，旧版分段缓存会按新提示词重新计算。
+- 新版启动后，数据库结构自动升级至 v5。现有日报会利用本地仍保留的原文尝试匹配。缺少入选明细的旧日报要求引文、姓名、时间全部吻合，入口标为「查看历史匹配」。已经清理且没有记录的原文无法还原。
+- 原始消息过期后，日报只保留已引用的摘录、署名和时间，不额外保留周边聊天。重做全天日报会更新引用。要长期保留某条完整发言，可在清理前点击「收藏完整消息」。
+
+### 使用知识收藏
+
+| 来源 | 收藏入口 |
+| --- | --- |
+| 聊天消息 | 原消息预览、日报聊天原文或跨群搜索结果旁的「收藏」 |
+| 日报 | 划词后点「收藏片段」，也可在顶部「收藏整篇」 |
+| 引用 | 打开「查看原话」，选择「收藏摘录」或「收藏完整消息」 |
+| 多轮问答 | 「收藏提问」保存单个问题，「收藏本轮」保存问题与回答，省略模型思考过程。置顶仍只影响会话排序 |
+
+在左侧「知识收藏」按来源、分类、标签筛选，搜索标题、内容、来源和备注。可编辑标题、分类、标签及备注，回看仍然存在的来源，或基于收藏重新追问。支持单条导出和按当前筛选条件导出所有匹配项为带 YAML 标签的 Markdown。
+
+收藏独立保存。更新或删除原日报、清理聊天、删除会话都不会删除已保存的收藏。重复收藏相同来源的相同内容不会覆盖备注。删除收藏不会删除来源。下方的本地私密快照包含收藏和引用关系，控制台的聊天 ZIP 不包含知识收藏库。
+
+## v2.0.2 数据可靠性更新
+
+- **增量按实际消息计算。** 统计、预检和总结都只选当前成员筛选范围内、已入库且尚未处理的消息。补抓旧消息、同秒到达的消息、模型运行期间新增的消息都会留给下一次增量。全天、自定义等范围总结只标记实际选中的行。放宽成员筛选后，新纳入成员尚未处理的消息也会进入增量。
+- **首次增量覆盖本地仍保留的消息，可能跨天。** 定时增量也使用这个规则。手动总结前可在控制台核对待总结数量。删除归档不会重置已处理进度，重做可指定日期范围。清理过期原文会同步清理对应的处理记录与原文关联。
+- **升级经过 v4 时会初始化处理进度。** 旧版没有逐条处理记录。迁移时，消息时间不晚于旧游标且入库时间不晚于上次更新游标时间的记录视作已处理。旧版曾跳过的消息或当时被白名单过滤的消息无法全部推断，必要时可按日期重新总结。新归档默认按实际入选的消息回看原文，旧归档保留时间段查询。
+- **归档分开保存。** 全天日报优先使用 `YYYY-MM-DD.md`，其他总结使用日期、生成时间、模式及必要的序号。重做日报会保留原记录 ID 和问答关联。旧文件共用、缺失或正文不匹配时，下载会从数据库生成 Markdown。检查和修复工具见下文。
+- **成员筛选。** 控制台显示名片或昵称，悬停可核对 QQ 号。选择成员优先保存账号，改名后仍匹配。纯昵称筛选仍按文字匹配。有 QQ 号时，数字昵称不会冒充同号账号。完整名册只在手动同步时获取，缓存随进程退出而清空。未发言成员的选择会保留，重启后没有名片时先显示 QQ 号。
+
+### 归档检查、私密快照和恢复
+
+控制台的 ZIP 用于导出 Markdown 和可选的聊天文本，聊天文本遵循成员筛选。恢复问答和增量进度请使用下面的本地快照。快照包含**所有仍保留的原始消息（含筛选范围外的成员）、总结、问答、群配置、提示词、时区和保留天数**。快照未加密，不复制模型密钥和 OneBot 凭证。恢复时会从数据库重建 Markdown，外部手工编辑的笔记请另外保留原文件。
+
+在项目根目录下使用 PowerShell。快照支持 v2.0.1 的 SQLite v3 数据库，可在升级启动前执行。下面的快照和恢复路径均为示例，每次使用新目录。
+
+```powershell
+# 创建项目之外的私密快照，检查 SQLite 完整性并写入 SHA-256 校验值
+.\.venv\Scripts\python.exe -m app.maintenance backup "$HOME\qq-private-01"
+
+# 只读检查归档，发现异常时列出记录 ID 并返回退出码 1
+.\.venv\Scripts\python.exe -m app.maintenance check
+
+# 仅在需要时执行。先关闭助手，再为异常记录另建文件并更新索引，保留原文件
+.\.venv\Scripts\python.exe -m app.maintenance repair
+
+# 验证快照并恢复到不存在的目录，随后检查恢复结果
+.\.venv\Scripts\python.exe -m app.maintenance restore "$HOME\qq-private-01" "$HOME\qq-restored-01"
+.\.venv\Scripts\python.exe -m app.maintenance --root "$HOME\qq-restored-01" check
+```
+
+恢复会创建 `data/` 和 `archives/`，并按目标目录写入完整归档路径。要作为独立实例运行，可把同版本的程序文件复制到这个恢复目录，保留恢复出的数据和归档目录，关闭原实例后双击新目录的 `start.bat`。协议与模型连接使用默认配置，默认只读，定时总结关闭。
+
 ## 核心架构与工作流
 
 ```text
@@ -33,7 +87,7 @@
         ▼  OneBot v11 反向 WebSocket (ws://127.0.0.1:8000/onebot/v11/ws)
 [本地 Python 后端 (FastAPI + SQLite WAL/FTS5 + APScheduler + 统一 TaskManager)]
    ├── 白名单静默采集（0 实时 Token，解析引用回复 / 分享卡片链接 / 群文件 / QQ 表情）
-   ├── 成员白名单过滤（支持按需只读同步 QQ 完整群名册，自动保留被引用原话摘要）
+   ├── 按群设置成员白名单和黑名单（可按需同步 QQ 群名册）
    ├── 离线分页补抓与断层回补（最高 5000 条，温和节流防风控，自动去重）
    ├── 规则预清洗 + 独立时区自然日/自然周切分（默认 Asia/Shanghai，跨时区出差不乱套）
    ├── 双模型 Map-Reduce 引擎（Map 快模型 + Reduce 旗舰模型 + 磁盘断点缓存 + SSE 断流自动重试）
@@ -54,6 +108,15 @@
    - **按群成员白名单 + 完整群名册按需同步**：可只看群内核心大佬发言（自动保留其引用回复的原话上下文）；弹窗支持按需调用 OneBot 只读接口 `get_group_member_list` 同步群成员，也能搜不到时一键直接加入 QQ 号。
    - **零风控手动导入（方案 B）**：不想挂任何协议插件时，可直接上传 QQ 导出的 `.txt` 或粘贴聊天记录，同样享受全套清洗、分段总结和归档。
 3. **高质量长对话总结（双模型 Map-Reduce + 断点缓存 + 断流容错）**
+   - **成员筛选** 在群卡片点「成员筛选 → 黑名单」，搜索群名片、昵称或 QQ 号，勾选后点「保存并立即生效」。可切换到「白名单」只看部分成员，留空则不限制。两份名单同时保存。优先选 QQ 号，按昵称添加会匹配同名记录。
+   - 黑名单只在当前群生效，优先于白名单和精选。原消息、归档原文、发言统计、搜索和新生成的总结或个人报告会过滤这些发言。临时放宽白名单也不会显示黑名单成员的消息。启用黑名单后，只显示能在本地确认来源且未屏蔽的引用摘要。
+   - 原消息仍按设置的天数保留。取消勾选并保存后，可重新查看尚未过期的记录。已有日报、个人报告和收藏保持原样。
+   - **⭐ 精选群友** 支持每个群选多人。想保留全群讨论时，留空「成员白名单」，在控制台群卡片点「精选群友」并保存。优先选 QQ 号以跟踪改名，缺少 QQ 号的导入记录可按昵称匹配，同名发言会一起显示。
+   - 点击群卡片的「精选群友（人数）」，按昵称或 QQ 号搜索并切换成员，点「管理精选」增删成员。历史发言默认最新在下，往上滚动加载更早消息，可切换顺序或回到最新。支持关键词、今天、昨天、近 3 天、近 7 天、本周和自定义日期。日报的「查看本篇发言」默认限定本篇时段，点「全部历史」查看本地保留的全部记录。查询原文不调用模型。
+   - 阅读日报时，点击「精选群友 · 观点与预期」「核心干货与深度讨论」标题或下方各话题标题即可折叠和展开。目录跳转会展开对应内容，已有日报无需重新生成。
+   - 新生成的日报会在有实质内容时单列「精选群友 · 观点与预期」，整理本人依据、明确的预期和群友的回应与分歧，随 Markdown 一起归档。两份成员名单共同决定总结范围。单独查看精选群友的历史不会修改白名单或增量进度。
+   - **个人深度报告** 在群卡片点「精选群友」，选择一人并切到「深度报告」，指定起止日期（按工作时区，包含首尾两天），再点「生成深度报告」。也可以从历史发言切换过去，沿用已选日期。分析使用本地尚存的本人发言，不受历史页的关键词、分页或成员白名单影响。「包含直接回复」只补充所选日期内双方直接引用的消息，其他人仍受成员白名单限制。
+   - 生成时调用已配置的模型，可停止或关闭窗口稍后回看。报告单独保存在 `archives/精选群友/`，可在同一成员的「深度报告」中回看和下载。不会推进群聊增量进度或覆盖已有日报。网页 ZIP 备份包含这些 Markdown 文件，只备份 SQLite 则不包含个人报告。
    - 支持 **双模型路由**（Map 分段提炼用快模型省 80%+ 旗舰额度，Reduce 终稿合并用主模型）；支持按群配置风格预设（自动 / 投研财经 / 技术实战 / 大佬语录 / 综合）；
    - 每段提炼结果落盘缓存（`data/chunk_cache/`），支持任务中途安全取消并保留缓存；内置重复总结防呆提醒；
    - 传输层针对 Magpie / WorkBuddy 等上游偶发 `ECONNRESET` 断流进行了 SSE 错误包识别与中途断流自动重试加固。
@@ -121,12 +184,13 @@
 ```text
 ├── app/
 │   ├── main.py              # ASGI 启动入口（委托给 factory.create_app）
+│   ├── maintenance.py       # 归档检查、无覆盖修复、快照与恢复
 │   ├── factory.py           # FastAPI 应用工厂、生命周期与路由注册
 │   ├── container.py         # 依赖注入容器（集中装配配置/存储/服务/协议端）
 │   ├── paths.py             # 统一运行时路径管理（支持测试全隔离）
 │   ├── api/                 # 按业务域拆分的 REST / SSE 路由（dashboard/groups/summaries/archives/qa/search/settings/onebot/backup/media/meta/pages）
 │   ├── services/            # 领域服务（TaskManager、QaService、SearchService、GroupService、BackupService、AvatarService）
-│   ├── storage/             # SQLite WAL 连接池、版本化迁移（v1→v3 + FTS5）与 5 个独立 Repository
+│   ├── storage/             # SQLite WAL 连接池、版本化迁移（v1→v5 + FTS5）与独立 Repository
 │   ├── llm/                 # 纯 HTTP/SSE 传输层（断流自动重试）、分段缓存、Map-Reduce 管线与门面客户端
 │   ├── onebot/              # OneBot v11 传输与只读护栏、分页补抓引擎、私聊指令路由、完整群成员同步
 │   ├── parsers/             # QQ 表情映射、OneBot 消息段解析与导出 TXT 解析
@@ -140,7 +204,7 @@
 │   ├── tz.py                # 独立时区工具（默认 Asia/Shanghai）
 │   └── sample_data.py       # 内置模拟群聊数据生成器
 ├── frontend/                # Vue 3 + Vite 离线 SPA 前端源码（开发修改处）
-│   ├── src/views/           # 6 大视图（控制台 / 历史归档 / 历史提问库 / 跨群检索与问答 / 导入 / 系统设置）
+│   ├── src/views/           # 7 大视图（控制台 / 历史归档 / 知识收藏 / 历史提问库 / 跨群检索与问答 / 导入 / 系统设置）
 │   ├── src/components/      # 复用组件（ChatTimeline、QaThreadPanel、QuoteAskDrawer、MemberPickerModal 等）
 │   └── src/core/            # API 封装、状态管理、Markdown 渲染与时区工具
 ├── static/dist/             # Vite 预编译离线静态产物（日常 start.bat 直接托管，无需 Node）
@@ -168,6 +232,9 @@ npm.cmd install
 
 # 本地热更新开发（自动代理 /api 到 127.0.0.1:8000）
 npm.cmd run dev
+
+# 用 Node.js 22 串行运行前端组件测试
+node --test --test-concurrency=1 tests/*.test.js
 
 # 打包输出到 static/dist/（供 start.bat 离线直接加载）
 npm.cmd run build

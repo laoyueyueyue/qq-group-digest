@@ -58,15 +58,40 @@ def is_pure_noise(msg: Dict[str, Any]) -> bool:
 _is_pure_noise = is_pure_noise
 
 
-def _format_single_line(msg: Dict[str, Any], tz_name: Optional[str] = DEFAULT_TIMEZONE) -> str:
+def _featured_labels(messages: List[Dict[str, Any]], senders: List[str]) -> Dict[int, str]:
+    """仅给本次总结中本人发出的有效消息编号。按账号合并改名记录，避免向模型传入 QQ 号。"""
+    selected = set(senders)
+    numbers: Dict[Tuple[str, str], int] = {}
+    labels = {}
+    for index, msg in enumerate(messages):
+        sid = str(msg.get("sender_id") or "")
+        name = str(msg.get("sender_name") or "")
+        if (sid or name) not in selected and (name.isdigit() or name not in selected):
+            continue
+        if SHORT_CHATTER_RE.fullmatch(str(msg["content"]).strip()):
+            continue
+        identity = ("id", sid) if sid else ("name", name)
+        number = numbers.setdefault(identity, len(numbers) + 1)
+        labels[index] = f"精选{number}"
+    return labels
+
+
+def _format_single_line(
+    msg: Dict[str, Any], tz_name: Optional[str] = DEFAULT_TIMEZONE,
+    featured: str = "", reply_to_featured: str = "",
+) -> str:
     ts = int(msg.get("timestamp") or 0)
-    t_str = fmt_ts(ts, "%H:%M", tz_name) if ts > 0 else "--:--"
+    time_format = "%m-%d %H:%M" if featured or reply_to_featured else "%H:%M"
+    t_str = fmt_ts(ts, time_format, tz_name) if ts > 0 else "--:--"
     sender = str(msg.get("sender_name") or "群友").strip()[:20]
     content = str(msg.get("content") or "").strip()
     # 压缩过多换行，保留可读性
     content = re.sub(r"\n{3,}", "\n\n", content)
 
-    prefix = f"[{t_str}] {sender}"
+    marker = f"【{featured}】" if featured else ""
+    prefix = f"[{t_str}] {marker}{sender}"
+    if reply_to_featured:
+        prefix += f"【回应{reply_to_featured}】"
     reply_preview = msg.get("reply_preview")
     if reply_preview:
         prefix += f" (回复「{reply_preview}」)"
@@ -89,6 +114,7 @@ def _format_single_line(msg: Dict[str, Any], tz_name: Optional[str] = DEFAULT_TI
 def clean_messages(
     messages: List[Dict[str, Any]],
     tz_name: Optional[str] = DEFAULT_TIMEZONE,
+    featured_senders: Optional[List[str]] = None,
 ) -> Tuple[List[CleanedLine], Dict[str, int]]:
     """
     预清洗群聊消息：
@@ -112,6 +138,17 @@ def clean_messages(
             continue
         filtered.append(m)
 
+    labels = _featured_labels(filtered, featured_senders) if featured_senders else {}
+    stats["featured_messages"] = len(labels)
+    featured_ids = {
+        filtered[i]["message_id"]: label for i, label in labels.items() if filtered[i].get("message_id")
+    }
+    replies = {
+        i: featured_ids[m["reply_to_id"]]
+        for i, m in enumerate(filtered) if m.get("reply_to_id") in featured_ids
+    } if featured_ids else {}
+    # 不把本人的观点或直接回复折叠到其他人的复读摘要里。
+    protected = labels.keys() | replies.keys()
     cleaned: List[CleanedLine] = []
     i = 0
     n = len(filtered)
@@ -125,7 +162,7 @@ def clean_messages(
         same_senders = [str(cur.get("sender_name") or "群友")]
         is_short_chatter = bool(SHORT_CHATTER_RE.match(cur_text))
 
-        while j < n:
+        while j < n and i not in protected and j not in protected:
             nxt = filtered[j]
             nxt_text = str(nxt.get("content") or "").strip()
             dt = int(nxt.get("timestamp") or 0) - int(filtered[j - 1].get("timestamp") or 0)
@@ -154,7 +191,7 @@ def clean_messages(
             cleaned.append(
                 CleanedLine(
                     timestamp=int(cur.get("timestamp") or 0),
-                    text=_format_single_line(cur, tz_name=tz_name),
+                    text=_format_single_line(cur, tz_name, labels.get(i, ""), replies.get(i, "")),
                     raw_count=1,
                 )
             )

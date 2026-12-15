@@ -6,6 +6,7 @@ import { getTimezoneBadgeLabel } from "@/core/time";
 const navItems = [
   { key: "dashboard", label: "📊 控制台 & 总结" },
   { key: "archives", label: "📚 日报归档阅读" },
+  { key: "favorites", label: "⭐ 知识收藏" },
   { key: "qa_history", label: "🗂️ 历史提问库" },
   { key: "qa", label: "🔍 跨群搜索 & 问答" },
   { key: "import", label: "📋 零风控手动导入" },

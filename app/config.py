@@ -4,10 +4,11 @@ import json
 import os
 import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.prompts.defaults import (
     DEFAULT_MAP_PROMPT,
@@ -38,6 +39,19 @@ class WhitelistGroup(BaseModel):
         default_factory=list,
         description="发言人白名单（填 QQ 号或昵称；留空表示接收全员，非空时在统计/预览/总结/问答中仅保留名单成员，并保留其引用回复摘要）",
     )
+    blocked_senders: List[str] = Field(
+        default_factory=list,
+        description="群内黑名单，按 QQ 号或昵称排除原消息和总结输入，优先于白名单和精选",
+    )
+    featured_senders: List[str] = Field(
+        default_factory=list,
+        description="精选群友的 QQ 号或昵称，用于个人历史与日报观点提炼，不改变成员白名单",
+    )
+
+    @field_validator("featured_senders", "blocked_senders")
+    @classmethod
+    def normalize_sender_list(cls, values: List[str]) -> List[str]:
+        return list(dict.fromkeys(v.strip() for v in values if v.strip()))
 
     def normalized_allowed_senders(self) -> List[str]:
         seen = set()
@@ -135,6 +149,9 @@ class AppConfig(BaseModel):
         g = self.get_group(group_id)
         return bool(g and g.enabled)
 
+    def blocked_by_group(self) -> Dict[str, List[str]]:
+        return {g.group_id: g.blocked_senders for g in self.whitelist_groups if g.blocked_senders}
+
     def get_allowed_senders(self, group_id: str) -> List[str]:
         g = self.get_group(group_id)
         return g.normalized_allowed_senders() if g else []
@@ -209,6 +226,12 @@ class ConfigManager:
             self._write_atomic(serialized)
             self._config = new_config
             return self._config
+
+    @contextmanager
+    def editing(self):
+        """在同一把锁内读取、修改和保存配置快照，防止多群更新互相覆盖。"""
+        with self._lock:
+            yield self._config
 
     def update_partial(self, patch: Dict[str, Any]) -> AppConfig:
         """按区块/字段局部合并并校验配置，避免覆盖未被编辑的运行时状态（如网盘备份时间戳）。"""

@@ -98,6 +98,8 @@ async function loadSettings() {
       enabled: g.enabled !== false,
       auto_summary: g.auto_summary !== false,
       senders_text: (g.allowed_senders || []).join(", "),
+      blocked_text: (g.blocked_senders || []).join(", "),
+      featured_text: (g.featured_senders || []).join(", "),
     }));
     form.summary_prompt = cfg.summary_prompt || "";
   } catch (err) {
@@ -116,6 +118,8 @@ function addGroupRow() {
     enabled: true,
     auto_summary: true,
     senders_text: "",
+    blocked_text: "",
+    featured_text: "",
   });
 }
 
@@ -123,19 +127,24 @@ function removeGroupRow(idx) {
   form.whitelist_groups.splice(idx, 1);
 }
 
-function openPickerForRow(row) {
+function openPickerForRow(row, featured = false, blockTab = false) {
   const gid = row.group_id.trim();
   if (!gid) {
     showToast("请先填写 QQ 群号再勾选成员", "error");
     return;
   }
+  const field = featured ? "featured_text" : "senders_text";
   openMemberPicker({
     mode: "settings",
+    featured,
     groupId: gid,
     groupName: row.name.trim() || `群${gid}`,
-    initialSelected: parseSenderList(row.senders_text),
-    onConfirm: (list) => {
-      row.senders_text = list.join(", ");
+    initialSelected: parseSenderList(row[field]),
+    initialBlocked: parseSenderList(row.blocked_text),
+    blockTab,
+    onConfirm: (list, blocked) => {
+      row[field] = list.join(", ");
+      if (!featured) row.blocked_text = blocked.join(", ");
     },
   });
 }
@@ -206,6 +215,8 @@ async function saveConfig() {
         enabled: Boolean(r.enabled),
         auto_summary: Boolean(r.auto_summary),
         allowed_senders: parseSenderList(r.senders_text),
+        blocked_senders: parseSenderList(r.blocked_text),
+        featured_senders: parseSenderList(r.featured_text),
       });
     }
 
@@ -491,10 +502,30 @@ onMounted(() => {
               v-model="row.senders_text"
               type="text"
               class="wl-senders"
-              placeholder="留空 = 接收全员；填 QQ 号或昵称（逗号隔开），屏蔽其他人但保留被引用摘要"
+              placeholder="留空不限发言人，填写后只看指定成员。黑名单优先"
             />
             <button type="button" class="btn btn-secondary btn-sm" @click="openPickerForRow(row)">
               👥 从群成员勾选
+            </button>
+          </div>
+          <div class="wl-row-senders">
+            <span class="wl-senders-label">🚫 成员黑名单：</span>
+            <input v-model="row.blocked_text" type="text" class="wl-senders"
+              placeholder="填 QQ 号或昵称（逗号隔开），原消息和新总结排除这些人" />
+            <button type="button" class="btn btn-secondary btn-sm" @click="openPickerForRow(row, false, true)">
+              🚫 选择屏蔽成员
+            </button>
+          </div>
+          <div class="wl-row-senders">
+            <span class="wl-senders-label">⭐ 精选群友：</span>
+            <input
+              v-model="row.featured_text"
+              type="text"
+              class="wl-senders"
+              placeholder="填 QQ 号或昵称（逗号隔开），单独看历史与观点，不屏蔽其他人"
+            />
+            <button type="button" class="btn btn-secondary btn-sm" @click="openPickerForRow(row, true)">
+              ⭐ 选择精选群友
             </button>
           </div>
         </div>

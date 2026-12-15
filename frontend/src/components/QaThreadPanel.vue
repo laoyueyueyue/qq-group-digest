@@ -1,4 +1,5 @@
 <script setup>
+import { collect } from "@/core/knowledge";
 import { computed, nextTick, ref, watch } from "vue";
 import { api, apiJson, streamSsePost } from "@/core/api";
 import { renderMarkdown } from "@/core/markdown";
@@ -87,7 +88,10 @@ function scrollToBottom() {
   });
 }
 
+let request = 0;
 function initFromDraft(d) {
+  request++;
+  loading.value = false;
   session.value = null;
   messages.value = [];
   titleInput.value = "";
@@ -102,10 +106,12 @@ function initFromDraft(d) {
 }
 
 async function loadSession(id) {
+  const current = ++request;
   if (!id) return;
   loading.value = true;
   try {
     const data = await api(`/api/qa/sessions/${id}`);
+    if (current !== request) return;
     session.value = data;
     messages.value = data.messages || [];
     titleInput.value = data.title || "";
@@ -116,9 +122,10 @@ async function loadSession(id) {
     pendingTurnQuote.value = "";
     scrollToBottom();
   } catch (err) {
+    if (current !== request) return;
     showToast(`加载问答记录失败: ${err.message}`, "error");
   } finally {
-    loading.value = false;
+    if (current === request) loading.value = false;
   }
 }
 
@@ -163,7 +170,7 @@ async function togglePin() {
     });
     session.value = { ...session.value, ...updated };
     notifyQaChanged();
-    showToast(updated.pinned ? "已收藏置顶该条问答" : "已取消收藏", "info");
+    showToast(updated.pinned ? "已置顶该条问答" : "已取消置顶", "info");
   } catch (err) {
     showToast(`操作失败: ${err.message}`, "error");
   }
@@ -189,6 +196,17 @@ async function onRefreshModels() {
   refreshingModels.value = true;
   await refreshAvailableModels(false);
   refreshingModels.value = false;
+}
+
+function collectTurn(answer) {
+  const qid = answer.context_refs?.question_id;
+  const question = [...messages.value].reverse().find(m =>
+    m.role === "user" && m.id < answer.id && (!qid || qid === m.id)
+  );
+  const preview = question
+    ? `提问\n\n${question.content}\n\n回答\n\n${answer.content}`
+    : answer.content;
+  collect("qa", answer.id, question?.content || session.value?.title, preview);
 }
 
 async function copyAnswer(text) {
@@ -325,10 +343,10 @@ defineExpose({
             v-if="session"
             type="button"
             class="btn btn-ghost btn-sm"
-            :title="session.pinned ? '取消收藏' : '收藏置顶'"
+            :title="session.pinned ? '取消置顶' : '置顶会话'"
             @click="togglePin"
           >
-            {{ session.pinned ? "⭐ 已收藏" : "☆ 收藏" }}
+            {{ session.pinned ? "⭐ 已置顶" : "☆ 置顶" }}
           </button>
           <button
             v-if="activeSummaryId"
@@ -431,6 +449,7 @@ defineExpose({
             <div style="white-space: pre-wrap;">{{ m.content }}</div>
             <div class="qa-turn-meta">
               <span>🙋 提问</span>
+              <button class="kb-link" type="button" @click="collect('qa', m.id, m.content, m.content)">☆ 收藏提问</button>
               <span>{{ formatTime(m.created_at, store.activeTimeZone) }}</span>
             </div>
           </div>
@@ -438,7 +457,8 @@ defineExpose({
           <div v-else class="qa-turn-assistant">
             <div class="qa-turn-assistant-head">
               <span>🤖 <strong>{{ m.model || "AI" }}</strong></span>
-              <div style="display: flex; align-items: center; gap: 8px;">
+              <div class="kb-line">
+                <button class="kb-link" type="button" @click="collectTurn(m)">☆ 收藏本轮</button>
                 <span v-if="m.total_tokens">⚡ {{ m.total_tokens.toLocaleString() }} Token</span>
                 <span v-if="m.context_refs?.matched_messages">
                   💬 参考 {{ m.context_refs.matched_messages }} 条群消息

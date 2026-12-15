@@ -207,8 +207,17 @@
   border-left: 5px solid var(--primary);
 }
 .digest-section.sec-overview .digest-section-title { color: #1e3a8a; border-bottom-color: #dbeafe; }
+.digest-section.sec-featured {
+  background: linear-gradient(135deg, #fffbeb, #fff 85%);
+  border-color: #fde68a;
+  border-left: 5px solid #e9a113;
+}
+.sec-featured .digest-section-title { color: #854d0e; border-color: #fde68a; }
+.sec-featured .topic-card { border-color: #f5e8c6; box-shadow: none; padding: 16px 20px; }
+.sec-featured .topic-num-badge { background: #fef3c7; color: #92400e; }
+.reader-hero-card .archive-members { margin-top: 12px; }
 .digest-section.sec-insights { background: transparent; border: none; box-shadow: none; padding: 0; }
-.digest-section.sec-insights > .digest-section-title {
+.digest-section.sec-insights > summary > .digest-section-title {
   border-bottom: none;
   padding: 4px 4px 10px;
   margin-bottom: 6px;
@@ -216,6 +225,27 @@
 }
 
 .topics-stack { display: flex; flex-direction: column; gap: 16px; }
+.digest-article details { scroll-margin-top: 18px; }
+.digest-article summary { cursor: pointer; list-style: none; border-radius: 6px; }
+.digest-article summary::-webkit-details-marker { display: none; }
+.digest-article summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 4px; }
+.digest-article summary > :is(h2, h3)::after {
+  content: "收起  ⌃";
+  color: var(--muted);
+  flex: none;
+  line-height: 1.6;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: pre;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+.digest-article summary > h2::after { margin-left: auto; }
+.digest-article summary:hover > :is(h2, h3)::after { color: var(--primary); background: #eff6ff; }
+.digest-article details:not([open]) > summary > :is(h2, h3)::after { content: "展开  ⌄"; }
+.digest-article details:not([open]) > summary > :is(h2, h3) { margin: 0; padding-bottom: 0; border-bottom: 0; }
+.digest-article details.topic-card:not([open]) { padding-block: 13px; }
+.digest-article details.sec-featured:not([open]) { padding-block: 14px; }
 .topic-card {
   background: var(--surface);
   border: 1px solid #e2e8f0;

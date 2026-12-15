@@ -1,6 +1,8 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { collect, showCitation } from "@/core/knowledge";
 import ChatTimeline from "@/components/ChatTimeline.vue";
+import FeaturedHistoryModal from "@/components/FeaturedHistoryModal.vue";
 import { api } from "@/core/api";
 import { renderDigestCards } from "@/core/markdown";
 import {
@@ -42,8 +44,27 @@ const selectionPop = ref({
 });
 
 const groups = computed(() => store.dashboard?.groups || []);
+const archiveGroup = computed(() => groups.value.find((g) => g.group_id === currentArchive.value?.group_id));
+const historySender = ref("");
 const onebotConnected = computed(() => Boolean(store.dashboard?.onebot?.connected));
-const renderedDigest = computed(() => renderDigestCards(currentArchive.value?.content || ""));
+const renderedDigest = computed(() =>
+  renderDigestCards(currentArchive.value?.content || "", currentArchive.value?.citations || [])
+);
+let openRequest = 0;
+let sourceRequest = 0;
+
+function saveSummary(excerpt = "") {
+  const rec = currentArchive.value;
+  if (!rec) return;
+  if (excerpt.length > 50000) {
+    showToast("选中的内容超过 5 万字，请缩小范围或收藏整篇", "info");
+    return;
+  }
+  const title = excerpt ? excerpt.split("\n")[0] : rec.group_name + " · " + rec.summary_date;
+  collect("summary", rec.id, title, excerpt || rec.content, { excerpt, summary_revision: rec.revision });
+  hideSelectionPop();
+  window.getSelection()?.removeAllRanges?.();
+}
 
 async function loadArchives(selectId = null) {
   try {
@@ -74,25 +95,32 @@ async function loadLinkedQaSessions(summaryId) {
   }
   try {
     const res = await api(`/api/qa/sessions?summary_id=${summaryId}&limit=50`);
+    if (currentArchive.value?.id !== summaryId) return;
     linkedQaSessions.value = res.items || [];
     // 同步左侧归档卡片上的追问计数
     const hit = archives.value.find((a) => a.id === summaryId);
     if (hit) hit.qa_count = linkedQaSessions.value.length;
   } catch (_) {
-    linkedQaSessions.value = [];
+    if (currentArchive.value?.id === summaryId) linkedQaSessions.value = [];
   }
 }
 
 async function openArchive(id) {
+  const request = ++openRequest;
   try {
     hideSelectionPop();
     const rec = await api(`/api/archives/${id}`);
+    if (request !== openRequest) return;
+    sourceRequest++;
+    linkedQaSessions.value = [];
+    hideSelectionPop();
     currentArchive.value = rec;
     sourceData.value = null;
     sourceIncludeAll.value = false;
     readerMode.value = "summary";
     await loadLinkedQaSessions(rec.id);
   } catch (err) {
+    if (request !== openRequest) return;
     showToast(`打开归档失败: ${err.message}`, "error");
   }
 }
@@ -110,17 +138,20 @@ async function ensureSourceLoaded(forceReload = false) {
   if (!forceReload && sourceData.value && sourceData.value.summary_id === currentArchive.value.id) {
     return;
   }
+  const request = ++sourceRequest;
   sourceLoading.value = true;
   try {
     const data = await api(
       `/api/archives/${currentArchive.value.id}/messages?include_all=${sourceIncludeAll.value ? "true" : "false"}`
     );
+    if (request !== sourceRequest) return;
     sourceData.value = data;
     sourceIncludeAll.value = Boolean(data.include_all);
   } catch (err) {
+    if (request !== sourceRequest) return;
     showToast(`加载原文失败: ${err.message}`, "error");
   } finally {
-    sourceLoading.value = false;
+    if (request === sourceRequest) sourceLoading.value = false;
   }
 }
 
@@ -172,8 +203,15 @@ function onArticleMouseUp() {
     hideSelectionPop();
     return;
   }
-  const text = sel.toString().trim();
-  if (text.length < 4) {
+  if (!articleEl.value.contains(sel.focusNode) || !articleEl.value.contains(sel.anchorNode)) {
+    hideSelectionPop();
+    return;
+  }
+  const fragment = sel.getRangeAt(0).cloneContents();
+  fragment.querySelectorAll("button,.kb-unverified").forEach(el => el.remove());
+  fragment.querySelectorAll("p,li,h1,h2,h3,h4,br,tr").forEach(el => el.after("\n"));
+  const text = fragment.textContent.replace(/\n{3,}/g, "\n\n").trim();
+  if (text.length < 2) {
     hideSelectionPop();
     return;
   }
@@ -187,13 +225,14 @@ function onArticleMouseUp() {
     hideSelectionPop();
     return;
   }
-  const cx = Math.min(window.innerWidth - 130, Math.max(130, rect.left + rect.width / 2));
+  const pad = Math.min(175, window.innerWidth / 2);
+  const cx = Math.min(window.innerWidth - pad, Math.max(pad, rect.left + rect.width / 2));
   const cy = Math.max(60, rect.top - 10);
   selectionPop.value = {
     visible: true,
     x: cx,
     y: cy,
-    text: text.slice(0, 1200),
+    text,
     sectionTitle: detectSectionFromNode(anchorNode),
   };
 }
@@ -206,7 +245,7 @@ function openQuoteDrawerWith(quotedText, quoteSection = "", initialQuestion = ""
     summaryId: currentArchive.value.id,
     summaryTitle: `${currentArchive.value.group_name} · ${currentArchive.value.summary_date}`,
     groupIds: [currentArchive.value.group_id],
-    quotedText,
+    quotedText: quotedText.length > 4000 ? quotedText.slice(0, 4000) + "…（仅引用前 4000 字）" : quotedText,
     quoteSection,
     sourceType: "summary_quote",
     contextMode: "hybrid",
@@ -215,6 +254,13 @@ function openQuoteDrawerWith(quotedText, quoteSection = "", initialQuestion = ""
 }
 
 function onArticleClick(e) {
+  const cite = e.target?.closest?.("[data-citation]");
+  if (cite) {
+    const rec = currentArchive.value;
+    const ref = rec.citations?.find(c => c.id === Number(cite.dataset.citation));
+    if (ref) showCitation(rec, ref);
+    return;
+  }
   const btn = e.target?.closest?.("[data-quick-ask]");
   if (!btn) return;
   e.preventDefault();
@@ -244,7 +290,12 @@ async function onCopySelectedText() {
 }
 
 function scrollToSection(id) {
-  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const target = document.getElementById(id);
+  if (!target) return;
+  for (let node = target; node && node !== articleEl.value; node = node.parentElement) {
+    if (node.tagName === "DETAILS") node.open = true;
+  }
+  target.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 async function onCopyMd() {
@@ -313,7 +364,7 @@ onBeforeUnmount(() => {
       <div>
         <h1>每日总结归档</h1>
         <p class="muted">
-          总结永久保存在本地 <code>archives/</code> 目录；<strong>划词选中任意段落</strong>或点击「💬 追问」即可直接选模型向 AI 深度提问并留存记录。
+          总结永久保存在本地 <code>archives/</code> 目录；<strong>划词选中任意段落</strong>可收藏或追问。点击「查看原话」核对引用及前后消息。
         </p>
       </div>
       <div class="header-actions">
@@ -436,6 +487,7 @@ onBeforeUnmount(() => {
               >
                 {{ fontLarge ? "Aa 标准字号" : "Aa 放大字号" }}
               </button>
+              <button type="button" class="btn btn-ghost btn-sm" @click="saveSummary()">☆ 收藏整篇</button>
               <button type="button" class="btn btn-ghost btn-sm" @click="onCopyMd">📋 复制</button>
               <a
                 class="btn btn-ghost btn-sm"
@@ -502,6 +554,18 @@ onBeforeUnmount(() => {
               {{ item.label }}
             </a>
           </div>
+          <button v-if="archiveGroup?.featured_members?.length" type="button"
+            class="tool-link-btn tool-featured-active archive-members"
+            @click="historySender = archiveGroup.featured_members[0].identifier">
+            ⭐ 精选群友 ({{ archiveGroup.featured_members.length }}) · 查看本篇发言
+          </button>
+          <FeaturedHistoryModal
+            v-if="historySender && archiveGroup"
+            :group="archiveGroup"
+            :sender="historySender"
+            :archive="currentArchive"
+            @close="historySender = ''"
+          />
         </div>
 
         <!-- 本篇总结关联的历史提问记录（打开总结自动显示！） -->
@@ -564,6 +628,7 @@ onBeforeUnmount(() => {
           :expected-count="sourceData?.expected_count || currentArchive.message_count"
           :sender-whitelist-active="Boolean(sourceData?.sender_whitelist_active)"
           :allowed-senders="sourceData?.allowed_senders || []"
+          :blocked-count="sourceData?.blocked_count || 0"
           :include-all="sourceIncludeAll"
           :onebot-connected="onebotConnected"
           :font-large="fontLarge"
@@ -586,6 +651,7 @@ onBeforeUnmount(() => {
       >
         💬 引用向 AI 提问
       </button>
+      <button type="button" class="sel-pop-btn" @click="saveSummary(selectionPop.text)">☆ 收藏片段</button>
       <button type="button" class="sel-pop-btn" @click="onCopySelectedText">📋 复制</button>
     </div>
   </section>

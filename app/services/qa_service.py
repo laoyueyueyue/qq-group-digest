@@ -446,6 +446,7 @@ class QAService:
             turn_quote=quoted_text,
         )
 
+        context_refs["question_id"] = user_msg["id"]
         sys_prompt = build_qa_system_prompt(
             context_mode=eff_mode,
             retention_days=cfg.schedule.retention_days,

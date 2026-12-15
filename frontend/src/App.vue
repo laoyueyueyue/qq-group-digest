@@ -1,5 +1,9 @@
 <script setup>
 import { onMounted } from "vue";
+import { editor, evidence } from "./core/knowledge";
+import FavoriteEditor from "./components/FavoriteEditor.vue";
+import SourceContext from "./components/SourceContext.vue";
+import FavoritesView from "./views/FavoritesView.vue";
 import MemberPickerModal from "./components/MemberPickerModal.vue";
 import MessagesPreviewModal from "./components/MessagesPreviewModal.vue";
 import OverlapGuardModal from "./components/OverlapGuardModal.vue";
@@ -35,6 +39,7 @@ onMounted(async () => {
     <main class="main-content">
       <DashboardView v-if="store.activeTab === 'dashboard'" />
       <ArchivesView v-else-if="store.activeTab === 'archives'" />
+      <FavoritesView v-else-if="store.activeTab === 'favorites'" />
       <QaHistoryView v-else-if="store.activeTab === 'qa_history'" />
       <QaView v-else-if="store.activeTab === 'qa'" />
       <ImportView v-else-if="store.activeTab === 'import'" />
@@ -56,6 +61,8 @@ onMounted(async () => {
       <button type="button" class="float-btn" title="一键直达最底部" @click="scrollPageBottom">⬇️</button>
     </div>
 
+    <SourceContext v-if="evidence" />
+    <FavoriteEditor v-if="editor" />
     <ToastContainer />
   </div>
 </template>

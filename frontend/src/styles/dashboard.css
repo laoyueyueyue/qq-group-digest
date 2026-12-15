@@ -285,6 +285,7 @@
 .group-custom-date-row input[type="date"] { flex: 1; padding: 5px 8px; font-size: 12.5px; }
 
 .group-actions-tools {
+  container-type: inline-size;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -309,9 +310,29 @@
   transition: all 0.13s ease;
   font-family: inherit;
 }
+/* 卡片窄时收紧四个入口，避免补抓按钮单独换行。 */
+@container (max-width: 445px) {
+  .group-tool-btns { gap: 4px; }
+  .group-tool-btns .tool-link-btn { padding-inline: 6px; }
+  .group-tool-btns .blocked-count { padding-inline: 3px; }
+}
+@container (max-width: 405px) {
+  .group-tool-btns:has(> :nth-child(4)) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+  .group-tool-btns .tool-link-btn { justify-content: center; }
+}
 .tool-link-btn:hover { background: #f8fafc; border-color: #cbd5e1; color: #0f172a; }
 .tool-link-btn.tool-wl-active { background: #f5f3ff; border-color: #c4b5fd; color: #6d28d9; font-weight: 600; }
 .tool-link-btn.tool-wl-active:hover { background: #ede9fe; }
+.tool-link-btn.tool-featured-active {
+  border: 1px solid #fde68a;
+  background: #fffbeb;
+  color: #92400e;
+}
+.tool-link-btn.tool-featured-active:hover { background: #fef3c7; border-color: #fbbf24; }
 .group-last-sum { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 
 /* 最近生成日报速览 */
@@ -350,3 +371,12 @@
 }
 .recent-arc-date { font-size: 12px; color: #334155; font-weight: 500; }
 .recent-arc-meta { font-size: 11.5px; color: var(--muted); }
+
+@media (max-width: 1100px) {
+  .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .recent-archives-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 960px) {
+  .group-grid { grid-template-columns: 1fr; }
+}

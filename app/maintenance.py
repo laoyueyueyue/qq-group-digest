@@ -1,0 +1,170 @@
+"""离线归档检查、无覆盖修复和本地 SQLite 快照。不会启动应用、联网或调用模型。"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sqlite3
+from collections import Counter
+from contextlib import ExitStack, closing
+from pathlib import Path
+
+from app.archive import is_archive_path, matches_archive, write_archive_markdown
+from app.config import AppConfig, BASE_DIR
+from app.paths import AppPaths
+from app.storage.migrations import LATEST_SCHEMA_VERSION, get_schema_version, run_migrations
+
+
+def _open(path: Path, *, writable: bool = False) -> sqlite3.Connection:
+    mode = "rw" if writable else "ro"
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _validate(conn: sqlite3.Connection) -> None:
+    if not 3 <= get_schema_version(conn) <= LATEST_SCHEMA_VERSION:
+        raise ValueError("请使用兼容当前数据库版本的维护工具")
+    if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+        raise ValueError("SQLite 完整性检查失败")
+    if conn.execute("PRAGMA foreign_key_check").fetchone():
+        raise ValueError("数据库存在无效关联")
+
+
+def _config(paths: AppPaths) -> AppConfig:
+    return AppConfig.model_validate_json(paths.config_path.read_bytes())
+
+
+def _scan(conn, paths, timezone, *, repair=False, rebuild=False):
+    """恢复时忽略源数据库中所有绝对路径。修复仅新增文件和重定向记录。"""
+    issues = {}
+    with ExitStack() as rollback:
+        with conn:
+            if repair:
+                conn.execute("BEGIN IMMEDIATE")
+            counts = Counter() if rebuild else Counter(
+                Path(r[0]) for r in conn.execute("SELECT archive_path FROM summaries")
+            )
+            ids = [r[0] for r in conn.execute("SELECT id FROM summaries ORDER BY id")]
+            for sid in ids:
+                row = dict(conn.execute("SELECT * FROM summaries WHERE id=?", (sid,)).fetchone())
+                path = Path(row["archive_path"])
+                if rebuild:
+                    reason = "重新生成"
+                elif not is_archive_path(path, paths.archives_dir):
+                    reason = "路径不在归档目录"
+                elif counts[path] > 1:
+                    reason = "共用路径"
+                elif not path.is_file():
+                    reason = "文件缺失"
+                elif not matches_archive(path, row):
+                    reason = "文件内容与数据库不同"
+                else:
+                    continue
+                issues[sid] = reason
+                if not repair:
+                    continue
+                keys = ("group_id", "group_name", "summary_date", "start_ts", "end_ts",
+                        "message_count", "cleaned_count", "model", "total_tokens", "content",
+                        "range_mode", "created_at")
+                new_path = write_archive_markdown(
+                    **{key: row[key] for key in keys}, archives_dir=paths.archives_dir,
+                    tz_name=timezone, overwrite_daily=row["range_mode"] == "today",
+                )
+                rollback.callback(new_path.unlink, missing_ok=True)
+                conn.execute("UPDATE summaries SET archive_path=? WHERE id=?", (str(new_path), sid))
+        rollback.pop_all()
+    return issues
+
+
+def check_archives(root: Path, repair: bool = False) -> dict[int, str]:
+    paths = AppPaths.from_root(root)
+    with closing(_open(paths.db_path, writable=repair)) as db:
+        _validate(db)
+        return _scan(db, paths, _config(paths).timezone, repair=repair)
+
+
+def _digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def backup(root: Path, target: Path) -> None:
+    """只保存数据库和重建知识库需要的配置。快照不复制网关及 OneBot 凭证。"""
+    paths = AppPaths.from_root(root)
+    cfg = _config(paths)
+    if target.resolve().is_relative_to(paths.base_dir):
+        raise ValueError("请将私密快照保存到项目目录之外")
+    with closing(_open(paths.db_path)) as src:
+        target.mkdir(parents=True, exist_ok=False)
+        db_file = target / "snapshot.sqlite"
+        with closing(sqlite3.connect(db_file)) as dest:
+            src.backup(dest)
+            dest.execute("PRAGMA journal_mode=DELETE")
+            _validate(dest)
+    settings = cfg.model_dump(include={"whitelist_groups", "timezone", "summary_prompt", "map_prompt"})
+    settings["schedule"] = {"retention_days": cfg.schedule.retention_days}
+    config_file = target / "groups.json"
+    config_file.write_text(json.dumps(settings, ensure_ascii=False), encoding="utf-8")
+    manifest = {f.name: _digest(f) for f in (db_file, config_file)}
+    (target / "sha256.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def restore(snapshot: Path, target: Path) -> None:
+    """只还原到不存在的目录。恢复后默认只读，禁用自动总结。"""
+    manifest = json.loads((snapshot / "sha256.json").read_text(encoding="utf-8"))
+    for name in ("snapshot.sqlite", "groups.json"):
+        if _digest(snapshot / name) != manifest.get(name):
+            raise ValueError(f"快照校验失败 {name}")
+    cfg = AppConfig.model_validate_json((snapshot / "groups.json").read_bytes())
+    paths = AppPaths.from_root(target)
+    target.mkdir(parents=True, exist_ok=False)
+    paths.data_dir.mkdir()
+    paths.archives_dir.mkdir()
+    paths.config_path.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+    with closing(_open(snapshot / "snapshot.sqlite")) as src, closing(sqlite3.connect(paths.db_path)) as db:
+        src.backup(db)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        _validate(db)
+        with db:
+            run_migrations(db, cfg.timezone)
+        _scan(db, paths, cfg.timezone, repair=True, rebuild=True)
+        _validate(db)
+        if _scan(db, paths, cfg.timezone):
+            raise ValueError("恢复后归档校验失败")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=BASE_DIR, help="项目根目录")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("check", help="只读检查数据库和归档")
+    commands.add_parser("repair", help="从数据库另建异常归档，保留原文件")
+    commands.add_parser("backup", help="生成含未筛选原文的私密快照").add_argument("target", type=Path)
+    restore_cmd = commands.add_parser("restore", help="恢复到新目录")
+    restore_cmd.add_argument("snapshot", type=Path)
+    restore_cmd.add_argument("target", type=Path)
+    args = parser.parse_args()
+    if args.action == "backup":
+        backup(args.root, args.target)
+        print("快照已生成并通过数据库检查")
+    elif args.action == "restore":
+        restore(args.snapshot, args.target)
+        print("已恢复并验证数据库与归档")
+    else:
+        repair = args.action == "repair"
+        issues = check_archives(args.root, repair=repair)
+        for sid, reason in issues.items():
+            print(f"#{sid} {reason}")
+        print(f"{'已重建' if repair else '发现异常'} {len(issues)} 份归档")
+        if issues and not repair:
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import logging
+from contextlib import ExitStack
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.archive import delete_archive_file, write_archive_markdown
+from app.archive import atomic_replace, delete_archive_file, is_archive_path, matches_archive, write_archive_markdown
+from app.citations import index_quotes
 from app.cleaner import clean_messages, split_into_chunks
-from app.config import ConfigManager, WhitelistGroup
+from app.config import ARCHIVES_DIR, ConfigManager, WhitelistGroup
 from app.database import Database
 from app.llm import LLMClient
 from app.parser import parse_imported_text
+from app.prompts.defaults import FEATURED_MAP_PROMPT, FEATURED_SUMMARY_PROMPT
 from app.services.qa_service import extract_qa_keywords
 from app.services.task_manager import TaskCancelledError, TaskManager
 from app.tz import day_bounds_ts, fmt_ts, now_in_tz, parse_date_bounds_ts
@@ -44,7 +47,7 @@ class DigestService:
         self.db = db
         self.llm = llm
         self.task_manager = task_manager or TaskManager()
-        self.archives_dir = archives_dir
+        self.archives_dir = archives_dir or ARCHIVES_DIR
 
     @property
     def tasks(self) -> Dict[str, Dict[str, Any]]:
@@ -88,14 +91,8 @@ class DigestService:
 
         mode = self.normalize_range_mode(range_mode)
         if mode == "incremental":
-            last_ts = self.db.get_last_summary_ts(group_id)
-            if last_ts > 0 and last_ts < now_ts:
-                start_ts = last_ts + 1
-                label = f"{fmt_ts(start_ts, '%m-%d %H:%M', tz_name)} ~ {now.strftime('%m-%d %H:%M')} (增量)"
-            else:
-                start_ts = today_start
-                label = f"{now.strftime('%Y-%m-%d')} 00:00 ~ {now.strftime('%H:%M')} (今日)"
-            return start_ts, now_ts, now.strftime("%Y-%m-%d"), label
+            # 补抓和白名单切换会使待总结消息分布在多个日期，不能按游标裁切。
+            return 0, now_ts, now.strftime("%Y-%m-%d"), "保留期内未总结的消息"
 
         if mode == "today":
             return (
@@ -148,6 +145,22 @@ class DigestService:
         # 默认今天
         return today_start, now_ts, now.strftime("%Y-%m-%d"), f"{now.strftime('%Y-%m-%d')} 全天至今"
 
+    def _summary_input(
+        self, group_id: str, mode: str, start_date: Optional[str], end_date: Optional[str],
+        allowed_senders: List[str], *, preflight: bool = False,
+    ) -> Tuple[int, int, str, str, List[Dict[str, Any]]]:
+        start, end, date, label = self.resolve_time_range(group_id, mode, start_date, end_date)
+        incremental = self.normalize_range_mode(mode) == "incremental"
+        messages = self.db.messages.get_messages(
+            group_id, start, end, allowed_senders=allowed_senders, pending_only=incremental,
+            include_progress=preflight and not incremental,
+        )
+        if incremental and messages:
+            start, end = messages[0]["timestamp"], messages[-1]["timestamp"]
+            tz = self.cfg_mgr.config.timezone
+            label = f"{fmt_ts(start, '%m-%d %H:%M', tz)} ~ {fmt_ts(end, '%m-%d %H:%M', tz)} (仅未总结消息)"
+        return start, end, date, label, messages
+
     def check_summary_overlap(
         self,
         group_id: str,
@@ -162,18 +175,19 @@ class DigestService:
         allowed_senders = cfg.get_allowed_senders(group_id)
         norm_mode = self.normalize_range_mode(range_mode)
 
-        start_ts, end_ts, summary_date, label = self.resolve_time_range(
-            group_id, norm_mode, start_date, end_date
+        start_ts, end_ts, summary_date, label, messages = self._summary_input(
+            group_id, norm_mode, start_date, end_date, allowed_senders, preflight=True
         )
-        messages = self.db.get_messages(
-            group_id, start_ts, end_ts, allowed_senders=allowed_senders
-        )
-        stats = self.db.get_group_stats(
-            group_id, allowed_senders=allowed_senders, tz_name=cfg.timezone
-        )
-        pending_messages = int(stats.get("pending_messages") or 0)
-
-        overlaps = self.db.find_overlapping_summaries(group_id, start_ts, end_ts)
+        if norm_mode == "incremental":
+            pending_messages = pending_in_range = len(messages)
+            overlaps = []
+        else:
+            stats = self.db.get_group_stats(
+                group_id, allowed_senders=allowed_senders, tz_name=cfg.timezone
+            )
+            pending_messages = int(stats["pending_messages"])
+            pending_in_range = sum(m["is_pending"] for m in messages)
+            overlaps = self.db.find_overlapping_summaries(group_id, start_ts, end_ts)
         # 过滤掉极微小的边界碰擦，仅保留真正覆盖该区间的归档
         significant = []
         for ov in overlaps:
@@ -192,9 +206,9 @@ class DigestService:
             should_warn = False
         elif norm_mode == "today":
             has_today_arc = any(o.get("range_mode") == "today" and o.get("summary_date") == summary_date for o in significant)
-            if has_today_arc and pending_messages == 0 and len(messages) > 0:
+            if has_today_arc and pending_in_range == 0 and messages:
                 should_warn = True
-                warning_reason = "今天已生成过全天日报，且目前没有新的未读消息，重新生成会重复消耗 Token。"
+                warning_reason = "今天已生成过全天日报，且今天没有待总结的消息，重新生成会重复消耗 Token。"
         elif significant and len(messages) > 0:
             should_warn = True
             dates = list(dict.fromkeys(str(o["summary_date"]) for o in significant))
@@ -202,7 +216,7 @@ class DigestService:
             if pending_messages > 0:
                 warning_reason = (
                     f"所选范围【{label}】内已有 {len(significant)} 份历史归档（涉及 {dates_preview}）。"
-                    f"直接总结会重新处理全部 {len(messages)} 条消息；建议改用「增量」只总结未读的 {pending_messages} 条新消息以节省 Token。"
+                    f"所选范围内有 {pending_in_range} 条待总结消息。改用增量将处理全群当前筛选下的 {pending_messages} 条待总结消息，可能包含范围外的消息。"
                 )
             else:
                 warning_reason = (
@@ -217,6 +231,7 @@ class DigestService:
             "time_range": label,
             "message_count": len(messages),
             "pending_messages": pending_messages,
+            "pending_in_range": pending_in_range,
             "has_overlap": bool(significant),
             "should_warn": should_warn,
             "warning_reason": warning_reason,
@@ -316,11 +331,8 @@ class DigestService:
             if self.task_manager.is_cancelled(task_id):
                 raise TaskCancelledError("已手动停止总结任务")
 
-            start_ts, end_ts, summary_date, label = self.resolve_time_range(
-                group_id, range_mode, start_date, end_date
-            )
-            messages = self.db.get_messages(
-                group_id, start_ts, end_ts, allowed_senders=allowed_senders
+            _, _, summary_date, label, messages = self._summary_input(
+                group_id, range_mode, start_date, end_date, allowed_senders
             )
             if not messages:
                 if allowed_senders:
@@ -337,7 +349,9 @@ class DigestService:
                 total=1,
                 message=f"已读取 {len(messages)} 条消息，正在去噪与折叠复读...",
             )
-            cleaned_lines, clean_stats = clean_messages(messages, tz_name=cfg.timezone)
+            cleaned_lines, clean_stats = clean_messages(
+                messages, tz_name=cfg.timezone, featured_senders=grp.featured_senders if grp else None
+            )
             if not cleaned_lines:
                 msg = f"「{group_name}」的 {len(messages)} 条消息全部为纯表情或噪音，无实质内容可总结。"
                 self._update_task(task_id, stage="empty", current=1, total=1, message=msg, status="done", result={"empty": True, "message": msg})
@@ -352,14 +366,16 @@ class DigestService:
             def on_progress(stage: str, cur: int, tot: int, text: str) -> None:
                 self._update_task(task_id, stage=stage, current=cur, total=tot, message=text)
 
+            # 在分段前标记身份，分段指令也会参与缓存键，避免复用未提炼个人观点的旧笔记。
+            has_featured = clean_stats["featured_messages"] > 0
             llm_res = await self.llm.summarize_chunks(
                 cfg=cfg.llm,
                 group_id=group_id,
                 group_name=group_name,
                 time_range_label=label,
                 chunks=chunks,
-                summary_prompt=cfg.summary_prompt,
-                map_prompt=cfg.map_prompt,
+                summary_prompt=cfg.summary_prompt + (FEATURED_SUMMARY_PROMPT if has_featured else ""),
+                map_prompt=cfg.map_prompt + (FEATURED_MAP_PROMPT if has_featured else ""),
                 custom_focus=custom_focus,
                 summary_style=summary_style,
                 allowed_senders_count=len(allowed_senders),
@@ -367,77 +383,50 @@ class DigestService:
                 should_cancel=lambda: self.task_manager.is_cancelled(task_id),
             )
 
+            if not llm_res.content or not llm_res.content.strip():
+                raise ValueError("模型返回空总结，已保留原归档和待总结进度")
             actual_start = int(messages[0]["timestamp"])
             actual_end = int(messages[-1]["timestamp"])
             norm_mode = self.normalize_range_mode(range_mode)
             merge_today = norm_mode == "today"
 
-            archive_file = write_archive_markdown(
-                group_id=group_id,
-                group_name=group_name,
-                summary_date=summary_date,
-                start_ts=actual_start,
-                end_ts=actual_end,
-                message_count=len(messages),
-                cleaned_count=len(cleaned_lines),
-                model=llm_res.model,
-                total_tokens=llm_res.total_tokens,
-                content=llm_res.content,
-                range_mode=norm_mode,
-                overwrite_daily=merge_today,
-                tz_name=cfg.timezone,
-                archives_dir=self.archives_dir,
+            if self.task_manager.is_cancelled(task_id):
+                raise TaskCancelledError("已手动停止总结任务")
+            fields = dict(
+                group_name=group_name, start_ts=actual_start, end_ts=actual_end,
+                message_count=len(messages), cleaned_count=len(cleaned_lines),
+                model=llm_res.model, total_tokens=llm_res.total_tokens, content=llm_res.content,
             )
-
-            merged_existing = False
-            if merge_today:
-                existing_today = self.db.find_summaries_by_mode(group_id, summary_date, "today")
-                if existing_today:
-                    primary = existing_today[0]
-                    old_path = primary["archive_path"]
-                    summary_id = self.db.update_summary_record(
-                        primary["id"],
-                        group_name=group_name,
-                        start_ts=actual_start,
-                        end_ts=actual_end,
-                        message_count=len(messages),
-                        cleaned_count=len(cleaned_lines),
-                        model=llm_res.model,
-                        prompt_tokens=llm_res.prompt_tokens,
-                        completion_tokens=llm_res.completion_tokens,
-                        total_tokens=llm_res.total_tokens,
-                        archive_path=str(archive_file),
-                        content=llm_res.content,
+            # 失败时先回滚数据库，再撤销新文件或恢复原日报。模型调用在事务外完成。
+            with ExitStack() as rollback:
+                with self.db.conn_mgr.write() as conn:
+                    daily = self.db.find_summaries_by_mode(group_id, summary_date, "today") if merge_today else []
+                    merged_existing = bool(daily)
+                    owned = self._owned_archive(daily[0]) if daily else None
+                    previous = owned.read_bytes() if owned else None
+                    archive_file = write_archive_markdown(
+                        **fields, group_id=group_id, summary_date=summary_date, range_mode=norm_mode,
+                        overwrite_daily=merge_today, tz_name=cfg.timezone, archives_dir=self.archives_dir,
+                        replace_owned=owned,
                     )
-                    if old_path and old_path != str(archive_file):
-                        delete_archive_file(old_path)
-                    # 若历史上同一天存在多条重复 today 记录，一并合并清理
-                    for dup in existing_today[1:]:
-                        self.db.delete_summary(dup["id"])
-                        if dup["archive_path"] != str(archive_file):
-                            delete_archive_file(dup["archive_path"])
-                    merged_existing = True
-
-            if not merged_existing:
-                summary_id = self.db.save_summary_record(
-                    group_id=group_id,
-                    group_name=group_name,
-                    summary_date=summary_date,
-                    start_ts=actual_start,
-                    end_ts=actual_end,
-                    message_count=len(messages),
-                    cleaned_count=len(cleaned_lines),
-                    model=llm_res.model,
-                    prompt_tokens=llm_res.prompt_tokens,
-                    completion_tokens=llm_res.completion_tokens,
-                    total_tokens=llm_res.total_tokens,
-                    archive_path=str(archive_file),
-                    content=llm_res.content,
-                    range_mode=norm_mode,
-                )
-
-            if update_cursor:
-                self.db.update_last_summary_ts(group_id, actual_end)
+                    if owned:
+                        rollback.callback(atomic_replace, owned, previous)
+                    else:
+                        rollback.callback(archive_file.unlink, missing_ok=True)
+                    fields.update(
+                        prompt_tokens=llm_res.prompt_tokens, completion_tokens=llm_res.completion_tokens,
+                        archive_path=str(archive_file),
+                    )
+                    if daily:
+                        # 旧库若有多份日报，保留较早记录及关联问答。
+                        summary_id = self.db.update_summary_record(daily[0]["id"], **fields)
+                    else:
+                        summary_id = self.db.save_summary_record(
+                            **fields, group_id=group_id, summary_date=summary_date, range_mode=norm_mode
+                        )
+                    self.db.record_coverage(summary_id, group_id, messages, update_cursor)
+                    index_quotes(conn, summary_id, llm_res.content, messages, cfg.timezone)
+                rollback.pop_all()
 
             result = {
                 "empty": False,
@@ -595,9 +584,24 @@ class DigestService:
             "skipped_duplicate": skipped,
         }
 
+    def _owned_archive(self, rec: Dict[str, Any]) -> Optional[Path]:
+        path = Path(rec["archive_path"])
+        if not is_archive_path(path, self.archives_dir) or not path.is_file():
+            return None
+        if self.db.summaries.shares_file(rec["id"], path):
+            return None
+        # 外部笔记或已被另一份总结覆盖的文件均保留。
+        if not matches_archive(path, rec):
+            return None
+        return path
+
     def remove_summary(self, summary_id: int) -> bool:
-        rec = self.db.delete_summary(summary_id)
-        if not rec:
-            return False
-        delete_archive_file(rec["archive_path"])
+        with self.db.conn_mgr.write():
+            rec = self.db.get_summary_by_id(summary_id)
+            if not rec:
+                return False
+            owned = self._owned_archive(rec)
+            self.db.delete_summary(summary_id)
+        if owned:
+            delete_archive_file(str(owned))
         return True

@@ -7,6 +7,7 @@ import "./styles/reader.css";
 import "./styles/timeline.css";
 import "./styles/modals.css";
 import "./styles/qa.css";
+import "./styles/knowledge.css";
 
 import App from "./App.vue";
 

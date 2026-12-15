@@ -4,10 +4,12 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from app.api.deps import get_container
+from app.archive import is_archive_path, matches_archive, render_markdown
 from app.container import AppContainer
+from app.services.knowledge_service import revision
 
 router = APIRouter(prefix="/api/archives", tags=["archives"])
 
@@ -38,7 +40,8 @@ async def get_archive_detail(summary_id: int, container: AppContainer = Depends(
     rec = container.db.get_summary_by_id(summary_id)
     if not rec:
         raise HTTPException(status_code=404, detail="归档不存在")
-    return rec
+    return {**rec, "citations": container.db.knowledge.citations(summary_id),
+            "revision": revision(rec["content"])}
 
 
 @router.get("/{summary_id}/messages")
@@ -60,8 +63,13 @@ async def download_archive_file(summary_id: int, container: AppContainer = Depen
     if not rec:
         raise HTTPException(status_code=404, detail="归档不存在")
     p = Path(rec["archive_path"])
-    if not p.exists():
-        raise HTTPException(status_code=404, detail="归档 Markdown 文件不存在")
+    if not is_archive_path(p, container.paths.archives_dir) or not p.is_file() or not matches_archive(p, rec):
+        # 旧索引冲突或文件缺失时仍能下载正确正文，GET 不修复磁盘。
+        return Response(
+            render_markdown(**rec, tz_name=container.config_manager.config.timezone),
+            headers={"Content-Disposition": f'attachment; filename="summary-{summary_id}.md"'},
+            media_type="text/markdown",
+        )
     return FileResponse(path=str(p), filename=p.name, media_type="text/markdown; charset=utf-8")
 
 

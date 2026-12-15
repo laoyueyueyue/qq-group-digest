@@ -13,6 +13,7 @@ from app.service import DigestService
 from app.services.avatar_service import AvatarService
 from app.services.backup_service import BackupService
 from app.services.group_service import GroupService
+from app.services.knowledge_service import KnowledgeService
 from app.services.qa_service import QAService
 from app.services.search_service import SearchService
 from app.services.task_manager import TaskManager
@@ -26,7 +27,10 @@ class AppContainer:
         self.paths.ensure_dirs()
 
         self.config_manager = ConfigManager(path=self.paths.config_path)
-        self.db = Database(db_path=self.paths.db_path)
+        self.db = Database(
+            db_path=self.paths.db_path, tz_name=self.config_manager.config.timezone,
+            blocked_by_group=lambda: self.config_manager.config.blocked_by_group(),
+        )
         self.task_manager = TaskManager()
         self.llm_client = LLMClient(self.db, cache_dir=self.paths.cache_dir)
         self.digest_service = DigestService(
@@ -57,6 +61,7 @@ class AppContainer:
         self.avatar_service = AvatarService(avatars_dir=self.paths.avatars_dir)
         self.group_service = GroupService(self.config_manager, self.db)
         self.search_service = SearchService(self.config_manager, self.db)
+        self.knowledge_service = KnowledgeService(self.config_manager, self.db)
         self.qa_service = QAService(
             self.config_manager, self.db, self.llm_client, self.search_service
         )

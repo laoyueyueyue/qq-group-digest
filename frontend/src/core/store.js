@@ -87,15 +87,19 @@ export const store = reactive({
     items: [],
     senderWhitelistActive: false,
     allowedSenders: [],
+    blockedCount: 0,
     activePullBanner: "",
     activePullTaskId: null,
   },
   memberPicker: {
     open: false,
     mode: "dashboard", // "dashboard" | "settings"
+    featured: false,
     groupId: "",
     groupName: "",
     initialSelected: [],
+    initialBlocked: [],
+    blockTab: false,
     onConfirm: null,
   },
   overlapGuard: {
@@ -222,9 +226,12 @@ export async function loadMeta() {
   } catch (_) {}
 }
 
+let dashboardRequest = 0;
 export async function loadDashboard() {
+  const request = ++dashboardRequest;
   try {
     const data = await api("/api/dashboard");
+    if (request !== dashboardRequest) return;
     store.dashboard = data;
     store.activeTimeZone = data.timezone || "Asia/Shanghai";
     if (data.retention_days) store.meta.retention_days = data.retention_days;
@@ -487,6 +494,7 @@ export async function openMessagesPreviewModal(groupId, groupName, includeAll = 
     store.messagesModal.items = (res.items || []).map((m, idx) => ({ ...m, floor: m.floor || idx + 1 }));
     store.messagesModal.senderWhitelistActive = Boolean(res.sender_whitelist_active);
     store.messagesModal.allowedSenders = res.allowed_senders || [];
+    store.messagesModal.blockedCount = res.blocked_count || 0;
     store.messagesModal.includeAll = Boolean(res.include_all);
   } catch (err) {
     showToast(`读取消息失败: ${err.message}`, "error");
@@ -495,11 +503,14 @@ export async function openMessagesPreviewModal(groupId, groupName, includeAll = 
   }
 }
 
-export function openMemberPicker({ mode, groupId, groupName, initialSelected = [], onConfirm = null }) {
+export function openMemberPicker({ mode, groupId, groupName, featured = false, initialSelected = [], initialBlocked = [], blockTab = false, onConfirm = null }) {
   store.memberPicker.mode = mode;
+  store.memberPicker.featured = featured;
   store.memberPicker.groupId = groupId;
   store.memberPicker.groupName = groupName || `群${groupId}`;
   store.memberPicker.initialSelected = [...initialSelected];
+  store.memberPicker.initialBlocked = [...initialBlocked];
+  store.memberPicker.blockTab = blockTab;
   store.memberPicker.onConfirm = onConfirm;
   store.memberPicker.open = true;
 }

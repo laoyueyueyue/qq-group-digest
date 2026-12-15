@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.storage.connection import SQLiteConnectionManager
@@ -238,6 +239,11 @@ class SummaryRepository:
                 "SELECT * FROM summaries WHERE id = ?", (int(summary_id),)
             ).fetchone()
             return dict(row) if row else None
+
+    def shares_file(self, summary_id: int, path: Path) -> bool:
+        with self.conn_mgr.read() as conn:
+            rows = conn.execute("SELECT archive_path FROM summaries WHERE id != ?", (summary_id,))
+            return any(Path(row[0]) == path for row in rows)
 
     def delete_summary(self, summary_id: int) -> Optional[Dict[str, Any]]:
         record = self.get_summary_by_id(summary_id)
