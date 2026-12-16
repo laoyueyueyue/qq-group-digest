@@ -46,9 +46,10 @@ def _scan(conn, paths, timezone, *, repair=False, rebuild=False):
     """恢复时忽略源数据库中所有绝对路径。修复仅新增文件和重定向记录。"""
     issues = {}
     with ExitStack() as rollback:
-        with conn:
-            if repair:
-                conn.execute("BEGIN IMMEDIATE")
+        managed_tx = not conn.in_transaction
+        if managed_tx and repair:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
             counts = Counter() if rebuild else Counter(
                 Path(r[0]) for r in conn.execute("SELECT archive_path FROM summaries")
             )
@@ -132,6 +133,12 @@ def _scan(conn, paths, timezone, *, repair=False, rebuild=False):
                     )
                     rollback.callback(new_path.unlink, missing_ok=True)
                     conn.execute("UPDATE syntheses SET archive_path=? WHERE id=?", (str(new_path), sid))
+            if managed_tx and conn.in_transaction:
+                conn.commit()
+        except BaseException:
+            if managed_tx and conn.in_transaction:
+                conn.rollback()
+            raise
         rollback.pop_all()
     return issues
 

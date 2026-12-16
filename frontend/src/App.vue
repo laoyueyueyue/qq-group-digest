@@ -17,6 +17,7 @@ import { loadDashboard, loadMeta, store } from "./core/store";
 import ArchivesView from "./views/ArchivesView.vue";
 import DashboardView from "./views/DashboardView.vue";
 import ImportView from "./views/ImportView.vue";
+import MonitorView from "./views/MonitorView.vue";
 import QaHistoryView from "./views/QaHistoryView.vue";
 import QaView from "./views/QaView.vue";
 import SettingsView from "./views/SettingsView.vue";
@@ -53,6 +54,7 @@ onMounted(async () => {
       <QaHistoryView v-else-if="store.activeTab === 'qa_history'" />
       <QaView v-else-if="store.activeTab === 'qa'" />
       <ImportView v-else-if="store.activeTab === 'import'" />
+      <MonitorView v-else-if="store.activeTab === 'monitor'" />
       <SettingsView v-else-if="store.activeTab === 'settings'" />
     </main>
 

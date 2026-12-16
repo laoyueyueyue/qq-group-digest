@@ -307,7 +307,7 @@ class Database:
     def delete_summary(self, summary_id: int) -> Optional[Dict[str, Any]]:
         return self.summaries.delete_summary(summary_id)
 
-    # ---------- Token 消耗统计 ----------
+    # ---------- Token 消耗与调用监控 ----------
 
     def record_token_usage(
         self,
@@ -318,6 +318,14 @@ class Database:
         completion_tokens: int,
         total_tokens: int,
         duration_ms: int,
+        *,
+        status: str = "ok",
+        ttft_ms: int = 0,
+        retries: int = 0,
+        error_type: str = "",
+        error_message: str = "",
+        cache_hit: bool = False,
+        created_at: Optional[int] = None,
     ) -> None:
         self.tokens.record_token_usage(
             task_type=task_type,
@@ -327,6 +335,13 @@ class Database:
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             duration_ms=duration_ms,
+            status=status,
+            ttft_ms=ttft_ms,
+            retries=retries,
+            error_type=error_type,
+            error_message=error_message,
+            cache_hit=cache_hit,
+            created_at=created_at,
         )
 
     def get_token_stats(self, tz_name: Optional[str] = DEFAULT_TIMEZONE) -> Dict[str, Any]:

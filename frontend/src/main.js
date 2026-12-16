@@ -10,6 +10,7 @@ import "./styles/qa.css";
 import "./styles/knowledge.css";
 import "./styles/synthesis.css";
 import "./styles/reading.css";
+import "./styles/monitor.css";
 
 import App from "./App.vue";
 

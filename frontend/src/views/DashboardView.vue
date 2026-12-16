@@ -290,11 +290,22 @@ onMounted(() => {
       <div class="stat-card">
         <div class="stat-card-top">
           <div class="stat-label">今日 Token 消耗</div>
-          <span class="stat-icon stat-icon-amber">⚡</span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            style="padding: 2px 8px; font-size: 11.5px;"
+            title="查看每日趋势、模型性能与失败诊断"
+            @click="switchTab('monitor')"
+          >
+            📈 监控详情
+          </button>
         </div>
         <div class="stat-value">{{ (tokens.today_tokens || 0).toLocaleString() }}</div>
         <div class="stat-sub">
           近 7 天累计: {{ (tokens.week_tokens || 0).toLocaleString() }} ({{ tokens.week_calls || 0 }} 次)
+          <template v-if="(tokens.week_errors || 0) > 0">
+            · <span style="color: #dc2626; font-weight: 600;">{{ tokens.week_errors }} 次失败</span>
+          </template>
         </div>
         <div v-if="(tokens.today_by_model || []).length" class="stat-sub-models">
           <span

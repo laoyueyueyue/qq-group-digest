@@ -22,8 +22,42 @@ class LLMClient:
     def __init__(self, db: Optional[Database] = None, cache_dir: Optional[Path] = None):
         self.db = db
         self.cache_dir = cache_dir
-        on_usage = db.record_token_usage if db is not None else None
-        self.transport = LLMTransport(on_usage=on_usage)
+        on_call_event = self._record_call_event if db is not None else None
+        self.transport = LLMTransport(on_call_event=on_call_event)
+
+    def _record_call_event(self, event: Dict[str, Any]) -> None:
+        if self.db is None:
+            return
+        self.db.record_token_usage(
+            task_type=event["task_type"],
+            group_id=event["group_id"],
+            model=event["model"],
+            prompt_tokens=event["prompt_tokens"],
+            completion_tokens=event["completion_tokens"],
+            total_tokens=event["total_tokens"],
+            duration_ms=event["duration_ms"],
+            status=event.get("status", "ok"),
+            ttft_ms=event.get("ttft_ms", 0),
+            retries=event.get("retries", 0),
+            error_type=event.get("error_type", ""),
+            error_message=event.get("error_message", ""),
+            cache_hit=bool(event.get("cache_hit", False)),
+        )
+
+    def _record_cache_hit(self, task_type: str, group_id: str, model: str) -> None:
+        if self.db is None:
+            return
+        self.db.record_token_usage(
+            task_type=task_type,
+            group_id=group_id,
+            model=model,
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            duration_ms=0,
+            status="cache_hit",
+            cache_hit=True,
+        )
 
     def _effective_cache(self) -> ChunkCache:
         return ChunkCache(self.cache_dir if self.cache_dir is not None else CACHE_DIR)
@@ -115,6 +149,7 @@ class LLMClient:
         pipeline = SummarizationPipeline(
             chat_completion_fn=self.chat_completion,
             cache=self._effective_cache(),
+            on_cache_hit=self._record_cache_hit if self.db is not None else None,
         )
         return await pipeline.summarize_chunks(
             cfg=cfg,

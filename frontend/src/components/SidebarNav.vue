@@ -11,6 +11,7 @@ const navItems = [
   { key: "qa_history", label: "🗂️ 历史提问库" },
   { key: "qa", label: "🔍 跨群搜索 & 问答" },
   { key: "import", label: "📋 零风控手动导入" },
+  { key: "monitor", label: "📈 模型监控与诊断" },
   { key: "settings", label: "⚙️ 系统与白名单设置" },
 ];
 

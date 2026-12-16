@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Literal, Optional
+from typing import Any, Callable, Dict, Literal, Optional
 
 ProgressCallback = Callable[[str, int, int, str], None]
 UsageCallback = Callable[[str, str, str, int, int, int, int], None]
+CallEventCallback = Callable[[Dict[str, Any]], None]
 
 
 @dataclass
@@ -16,6 +17,8 @@ class LLMResult:
     completion_tokens: int = 0
     total_tokens: int = 0
     duration_ms: int = 0
+    ttft_ms: int = 0
+    retries: int = 0
 
 
 @dataclass

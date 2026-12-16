@@ -8,7 +8,7 @@ from app.tz import DEFAULT_TIMEZONE
 
 logger = logging.getLogger("qq_digest.storage.migrations")
 
-LATEST_SCHEMA_VERSION = 6
+LATEST_SCHEMA_VERSION = 7
 
 
 def _migrate_v1_core_tables(conn: sqlite3.Connection) -> None:
@@ -446,6 +446,27 @@ def _migrate_v6_syntheses(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_favorites_synthesis_id ON favorites(synthesis_id)")
 
 
+def _migrate_v7_monitor_telemetry(conn: sqlite3.Connection) -> None:
+    """v7: 无损扩展 token_usage 为全链路模型调用遥测表（状态、TTFT、重试、错误分类与缓存命中）。"""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(token_usage)").fetchall()}
+    additions = [
+        ("status", "TEXT NOT NULL DEFAULT 'ok'"),
+        ("ttft_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("retries", "INTEGER NOT NULL DEFAULT 0"),
+        ("error_type", "TEXT NOT NULL DEFAULT ''"),
+        ("error_message", "TEXT NOT NULL DEFAULT ''"),
+        ("cache_hit", "INTEGER NOT NULL DEFAULT 0"),
+    ]
+    for col_name, col_def in additions:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE token_usage ADD COLUMN {col_name} {col_def}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_token_usage_status_time ON token_usage(status, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_token_usage_model_time ON token_usage(model, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_token_usage_task_time ON token_usage(task_type, created_at DESC)")
+
+
 MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1_core_tables),
     (2, _migrate_v2_qa_history_tables),
@@ -453,6 +474,7 @@ MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (4, _migrate_v4_message_coverage),
     (5, _migrate_v5_knowledge),
     (6, _migrate_v6_syntheses),
+    (7, _migrate_v7_monitor_telemetry),
 ]
 
 

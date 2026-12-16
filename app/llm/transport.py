@@ -3,15 +3,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
 from app.config import LLMConfig
-from app.llm.types import LLMResult, LLMStreamEvent, UsageCallback
+from app.llm.types import CallEventCallback, LLMResult, LLMStreamEvent, UsageCallback
 
 logger = logging.getLogger("qq_digest.llm.transport")
+
+_HTTP_CODE_RE = re.compile(r"(?:HTTP\s*|\[)(\d{3})(?:\]|\))?")
 
 
 def normalize_base_url(base_url: str) -> str:
@@ -87,23 +90,130 @@ def format_request_error(exc: Exception, timeout_seconds: int, base_url: str) ->
         return f"无法连接到 Magpie ({base_url})，请确认 Magpie 已启动且端口正确"
     if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
         detail = str(exc).strip()
-        if detail.startswith(("上游流式响应中断", "上游返回 finish_reason=error", "SSE 流式响应")):
+        if detail.startswith(("上游流式响应中断", "上游返回 finish_reason=error", "SSE 流式响应", "模型返回内容为空")):
             return detail
         return f"上游连接被中途断开 ({detail or type(exc).__name__})"
     detail = str(exc).strip()
     return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
+def classify_request_error(
+    exc: Optional[Exception] = None,
+    error_text: str = "",
+    *,
+    aborted_midstream: bool = False,
+) -> str:
+    """将 LLM 请求异常归类为稳定的诊断错误码，供监控聚合与排障建议引擎使用。"""
+    text = str(error_text or (str(exc) if exc else "")).strip()
+    low = text.lower()
+
+    if isinstance(exc, httpx.ReadTimeout) or "响应超时" in text or "readtimeout" in low:
+        return "timeout"
+    if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError)) or "无法连接" in text or "连接 magpie 超时" in low:
+        return "connect"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code if exc.response is not None else 0
+        if code == 429:
+            return "rate_limit"
+        if code in (401, 403):
+            return "auth_error"
+        if code in (400, 404, 422):
+            return "bad_request"
+        if code >= 500:
+            return "server_error"
+
+    if "模型返回内容为空" in text or "未返回有效内容" in text:
+        return "empty_response"
+
+    m = _HTTP_CODE_RE.search(text)
+    if m:
+        code = int(m.group(1))
+        if code == 429:
+            return "rate_limit"
+        if code in (401, 403):
+            return "auth_error"
+        if code in (400, 404, 422):
+            return "bad_request"
+        if code >= 500:
+            return "server_error"
+
+    if any(k in low for k in ("rate limit", "too many requests", "quota", "rpm", "tpm")):
+        return "rate_limit"
+    if any(k in low for k in ("authentication_error", "permission_error", "invalid api key", "unauthorized")):
+        return "auth_error"
+    if any(k in low for k in ("invalid_request_error", "context_length", "model_not_found")):
+        return "bad_request"
+    if aborted_midstream or isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
+        return "stream_abort"
+    if any(k in text for k in ("中途中断", "流式响应中断", "意外断开", "finish_reason=error")):
+        return "stream_abort"
+    return "unknown"
+
+
 class LLMTransport:
     """
     纯 OpenAI / Magpie 兼容 HTTP & SSE 流式传输层：
-    - 与 SQLite 彻底解耦，通过可选 on_usage 回调上报 Token 消耗
+    - 与 SQLite 彻底解耦，支持向后兼容的 on_usage 回调及全链路遥测 on_call_event 回调
     - 原生提供异步流式生成器 stream_chat_completion()（同时输出 content 与 reasoning_content）
-    - 带指数退避重试与中文可读错误格式化
+    - 带指数退避重试、TTFT 首字延迟统计与中文可读错误分类格式化
     """
 
-    def __init__(self, on_usage: Optional[UsageCallback] = None):
+    def __init__(
+        self,
+        on_usage: Optional[UsageCallback] = None,
+        on_call_event: Optional[CallEventCallback] = None,
+    ):
         self.on_usage = on_usage
+        self.on_call_event = on_call_event
+
+    def _report_event(
+        self,
+        *,
+        task_type: str,
+        group_id: str,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        duration_ms: int,
+        status: str = "ok",
+        ttft_ms: int = 0,
+        retries: int = 0,
+        error_type: str = "",
+        error_message: str = "",
+        cache_hit: bool = False,
+    ) -> None:
+        try:
+            if self.on_call_event is not None:
+                self.on_call_event(
+                    {
+                        "task_type": task_type,
+                        "group_id": group_id,
+                        "model": model,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens,
+                        "duration_ms": duration_ms,
+                        "status": status,
+                        "ttft_ms": ttft_ms,
+                        "retries": retries,
+                        "error_type": error_type,
+                        "error_message": error_message,
+                        "cache_hit": cache_hit,
+                    }
+                )
+            elif self.on_usage is not None and status == "ok":
+                self.on_usage(
+                    task_type,
+                    group_id,
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    duration_ms,
+                )
+        except Exception as exc:
+            logger.debug("记录 LLM 调用遥测事件失败（已忽略，不影响主流程）: %s", exc)
 
     async def list_models(self, cfg: LLMConfig) -> List[str]:
         base = normalize_base_url(cfg.base_url)
@@ -147,12 +257,18 @@ class LLMTransport:
         read_timeout = max(30.0, float(cfg.timeout_seconds))
         client_timeout = httpx.Timeout(connect=20.0, read=read_timeout, write=30.0, pool=20.0)
 
+        overall_t0 = time.perf_counter()
         last_err_text = ""
+        last_exc: Optional[Exception] = None
+        last_ttft_ms = 0
         attempts_done = 0
         aborted_midstream = False
+        used_model = cfg.model
+
         for attempt in range(1, cfg.max_retries + 1):
             attempts_done = attempt
             t0 = time.perf_counter()
+            ttft_ms = 0
             emitted_any = False
             received_chars = 0
             try:
@@ -233,6 +349,8 @@ class LLMTransport:
                                         )
                                 delta = choices[0].get("delta") or choices[0].get("message") or {}
                                 if delta.get("reasoning_content"):
+                                    if ttft_ms == 0:
+                                        ttft_ms = max(1, int((time.perf_counter() - t0) * 1000))
                                     piece = str(delta["reasoning_content"])
                                     reasoning_parts.append(piece)
                                     received_chars += len(piece)
@@ -240,6 +358,8 @@ class LLMTransport:
                                         emitted_any = True
                                         yield LLMStreamEvent(kind="reasoning", delta=piece)
                                 if delta.get("content"):
+                                    if ttft_ms == 0:
+                                        ttft_ms = max(1, int((time.perf_counter() - t0) * 1000))
                                     piece = str(delta["content"])
                                     content_parts.append(piece)
                                     received_chars += len(piece)
@@ -274,6 +394,8 @@ class LLMTransport:
                             if fr.lower() == "error":
                                 raise httpx.RemoteProtocolError("上游返回 finish_reason=error，响应被中途截断")
                             msg = choices[0].get("message") or {}
+                            if ttft_ms == 0:
+                                ttft_ms = max(1, int((time.perf_counter() - t0) * 1000))
                             if msg.get("reasoning_content"):
                                 piece = str(msg["reasoning_content"])
                                 reasoning_parts.append(piece)
@@ -305,16 +427,19 @@ class LLMTransport:
                 if total_tokens <= 0 and (prompt_tokens > 0 or completion_tokens > 0):
                     total_tokens = prompt_tokens + completion_tokens
 
-                if self.on_usage:
-                    self.on_usage(
-                        task_type,
-                        group_id,
-                        used_model,
-                        prompt_tokens,
-                        completion_tokens,
-                        total_tokens,
-                        duration_ms,
-                    )
+                retries_used = max(0, attempts_done - 1)
+                self._report_event(
+                    task_type=task_type,
+                    group_id=group_id,
+                    model=used_model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    duration_ms=duration_ms,
+                    status="ok",
+                    ttft_ms=ttft_ms,
+                    retries=retries_used,
+                )
 
                 result = LLMResult(
                     content=content,
@@ -324,10 +449,14 @@ class LLMTransport:
                     completion_tokens=completion_tokens,
                     total_tokens=total_tokens,
                     duration_ms=duration_ms,
+                    ttft_ms=ttft_ms,
+                    retries=retries_used,
                 )
                 yield LLMStreamEvent(kind="done", result=result)
                 return
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+                last_exc = exc
+                last_ttft_ms = ttft_ms
                 last_err_text = format_request_error(exc, int(read_timeout), base)
                 if emitted_any:
                     aborted_midstream = True
@@ -345,12 +474,46 @@ class LLMTransport:
                     wait_sec,
                 )
                 await asyncio.sleep(wait_sec)
-            except Exception:
+            except Exception as exc:
+                err_msg = str(exc).strip() or type(exc).__name__
+                err_type = classify_request_error(exc, err_msg, aborted_midstream=emitted_any)
+                self._report_event(
+                    task_type=task_type,
+                    group_id=group_id,
+                    model=used_model or cfg.model,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    duration_ms=int((time.perf_counter() - overall_t0) * 1000),
+                    status="error",
+                    ttft_ms=ttft_ms,
+                    retries=max(0, attempts_done - 1),
+                    error_type=err_type,
+                    error_message=err_msg,
+                )
                 raise
 
-        if aborted_midstream:
-            raise RuntimeError(f"模型输出中途中断：{last_err_text}")
-        raise RuntimeError(f"连续 {attempts_done} 次调用模型失败：{last_err_text}")
+        final_msg = (
+            f"模型输出中途中断：{last_err_text}"
+            if aborted_midstream
+            else f"连续 {attempts_done} 次调用模型失败：{last_err_text}"
+        )
+        err_type = classify_request_error(last_exc, last_err_text, aborted_midstream=aborted_midstream)
+        self._report_event(
+            task_type=task_type,
+            group_id=group_id,
+            model=used_model or cfg.model,
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            duration_ms=int((time.perf_counter() - overall_t0) * 1000),
+            status="error",
+            ttft_ms=last_ttft_ms,
+            retries=max(0, attempts_done - 1),
+            error_type=err_type,
+            error_message=final_msg,
+        )
+        raise RuntimeError(final_msg)
 
     async def chat_completion(
         self,

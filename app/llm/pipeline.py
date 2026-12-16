@@ -45,9 +45,10 @@ def build_extra_instructions(
 class SummarizationPipeline:
     """单段直接总结与多段 Map-Reduce（带断点缓存与中途取消）编排管线。"""
 
-    def __init__(self, chat_completion_fn, cache: ChunkCache):
+    def __init__(self, chat_completion_fn, cache: ChunkCache, on_cache_hit: Optional[Callable[[str, str, str], None]] = None):
         self._chat_completion = chat_completion_fn
         self.cache = cache
+        self._on_cache_hit = on_cache_hit
 
     async def summarize_chunks(
         self,
@@ -132,6 +133,11 @@ class SummarizationPipeline:
             )
             cached = self.cache.get(cache_key)
             if cached is not None:
+                if self._on_cache_hit is not None:
+                    try:
+                        self._on_cache_hit(f"{task_type_prefix}_map", group_id, map_cfg.model)
+                    except Exception:
+                        pass
                 if on_progress:
                     on_progress("map_cache", idx, total_steps, f"分段 {idx}/{len(chunks)} 命中缓存，跳过重复消费...")
                 partials.append(cached)

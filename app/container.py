@@ -14,6 +14,7 @@ from app.services.avatar_service import AvatarService
 from app.services.backup_service import BackupService
 from app.services.group_service import GroupService
 from app.services.knowledge_service import KnowledgeService
+from app.services.monitor_service import MonitorService
 from app.services.qa_service import QAService
 from app.services.search_service import SearchService
 from app.services.synthesis_service import SynthesisService
@@ -73,6 +74,14 @@ class AppContainer:
         )
         self.qa_service = QAService(
             self.config_manager, self.db, self.llm_client, self.search_service
+        )
+        self.monitor_service = MonitorService(
+            self.config_manager,
+            self.db,
+            self.llm_client,
+            self.onebot_hub,
+            self.digest_scheduler,
+            self.paths,
         )
 
     @classmethod

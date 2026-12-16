@@ -10,6 +10,7 @@ from app.api import (
     knowledge,
     media,
     meta,
+    monitor,
     onebot,
     pages,
     qa,
@@ -36,3 +37,4 @@ def register_routers(app: FastAPI) -> None:
     app.include_router(media.router)
     app.include_router(search.router)
     app.include_router(qa.router)
+    app.include_router(monitor.router)

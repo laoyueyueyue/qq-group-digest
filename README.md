@@ -4,7 +4,7 @@
 
 > **English Overview** | [中文详细文档](#中文文档)
 >
-> **QQ Group Digest (v2.2.0)** is a local-first, privacy-focused assistant for high-volume QQ group chats — built with **FastAPI**, **SQLite WAL + FTS5**, **APScheduler**, **OneBot v11**, and a **Vue 3 + Vite offline SPA** (zero external CDN, zero Node.js required at daily runtime).
+> **QQ Group Digest (v2.3.0)** is a local-first, privacy-focused assistant for high-volume QQ group chats — built with **FastAPI**, **SQLite WAL + FTS5**, **APScheduler**, **OneBot v11**, and a **Vue 3 + Vite offline SPA** (zero external CDN, zero Node.js required at daily runtime).
 >
 > - **Zero-Token Collection**: Silently archives whitelisted group messages into local SQLite (WAL + FTS5 trigram full-text index) with zero LLM consumption during ingestion; supports paginated offline catch-up (up to 5,000 messages), timeline gap backfill, per-group sender whitelists (with on-demand QQ member roster sync), and manual `.txt` imports.
 > - **Read-Only Account Safety**: Enforces strict read-only protection by default so no automated messages are ever sent back to QQ groups.
@@ -24,6 +24,15 @@
 专为每日上千条消息的高活跃 QQ 群打造的 Windows 本地效率工具。无需云服务器、无需 Docker，在个人电脑上即可全自动静默收集白名单群聊消息；需要回顾时一键调用 **Magpie 代理（如 WorkBuddy DeepSeek / Codex / Claude 等）** 或任意 OpenAI 兼容接口，把水群闲聊一句带过，将高价值知识、工具链接、实操经验详细提炼并**适当引用群友原话**，永久存档为 Obsidian 兼容的 Markdown 日报；还可以直接在日报里**划词引用 / 一键追问**，沉淀为可分类、可检索的个人知识库。
 
 ---
+
+## v2.3.0 模型监控、调用诊断与系统体检
+
+左侧菜单新增 **📈 模型监控与诊断**（控制台 Token 卡片右上角也新增快捷直达入口），并无损升级 SQLite Schema 至 **v7**（为 `token_usage` 补齐 `status / ttft_ms / retries / error_type / error_message / cache_hit` 遥测字段，完整兼容 `app.maintenance` 私密快照与恢复）：
+
+- **离线 SVG 趋势图与多维分布**：支持 7 / 14 / 30 天时间窗口切换，纯离线 SVG 渲染每日 Prompt / Completion 堆叠柱状图与失败标记，支持点击某日直达当日流水；同步展示按业务类型（日报总结 / 知识整合 / 智能问答 / 连通测试）与按群聊的消耗分布占比。
+- **模型性能与稳定性榜单**：自动统计各模型的调用次数、成功率、重试率、流式首字延迟（TTFT）等级、平均总耗时与输出吞吐（`tok/s`），支持点击表头自由排序。
+- **全链路调用流水与失败排障日志**：支持按状态（成功 / 失败 / 缓存命中）、模型、业务类型、错误分类、指定日期筛选与分页；失败记录自动按 `timeout / connect / rate_limit / server_error / auth_error / bad_request / stream_abort / empty_response` 归类，附带中文排查建议与一键复制诊断摘要。
+- **一键系统健康体检 & 分段缓存可视化管理**：一键检查 SQLite 完整性与外键、Markdown 归档一致性（发现漂移可直接一键无损修复）、近 24 小时调用稳定性、可选实时模型网关连通测速、磁盘占用构成；支持可视化查看 `ChunkCache` 分段提炼缓存预览、单条删除、按 3 天过期清理或全量清空。
 
 ## v2.2.0 跨日报知识整合与长文并排对照阅读
 
@@ -202,10 +211,10 @@
 │   ├── factory.py           # FastAPI 应用工厂、生命周期与路由注册
 │   ├── container.py         # 依赖注入容器（集中装配配置/存储/服务/协议端）
 │   ├── paths.py             # 统一运行时路径管理（支持测试全隔离）
-│   ├── api/                 # 按业务域拆分的 REST / SSE 路由（dashboard/groups/summaries/archives/syntheses/knowledge/qa/search/settings/onebot/backup/media/meta/pages）
-│   ├── services/            # 领域服务（TaskManager、SynthesisService、KnowledgeService、QaService、SearchService、GroupService、BackupService、AvatarService）
-│   ├── storage/             # SQLite WAL 连接池、版本化迁移（v1→v6 + FTS5）与独立 Repository
-│   ├── llm/                 # 纯 HTTP/SSE 传输层（断流自动重试）、分段缓存、Map-Reduce 管线与门面客户端
+│   ├── api/                 # 按业务域拆分的 REST / SSE 路由（dashboard/groups/summaries/archives/syntheses/knowledge/qa/search/monitor/settings/onebot/backup/media/meta/pages）
+│   ├── services/            # 领域服务（TaskManager、MonitorService、SynthesisService、KnowledgeService、QaService、SearchService、GroupService、BackupService、AvatarService）
+│   ├── storage/             # SQLite WAL 连接池、版本化迁移（v1→v7 + FTS5）与独立 Repository
+│   ├── llm/                 # 纯 HTTP/SSE 传输层（TTFT/重试/错误分类遥测）、分段缓存、Map-Reduce 管线与门面客户端
 │   ├── onebot/              # OneBot v11 传输与只读护栏、分页补抓引擎、私聊指令路由、完整群成员同步
 │   ├── parsers/             # QQ 表情映射、OneBot 消息段解析与导出 TXT 解析
 │   ├── prompts/             # 总结风格预设、知识整合与问答系统 Prompt 模板
@@ -218,9 +227,9 @@
 │   ├── tz.py                # 独立时区工具（默认 Asia/Shanghai）
 │   └── sample_data.py       # 内置模拟群聊数据生成器
 ├── frontend/                # Vue 3 + Vite 离线 SPA 前端源码（开发修改处）
-│   ├── src/views/           # 8 大视图（控制台 / 历史归档 / 知识收藏 / 知识整合 / 历史提问库 / 跨群检索与问答 / 导入 / 系统设置）
+│   ├── src/views/           # 9 大视图（控制台 / 历史归档 / 知识收藏 / 知识整合 / 历史提问库 / 跨群检索与问答 / 导入 / 模型监控与诊断 / 系统设置）
 │   ├── src/components/      # 复用组件（CompareDock、ReadingOutline、SynthesisBuilderModal、ChatTimeline、QaThreadPanel、QuoteAskDrawer、MemberPickerModal 等）
-│   └── src/core/            # API 封装、状态管理、并排对照/大纲阅读增强、Markdown 渲染与时区工具
+│   └── src/core/            # API 封装、状态管理、监控离线 SVG 图表、并排对照/大纲阅读增强、Markdown 渲染与时区工具
 ├── static/dist/             # Vite 预编译离线静态产物（日常 start.bat 直接托管，无需 Node）
 ├── tests/                   # 按模块拆分的 pytest 自动化测试套件（100% tmp_path 隔离）
 ├── start.bat                # 单启总结助手
