@@ -21,6 +21,19 @@ const loadingOverview = ref(false);
 const overview = ref(null);
 const hoveredBarIndex = ref(null);
 const selectedDate = ref("");
+const backendOutdated = ref(false);
+
+function handleMonitorApiError(prefix, err) {
+  const msg = String(err?.message || "");
+  if (msg === "Not Found" || /\b404\b/.test(msg)) {
+    if (!backendOutdated.value) {
+      backendOutdated.value = true;
+      showToast("后端似乎仍在运行旧版本（缺少监控接口），请双击 start.bat / start_all.bat 重启后再刷新", "error");
+    }
+    return;
+  }
+  showToast(`${prefix}: ${msg}`, "error");
+}
 
 // 模型榜单排序
 const modelSortKey = ref("total_tokens");
@@ -121,8 +134,9 @@ async function loadOverview() {
   loadingOverview.value = true;
   try {
     overview.value = await api(`/api/monitor/overview?days=${windowDays.value}`);
+    backendOutdated.value = false;
   } catch (err) {
-    showToast(`加载监控总览失败: ${err.message}`, "error");
+    handleMonitorApiError("加载监控总览失败", err);
   } finally {
     loadingOverview.value = false;
   }
@@ -145,8 +159,9 @@ async function loadLogs(resetOffset = false) {
     params.set("limit", String(logFilters.limit));
     params.set("offset", String(logFilters.offset));
     logsData.value = await api(`/api/monitor/logs?${params.toString()}`);
+    backendOutdated.value = false;
   } catch (err) {
-    showToast(`加载调用流水失败: ${err.message}`, "error");
+    handleMonitorApiError("加载调用流水失败", err);
   } finally {
     loadingLogs.value = false;
   }
@@ -157,6 +172,7 @@ async function loadHealth(probeLlm = false) {
   probingLlm.value = probeLlm;
   try {
     healthData.value = await api(`/api/monitor/health?probe_llm=${probeLlm ? "true" : "false"}`);
+    backendOutdated.value = false;
     if (probeLlm) {
       const ok = healthData.value?.probe_llm?.ok;
       showToast(
@@ -167,7 +183,7 @@ async function loadHealth(probeLlm = false) {
       );
     }
   } catch (err) {
-    showToast(`执行健康体检失败: ${err.message}`, "error");
+    handleMonitorApiError("执行健康体检失败", err);
   } finally {
     loadingHealth.value = false;
     probingLlm.value = false;
@@ -178,8 +194,9 @@ async function loadCache() {
   loadingCache.value = true;
   try {
     cacheData.value = await api("/api/monitor/cache?limit=120");
+    backendOutdated.value = false;
   } catch (err) {
-    showToast(`读取分段缓存失败: ${err.message}`, "error");
+    handleMonitorApiError("读取分段缓存失败", err);
   } finally {
     loadingCache.value = false;
   }
@@ -377,6 +394,17 @@ onMounted(async () => {
     </div>
 
     <!-- 顶部 4 张核心 KPI 卡片 -->
+    <div v-if="backendOutdated" class="health-banner warn" style="margin-bottom: 0;">
+      <div>
+        <strong>⚠️ 检测到后端仍在运行旧版本（缺少 /api/monitor 接口）</strong>
+        <div class="small muted">
+          前端页面已是最新版本，但后台 Python 进程尚未重启。请双击 <code>start.bat</code> 或
+          <code>start_all.bat</code>（新版启动器会自动停止旧后端并重启）后刷新页面。
+        </div>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" @click="refreshAll">🔄 重试连接</button>
+    </div>
+
     <div class="stats-grid">
       <div class="stat-card">
         <div class="stat-card-top">
