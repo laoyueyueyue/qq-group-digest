@@ -1,19 +1,20 @@
 <script setup>
-import { collect } from "@/core/knowledge";
 import { computed, nextTick, ref, watch } from "vue";
+import QaComposer from "@/components/qa/QaComposer.vue";
+import QaThreadHeader from "@/components/qa/QaThreadHeader.vue";
+import QaTurnItem from "@/components/qa/QaTurnItem.vue";
 import { api, apiJson, streamSsePost } from "@/core/api";
-import { highlightHtmlKeywords, matchesAllTerms, parseFilterTerms, renderMarkdown } from "@/core/markdown";
+import { collect } from "@/core/knowledge";
+import { matchesAllTerms, parseFilterTerms, renderMarkdown } from "@/core/markdown";
 import { isComparePinned, togglePinCompareItem } from "@/core/reading";
 import {
   notifyQaChanged,
-  openArchiveInTab,
   refreshAvailableModels,
   setLastUsedQaModel,
   showToast,
   store,
 } from "@/core/store";
-import { formatTime } from "@/core/time";
-import { copyToClipboard, escapeHtml } from "@/core/utils";
+import { escapeHtml } from "@/core/utils";
 
 const props = defineProps({
   sessionId: { type: Number, default: null },
@@ -114,15 +115,36 @@ const showReadingBar = computed(
   () => turns.value.length >= 2 || (props.enableReadingTools && turns.value.length >= 1)
 );
 
-function renderQuestionHtml(text) {
-  const safe = escapeHtml(String(text || "")).replace(/\n/g, "<br>");
-  return filterTerms.value.length ? highlightHtmlKeywords(safe, filterTerms.value) : safe;
-}
+const modelOptions = computed(() => {
+  const seen = new Set();
+  const list = [];
+  const push = (m) => {
+    const v = String(m || "").trim();
+    if (v && !seen.has(v)) {
+      seen.add(v);
+      list.push(v);
+    }
+  };
+  push(selectedModel.value);
+  push(store.lastUsedQaModel);
+  push(store.meta.llm_model);
+  push(store.meta.llm_map_model);
+  for (const m of store.availableModels) push(m);
+  return list;
+});
 
-function renderAnswerHtml(md) {
-  const html = renderMarkdown(md || "");
-  return filterTerms.value.length ? highlightHtmlKeywords(html, filterTerms.value) : html;
-}
+const activeQuoteText = computed(
+  () => session.value?.quoted_text || props.draft?.quotedText || ""
+);
+const activeQuoteSection = computed(
+  () => session.value?.quote_section || props.draft?.quoteSection || ""
+);
+const activeSummaryId = computed(
+  () => session.value?.summary_id ?? props.draft?.summaryId ?? null
+);
+const activeSummaryTitle = computed(
+  () => session.value?.summary_title || props.draft?.summaryTitle || ""
+);
 
 function isTurnCollapsed(turnKey) {
   return collapsedTurnKeys.value.has(turnKey);
@@ -140,18 +162,15 @@ function toggleTurnCollapse(turnKey) {
 function toggleAllAnswersCollapse() {
   const nextCollapsed = !allAnswersCollapsed.value;
   allAnswersCollapsed.value = nextCollapsed;
-  if (nextCollapsed) {
-    collapsedTurnKeys.value = new Set(turns.value.filter((t) => t.assistantMsg).map((t) => t.key));
-  } else {
-    collapsedTurnKeys.value = new Set();
-  }
+  collapsedTurnKeys.value = nextCollapsed
+    ? new Set(turns.value.filter((t) => t.assistantMsg).map((t) => t.key))
+    : new Set();
 }
 
 function jumpToTurn(turn) {
   if (!turn || !scrollEl.value) return;
   prevTurnScrollTop.value = scrollEl.value.scrollTop;
   activeTurnAnchor.value = turn.anchorId;
-  // 跳到目标轮次时自动展开它的回答
   if (collapsedTurnKeys.value.has(turn.key)) {
     const next = new Set(collapsedTurnKeys.value);
     next.delete(turn.key);
@@ -189,11 +208,11 @@ function pinTurn(turn) {
   const aText = turn.assistantMsg?.content || "";
   const parts = [];
   if (qText) {
-    parts.push(`<blockquote><p><strong>🙋 Q${turn.turnNumber}：</strong>${escapeHtml(qText).replace(/\n/g, "<br>")}</p></blockquote>`);
+    parts.push(
+      `<blockquote><p><strong>🙋 Q${turn.turnNumber}：</strong>${escapeHtml(qText).replace(/\n/g, "<br>")}</p></blockquote>`
+    );
   }
-  if (aText) {
-    parts.push(renderMarkdown(aText));
-  }
+  if (aText) parts.push(renderMarkdown(aText));
   const plainParts = [];
   if (qText) plainParts.push(`Q${turn.turnNumber}：${qText}`);
   if (aText) plainParts.push(aText);
@@ -208,43 +227,6 @@ function pinTurn(turn) {
     sourceAction: sid ? { type: "qa", id: sid, anchorId: turn.anchorId } : null,
   });
 }
-
-const SOURCE_LABELS = {
-  summary_quote: "📝 日报引用追问",
-  group_qa: "💬 单群记录问答",
-  cross_group_qa: "🌐 跨群联合问答",
-};
-
-const modelOptions = computed(() => {
-  const seen = new Set();
-  const list = [];
-  const push = (m) => {
-    const v = String(m || "").trim();
-    if (v && !seen.has(v)) {
-      seen.add(v);
-      list.push(v);
-    }
-  };
-  push(selectedModel.value);
-  push(store.lastUsedQaModel);
-  push(store.meta.llm_model);
-  push(store.meta.llm_map_model);
-  for (const m of store.availableModels) push(m);
-  return list;
-});
-
-const activeQuoteText = computed(
-  () => session.value?.quoted_text || props.draft?.quotedText || ""
-);
-const activeQuoteSection = computed(
-  () => session.value?.quote_section || props.draft?.quoteSection || ""
-);
-const activeSummaryId = computed(
-  () => session.value?.summary_id ?? props.draft?.summaryId ?? null
-);
-const activeSummaryTitle = computed(
-  () => session.value?.summary_title || props.draft?.summaryTitle || ""
-);
 
 function scrollToBottom() {
   nextTick(() => {
@@ -368,18 +350,13 @@ async function onRefreshModels() {
 
 function collectTurn(answer) {
   const qid = answer.context_refs?.question_id;
-  const question = [...messages.value].reverse().find(m =>
-    m.role === "user" && m.id < answer.id && (!qid || qid === m.id)
-  );
+  const question = [...messages.value]
+    .reverse()
+    .find((m) => m.role === "user" && m.id < answer.id && (!qid || qid === m.id));
   const preview = question
     ? `提问\n\n${question.content}\n\n回答\n\n${answer.content}`
     : answer.content;
   collect("qa", answer.id, question?.content || session.value?.title, preview);
-}
-
-async function copyAnswer(text) {
-  const ok = await copyToClipboard(text);
-  showToast(ok ? "已复制回答内容" : "复制失败", ok ? "success" : "error");
 }
 
 async function sendQuestion() {
@@ -395,7 +372,6 @@ async function sendQuestion() {
   liveModel.value = model;
 
   try {
-    // 若当前处于草稿模式，先创建持久化会话
     if (!session.value) {
       const d = props.draft || {};
       const tags = tagsInput.value
@@ -479,13 +455,6 @@ async function sendQuestion() {
   }
 }
 
-function onComposerKeydown(e) {
-  if (e.key === "Enter" && !e.shiftKey) {
-    e.preventDefault();
-    sendQuestion();
-  }
-}
-
 defineExpose({
   attachFollowupQuote(quoteText) {
     pendingTurnQuote.value = quoteText || "";
@@ -495,96 +464,22 @@ defineExpose({
 
 <template>
   <div class="qa-thread-shell">
-    <!-- 顶部标题、分类标签与操作栏 -->
-    <div class="qa-thread-header">
-      <div class="qa-thread-header-top">
-        <input
-          v-model="titleInput"
-          type="text"
-          class="qa-title-input"
-          placeholder="问答主题（留空将自动按首问生成）"
-          @blur="saveMetaChanges"
-          @keydown.enter="$event.target.blur()"
-        />
-        <div class="reader-actions" style="flex-shrink: 0;">
-          <button
-            v-if="session"
-            type="button"
-            class="btn btn-ghost btn-sm"
-            :title="session.pinned ? '取消置顶' : '置顶会话'"
-            @click="togglePin"
-          >
-            {{ session.pinned ? "⭐ 已置顶" : "☆ 置顶" }}
-          </button>
-          <button
-            v-if="activeSummaryId"
-            type="button"
-            class="btn btn-secondary btn-sm"
-            title="回到这篇关联的日报归档"
-            @click="openArchiveInTab(activeSummaryId)"
-          >
-            📖 原日报
-          </button>
-          <button
-            v-if="showJumpToHistory && session"
-            type="button"
-            class="btn btn-ghost btn-sm"
-            title="在左侧「历史提问库」中全屏查看"
-            @click="emit('jumpToHistory', session.id)"
-          >
-            🗂️ 提问库
-          </button>
-          <a
-            v-if="session"
-            class="btn btn-ghost btn-sm"
-            :href="`/api/qa/sessions/${session.id}/export`"
-            download
-            title="导出本段多轮问答为 Markdown"
-          >
-            ⬇️ .md
-          </a>
-          <button
-            v-if="session"
-            type="button"
-            class="btn btn-danger btn-sm"
-            title="删除这条问答记录"
-            @click="onDelete"
-          >
-            🗑️
-          </button>
-          <button
-            v-if="showCloseButton"
-            type="button"
-            class="btn btn-ghost btn-sm"
-            @click="emit('close')"
-          >
-            ✕
-          </button>
-        </div>
-      </div>
-
-      <div class="qa-thread-meta-row">
-        <span class="pill pill-info pill-compact">
-          {{ SOURCE_LABELS[session?.source_type || draft?.sourceType || "summary_quote"] || "💬 AI 追问" }}
-        </span>
-        <span v-if="activeSummaryTitle" class="muted">📄 {{ activeSummaryTitle }}</span>
-        <input
-          v-model="categoryInput"
-          type="text"
-          class="qa-inline-input"
-          placeholder="专题分类（如 投研）"
-          @blur="saveMetaChanges"
-        />
-        <input
-          v-model="tagsInput"
-          type="text"
-          class="qa-inline-input"
-          style="max-width: 190px;"
-          placeholder="标签（逗号分隔，如 东瑞,风控）"
-          @blur="saveMetaChanges"
-        />
-      </div>
-    </div>
+    <QaThreadHeader
+      v-model:title="titleInput"
+      v-model:category="categoryInput"
+      v-model:tags="tagsInput"
+      :session="session"
+      :draft="draft"
+      :active-summary-id="activeSummaryId"
+      :active-summary-title="activeSummaryTitle"
+      :show-close-button="showCloseButton"
+      :show-jump-to-history="showJumpToHistory"
+      @save-meta="saveMetaChanges"
+      @toggle-pin="togglePin"
+      @delete="onDelete"
+      @close="emit('close')"
+      @jump-to-history="(id) => emit('jumpToHistory', id)"
+    />
 
     <!-- 引用原文卡片 -->
     <div v-if="activeQuoteText" class="qa-quote-banner">
@@ -608,14 +503,7 @@ defineExpose({
         <span v-if="filterTerms.length" class="small muted">
           命中 <strong>{{ filteredTurns.length }}</strong> / {{ turns.length }} 轮
         </span>
-        <button
-          v-if="turnFilter"
-          type="button"
-          class="kb-link"
-          @click="turnFilter = ''"
-        >
-          清空
-        </button>
+        <button v-if="turnFilter" type="button" class="kb-link" @click="turnFilter = ''">清空</button>
         <button
           type="button"
           class="reading-tool-btn"
@@ -651,9 +539,7 @@ defineExpose({
 
     <!-- 多轮消息流 -->
     <div ref="scrollEl" class="qa-messages-scroll">
-      <div v-if="loading" class="empty-state" style="padding: 40px 0;">
-        ⏳ 正在加载历史对话...
-      </div>
+      <div v-if="loading" class="empty-state" style="padding: 40px 0;">⏳ 正在加载历史对话...</div>
 
       <div v-else-if="!messages.length && !streaming" class="empty-state" style="padding: 40px 16px;">
         <div style="font-size: 30px; margin-bottom: 8px;">💡</div>
@@ -671,81 +557,17 @@ defineExpose({
           <button type="button" class="btn btn-secondary btn-sm" @click="turnFilter = ''">清空筛选</button>
         </div>
 
-        <div
+        <QaTurnItem
           v-for="turn in filteredTurns"
-          :id="turn.anchorId"
           :key="turn.key"
-          class="qa-turn-block"
-        >
-          <div v-if="turn.userMsg" class="qa-turn-user">
-            <div v-if="turn.userMsg.quoted_text" class="qa-turn-quote">📌 引用：{{ turn.userMsg.quoted_text }}</div>
-            <div style="white-space: pre-wrap;" v-html="renderQuestionHtml(turn.userMsg.content)"></div>
-            <div class="qa-turn-meta">
-              <span class="qa-turn-num">Q{{ turn.turnNumber }}</span>
-              <button class="kb-link" type="button" @click="pinTurn(turn)">
-                {{ isTurnPinned(turn) ? "📌 已钉对照" : "📌 对照本轮" }}
-              </button>
-              <button class="kb-link" type="button" @click="collect('qa', turn.userMsg.id, turn.userMsg.content, turn.userMsg.content)">☆ 收藏提问</button>
-              <span>{{ formatTime(turn.userMsg.created_at, store.activeTimeZone) }}</span>
-            </div>
-          </div>
-
-          <div v-if="turn.assistantMsg" class="qa-turn-assistant">
-            <div class="qa-turn-assistant-head">
-              <span class="kb-line" style="gap: 6px;">
-                <span v-if="!turn.userMsg" class="qa-turn-num">Q{{ turn.turnNumber }}</span>
-                <span>🤖 <strong>{{ turn.assistantMsg.model || "AI" }}</strong></span>
-              </span>
-              <div class="kb-line">
-                <button
-                  class="kb-link"
-                  type="button"
-                  title="钉住本轮提问与回答到右侧并排对照"
-                  @click="pinTurn(turn)"
-                >
-                  {{ isTurnPinned(turn) ? "📌 已钉对照" : "📌 对照" }}
-                </button>
-                <button
-                  class="kb-link"
-                  type="button"
-                  @click="toggleTurnCollapse(turn.key)"
-                >
-                  {{ isTurnCollapsed(turn.key) ? "展开回答 ⌄" : "收起回答 ⌃" }}
-                </button>
-                <button class="kb-link" type="button" @click="collectTurn(turn.assistantMsg)">☆ 收藏本轮</button>
-                <span v-if="turn.assistantMsg.total_tokens">⚡ {{ turn.assistantMsg.total_tokens.toLocaleString() }} Token</span>
-                <span v-if="turn.assistantMsg.context_refs?.matched_messages">
-                  💬 参考 {{ turn.assistantMsg.context_refs.matched_messages }} 条群消息
-                </span>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm"
-                  style="padding: 2px 7px; font-size: 11px;"
-                  @click="copyAnswer(turn.assistantMsg.content)"
-                >
-                  📋 复制
-                </button>
-              </div>
-            </div>
-
-            <div
-              v-if="isTurnCollapsed(turn.key)"
-              class="qa-answer-collapsed-bar"
-              @click="toggleTurnCollapse(turn.key)"
-            >
-              <span>已折叠回答（约 {{ (turn.assistantMsg.content || "").length }} 字）</span>
-              <span>点击展开 ⌄</span>
-            </div>
-            <template v-else>
-              <details v-if="turn.assistantMsg.reasoning" class="qa-reasoning-box">
-                <summary>💭 查看深度思考过程 ({{ turn.assistantMsg.reasoning.length }} 字)</summary>
-                <div class="qa-reasoning-body">{{ turn.assistantMsg.reasoning }}</div>
-              </details>
-
-              <article class="markdown-body" v-html="renderAnswerHtml(turn.assistantMsg.content)"></article>
-            </template>
-          </div>
-        </div>
+          :turn="turn"
+          :filter-terms="filterTerms"
+          :collapsed="isTurnCollapsed(turn.key)"
+          :pinned="isTurnPinned(turn)"
+          @pin="pinTurn"
+          @toggle-collapse="toggleTurnCollapse"
+          @collect-turn="collectTurn"
+        />
 
         <!-- 实时流式生成气泡 -->
         <div v-if="streaming" class="qa-turn-assistant">
@@ -759,67 +581,24 @@ defineExpose({
             <summary>💭 正在深度思考...</summary>
             <div class="qa-reasoning-body">{{ liveReasoning }}</div>
           </details>
-          <article
-            v-if="liveContent"
-            class="markdown-body"
-            v-html="renderMarkdown(liveContent)"
-          ></article>
+          <article v-if="liveContent" class="markdown-body" v-html="renderMarkdown(liveContent)"></article>
           <div v-else-if="!liveReasoning" class="muted small">正在检索上下文并连接模型...</div>
         </div>
       </template>
     </div>
 
-    <!-- 底部提问栏：选模型 + 选上下文模式 + 输入框 -->
-    <div class="qa-composer">
-      <div v-if="pendingTurnQuote" class="qa-turn-quote" style="margin-bottom: 0; display: flex; justify-content: space-between; gap: 8px;">
-        <span>📌 本轮追加引用：{{ pendingTurnQuote.slice(0, 110) }}{{ pendingTurnQuote.length > 110 ? "…" : "" }}</span>
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          style="padding: 0 6px; font-size: 11px;"
-          @click="pendingTurnQuote = ''"
-        >
-          ✕
-        </button>
-      </div>
-
-      <div class="qa-composer-controls">
-        <select v-model="selectedModel" title="选择本次回答使用的 AI 模型（支持每轮自由切换）">
-          <option v-for="m in modelOptions" :key="m" :value="m">🤖 {{ m }}</option>
-        </select>
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          :disabled="refreshingModels"
-          title="从 Magpie 实时拉取全部可用模型"
-          @click="onRefreshModels"
-        >
-          {{ refreshingModels ? "拉取中..." : "🔄 刷新模型" }}
-        </button>
-        <select v-model="selectedContextMode" title="选择回答参考范围" @change="saveMetaChanges">
-          <option value="hybrid">🧠 日报+群聊+深度分析（推荐）</option>
-          <option value="chat_strict">📚 严格群聊原文溯源</option>
-          <option value="cross_group">🌐 跨群联合检索分析</option>
-        </select>
-      </div>
-
-      <div class="qa-composer-input-row">
-        <textarea
-          v-model="questionInput"
-          rows="2"
-          placeholder="输入你的追问（Enter 发送，Shift+Enter 换行）..."
-          :disabled="streaming"
-          @keydown="onComposerKeydown"
-        ></textarea>
-        <button
-          type="button"
-          class="btn btn-primary"
-          :disabled="streaming || !questionInput.trim()"
-          @click="sendQuestion"
-        >
-          {{ streaming ? "生成中..." : "🚀 发送" }}
-        </button>
-      </div>
-    </div>
+    <QaComposer
+      v-model:selected-model="selectedModel"
+      v-model:selected-context-mode="selectedContextMode"
+      v-model:question="questionInput"
+      :model-options="modelOptions"
+      :pending-quote="pendingTurnQuote"
+      :streaming="streaming"
+      :refreshing-models="refreshingModels"
+      @clear-quote="pendingTurnQuote = ''"
+      @refresh-models="onRefreshModels"
+      @context-mode-change="saveMetaChanges"
+      @send="sendQuestion"
+    />
   </div>
 </template>

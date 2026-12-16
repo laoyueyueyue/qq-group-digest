@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { createServer } from "vite";
+import { createSSRApp } from "vue";
+import { renderToString } from "vue/server-renderer";
 import {
   buildDailyTrendChart,
   buildDiagnosisCopyText,
@@ -10,6 +14,8 @@ import {
   getLatencyLevel,
   sortModelMetrics,
 } from "../src/core/monitor.js";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
 
 test("格式化与延迟等级工具函数边界行为准确", () => {
   assert.equal(formatTokensCompact(0), "0");
@@ -99,4 +105,69 @@ test("模型性能榜单排序与诊断摘要复制文本正确", () => {
   assert.match(txt, /#42/);
   assert.match(txt, /响应超时/);
   assert.match(txt, /请调大超时时间/);
+});
+
+test("拆分后的监控、知识整合与问答子组件均可正常 SSR 渲染", async (t) => {
+  const server = await createServer({
+    root,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => server.close());
+  const load = (p) => server.ssrLoadModule("/src/" + p);
+
+  const { default: MonitorOverviewTab } = await load("components/monitor/MonitorOverviewTab.vue");
+  const { default: MonitorModelsTab } = await load("components/monitor/MonitorModelsTab.vue");
+  const { default: SynthesisSidebar } = await load("components/synthesis/SynthesisSidebar.vue");
+  const { default: SynthesisSourcesSection } = await load("components/synthesis/SynthesisSourcesSection.vue");
+  const { default: QaThreadHeader } = await load("components/qa/QaThreadHeader.vue");
+  const { default: QaTurnItem } = await load("components/qa/QaTurnItem.vue");
+  const { default: QaComposer } = await load("components/qa/QaComposer.vue");
+
+  const ovHtml = await renderToString(
+    createSSRApp(MonitorOverviewTab, { windowDays: 7, overview: { daily_trend: [], by_task_type: [], by_group: [], error_breakdown: [] } })
+  );
+  assert.match(ovHtml, /每日 Token 消耗趋势/);
+
+  const modHtml = await renderToString(
+    createSSRApp(MonitorModelsTab, {
+      windowDays: 7,
+      models: [{ model: "deepseek-chat", total_calls: 3, ok_calls: 3, error_calls: 0, cache_hits: 0, success_rate: 100, retry_rate: 0, avg_ttft_ms: 800, avg_duration_ms: 2100, tokens_per_sec: 42.5, prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500, last_used_at: 1700000000 }],
+    })
+  );
+  assert.match(modHtml, /deepseek-chat/);
+
+  const sbHtml = await renderToString(
+    createSSRApp(SynthesisSidebar, { items: [{ id: 1, mode: "topic", title: "测试专题", source_count: 2, total_tokens: 500, updated_at: 1700000000 }], total: 1 })
+  );
+  assert.match(sbHtml, /测试专题/);
+
+  const srcHtml = await renderToString(
+    createSSRApp(SynthesisSourcesSection, {
+      synthesisId: 1,
+      sources: [{ ref_key: "D1", source_kind: "summary", source_id: 10, source_title: "投研交流群日报", source_date: "2026-12-15", source_excerpt: "摘要", exists: true }],
+    })
+  );
+  assert.match(srcHtml, /\[D1\]/);
+
+  const hdrHtml = await renderToString(createSSRApp(QaThreadHeader, { title: "测试追问" }));
+  assert.match(hdrHtml, /qa-thread-header/);
+
+  const turnHtml = await renderToString(
+    createSSRApp(QaTurnItem, {
+      turn: {
+        turnNumber: 1,
+        key: "t-1",
+        anchorId: "qa-turn-1-1",
+        userMsg: { id: 1, content: "问题内容", created_at: 1700000000 },
+        assistantMsg: { id: 2, model: "deepseek-chat", content: "回答正文", total_tokens: 120 },
+      },
+    })
+  );
+  assert.match(turnHtml, /回答正文/);
+
+  const compHtml = await renderToString(
+    createSSRApp(QaComposer, { modelOptions: ["deepseek-chat"], selectedModel: "deepseek-chat", question: "hi" })
+  );
+  assert.match(compHtml, /deepseek-chat/);
 });

@@ -2,28 +2,23 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ReadingOutline from "@/components/ReadingOutline.vue";
 import SynthesisBuilderModal from "@/components/SynthesisBuilderModal.vue";
+import SynthesisSidebar from "@/components/synthesis/SynthesisSidebar.vue";
+import SynthesisSourcesSection from "@/components/synthesis/SynthesisSourcesSection.vue";
 import { api, apiJson } from "@/core/api";
-import { collect, showCitation } from "@/core/knowledge";
+import { collect } from "@/core/knowledge";
 import { renderDigestCards, renderMarkdown } from "@/core/markdown";
-import {
-  compareStore,
-  isComparePinned,
-  pinCompareItem,
-  togglePinCompareItem,
-  unpinCompareItem,
-  updateCompareItem,
-} from "@/core/reading";
-import { useArticleReading } from "@/core/useArticleReading";
+import { compareStore, isComparePinned, togglePinCompareItem } from "@/core/reading";
 import {
   openArchiveInTab,
   openQaHistorySession,
   openQuoteAskDrawer,
   showToast,
   store,
-  switchTab,
 } from "@/core/store";
+import { pinSynthesisSourceToCompare } from "@/core/synthesisCompare";
 import { formatTime } from "@/core/time";
-import { copyToClipboard, escapeHtml } from "@/core/utils";
+import { useArticleReading } from "@/core/useArticleReading";
+import { copyToClipboard } from "@/core/utils";
 
 const filterMode = ref("");
 const filterPinned = ref(false);
@@ -89,6 +84,22 @@ const wholeSynthesisPinned = computed(() => {
   return Boolean(sid && isComparePinned(`synthesis:${sid}:full`));
 });
 
+const sourceByRef = computed(() => {
+  const map = new Map();
+  for (const s of current.value?.sources || []) {
+    map.set(s.ref_key, s);
+  }
+  return map;
+});
+
+const taskPercent = computed(() => {
+  const t = activeTask.value;
+  if (!t) return 0;
+  const tot = Math.max(1, Number(t.total || 1));
+  const cur = Math.min(tot, Math.max(0, Number(t.current || 0)));
+  return Math.round((cur / tot) * 100);
+});
+
 function makeSynthesisContentClickHandler(rec) {
   const map = new Map((rec?.sources || []).map((s) => [s.ref_key, s]));
   return (ev) => {
@@ -136,149 +147,9 @@ function pinWholeSynthesis() {
   });
 }
 
-function cleanExcerptText(text) {
-  return String(text || "")
-    .replace(/(^|\s)#{1,6}\s+/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function renderFallbackSnapshotHtml(src) {
-  const clean = cleanExcerptText(src?.source_excerpt || "");
-  const note = src?.exists === false
-    ? '<p class="small muted">（原记录已删除，以下为生成整合时保留的摘要快照）</p>'
-    : "";
-  return `${note}<p>${escapeHtml(clean || "（无摘要快照）")}</p>`;
-}
-
-function isSourcePinned(src) {
-  const rec = current.value;
-  if (!rec || !src) return false;
-  return isComparePinned(`synthesis:${rec.id}:src-${src.ref_key}`);
-}
-
 async function pinSourceSnapshot(src) {
-  const rec = current.value;
-  if (!rec || !src) return;
-  const key = `synthesis:${rec.id}:src-${src.ref_key}`;
-  if (isComparePinned(key)) {
-    unpinCompareItem(key);
-    return;
-  }
-
-  const baseAction =
-    src.exists && src.source_kind === "summary"
-      ? { type: "archive", id: src.source_id }
-      : src.exists && src.source_kind === "qa"
-        ? { type: "qa", id: src.source_id }
-        : { type: "synthesis", id: rec.id, anchorId: `syn-src-${src.ref_key}` };
-
-  const baseMeta = `${KIND_LABELS[src.source_kind] || src.source_kind} · ${src.source_date || ""}`;
-
-  // 先立即展开占位，避免用户点击后等待卡顿
-  pinCompareItem({
-    key,
-    kind: "source",
-    badge: `[${src.ref_key}]`,
-    title: src.source_title || src.ref_key,
-    meta: baseMeta,
-    html: src.exists
-      ? '<p class="small muted">⏳ 正在加载完整原文内容…</p>'
-      : renderFallbackSnapshotHtml(src),
-    plainText: cleanExcerptText(src.source_excerpt || ""),
-    sourceAction: baseAction,
-  });
-
-  if (!src.exists) return;
-
-  try {
-    if (src.source_kind === "summary") {
-      const archive = await api(`/api/archives/${src.source_id}`);
-      const byQuote = new Map(
-        (archive.citations || []).map((c) => [
-          c.anchor.replace(/^>\s*/, "").replace(/\t/g, "  ").trim(),
-          c,
-        ])
-      );
-      updateCompareItem(key, {
-        title: `${archive.group_name} · ${archive.summary_date}`,
-        meta: `原日报 · ${archive.message_count || 0} 条消息`,
-        html: renderMarkdown(archive.content || "", byQuote),
-        plainText: archive.content || "",
-        onContentClick(ev) {
-          const cite = ev.target?.closest?.("[data-citation]");
-          if (!cite) return;
-          const refItem = (archive.citations || []).find(
-            (c) => c.id === Number(cite.dataset.citation)
-          );
-          if (refItem) showCitation(archive, refItem);
-        },
-      });
-    } else if (src.source_kind === "qa") {
-      const qa = await api(`/api/qa/sessions/${src.source_id}`);
-      const turnsHtml = (qa.messages || [])
-        .map((m) =>
-          m.role === "user"
-            ? `<blockquote><p><strong>🙋 提问：</strong>${escapeHtml(m.content || "").replace(/\n/g, "<br>")}</p></blockquote>`
-            : renderMarkdown(m.content || "")
-        )
-        .join("\n");
-      const plain = (qa.messages || [])
-        .map((m) => `${m.role === "user" ? "提问" : "回答"}：\n${m.content || ""}`)
-        .join("\n\n");
-      updateCompareItem(key, {
-        title: qa.title || src.source_title || src.ref_key,
-        meta: `原问答 · ${(qa.messages || []).length} 条消息`,
-        html: turnsHtml || renderFallbackSnapshotHtml(src),
-        plainText: plain || cleanExcerptText(src.source_excerpt || ""),
-      });
-    } else if (src.source_kind === "favorite") {
-      const listRes = await api("/api/favorites?limit=100");
-      const fav = (listRes?.items || []).find((f) => f.id === src.source_id);
-      if (fav) {
-        const noteHtml = fav.note
-          ? `<blockquote><p><strong>📝 备注：</strong>${escapeHtml(fav.note).replace(/\n/g, "<br>")}</p></blockquote>`
-          : "";
-        updateCompareItem(key, {
-          title: fav.title || src.source_title || src.ref_key,
-          meta: `知识收藏 · ${fav.category || src.source_date || ""}`,
-          html: `${noteHtml}${renderMarkdown(fav.content || "")}`,
-          plainText: [fav.note ? `备注：${fav.note}` : "", fav.content || ""].filter(Boolean).join("\n\n"),
-        });
-      } else {
-        updateCompareItem(key, { html: renderFallbackSnapshotHtml(src) });
-      }
-    }
-  } catch (err) {
-    updateCompareItem(key, {
-      html: `<p class="small kb-error">加载完整原文失败（${escapeHtml(err.message || "未知错误")}），已回退摘要：</p>${renderFallbackSnapshotHtml(src)}`,
-    });
-  }
+  await pinSynthesisSourceToCompare(current.value, src);
 }
-
-const sourceByRef = computed(() => {
-  const map = new Map();
-  for (const s of current.value?.sources || []) {
-    map.set(s.ref_key, s);
-  }
-  return map;
-});
-
-const taskPercent = computed(() => {
-  const t = activeTask.value;
-  if (!t) return 0;
-  const tot = Math.max(1, Number(t.total || 1));
-  const cur = Math.min(tot, Math.max(0, Number(t.current || 0)));
-  return Math.round((cur / tot) * 100);
-});
-
-const KIND_LABELS = {
-  summary: "日报",
-  favorite: "收藏",
-  qa: "问答",
-};
 
 function hideSelectionPop() {
   selectionPop.value.visible = false;
@@ -356,11 +227,9 @@ async function saveRename() {
 async function togglePin() {
   if (!current.value) return;
   try {
-    const updated = await apiJson(
-      `/api/syntheses/${current.value.id}`,
-      "PATCH",
-      { pinned: !current.value.pinned }
-    );
+    const updated = await apiJson(`/api/syntheses/${current.value.id}`, "PATCH", {
+      pinned: !current.value.pinned,
+    });
     current.value = updated;
     await loadList(updated.id);
     showToast(updated.pinned ? "已置顶" : "已取消置顶", "success");
@@ -415,7 +284,6 @@ function jumpToSource(src) {
     openQaHistorySession(src.source_id);
     return;
   }
-  // 收藏或已删除来源：高亮底部卡片并展示快照详情
   highlightedRef.value = src.ref_key;
   previewSource.value = src;
   const el = document.getElementById(`syn-src-${src.ref_key}`);
@@ -489,9 +357,10 @@ function onArticleMouseUp() {
     return;
   }
   const rect = range.getBoundingClientRect();
-  const secEl = (range.commonAncestorContainer.nodeType === 1
-    ? range.commonAncestorContainer
-    : range.commonAncestorContainer.parentElement
+  const secEl = (
+    range.commonAncestorContainer.nodeType === 1
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement
   )?.closest?.("[data-section-title]");
   selectionPop.value = {
     visible: true,
@@ -660,67 +529,18 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="syn-layout" :class="{ 'is-list-collapsed': listCollapsed }">
-      <!-- 左侧历史整合清单 -->
-      <aside v-if="!listCollapsed" class="syn-sidebar">
-        <div class="card syn-filter-box">
-          <input
-            v-model="filterKeyword"
-            type="text"
-            aria-label="搜索知识整合"
-            placeholder="搜索标题、专题或正文..."
-          />
-          <div class="syn-mode-tabs">
-            <button type="button" class="syn-chip" :class="{ active: filterMode === '' }" @click="filterMode = ''">
-              全部 ({{ total }})
-            </button>
-            <button type="button" class="syn-chip" :class="{ active: filterMode === 'period' }" @click="filterMode = 'period'">
-              📅 周期综述
-            </button>
-            <button type="button" class="syn-chip" :class="{ active: filterMode === 'topic' }" @click="filterMode = 'topic'">
-              🧭 专题整合
-            </button>
-            <button type="button" class="syn-chip" :class="{ active: filterPinned }" @click="filterPinned = !filterPinned">
-              📌 仅看置顶
-            </button>
-          </div>
-        </div>
-
-        <div class="syn-list">
-          <div v-if="listLoading && !items.length" class="card small muted" style="padding: 16px; text-align: center">
-            加载中…
-          </div>
-          <div v-else-if="!items.length" class="card empty-state" style="padding: 20px">
-            <p class="muted small">还没有跨日报知识整合记录。</p>
-            <button type="button" class="btn btn-primary btn-sm" style="margin-top: 8px" @click="openBuilder()">
-              立即创建第一份整合
-            </button>
-          </div>
-          <button
-            v-for="item in items"
-            v-else
-            :key="item.id"
-            type="button"
-            class="syn-list-item"
-            :class="{ active: current && current.id === item.id }"
-            @click="openSynthesis(item.id)"
-          >
-            <div class="kb-line">
-              <span class="pill pill-info pill-compact">
-                {{ item.mode === "topic" ? "专题" : "周期" }}
-              </span>
-              <span v-if="item.pinned" class="small">📌</span>
-              <span class="small muted" style="margin-left: auto">{{ item.source_count }} 份素材</span>
-            </div>
-            <div class="syn-list-title">{{ item.title }}</div>
-            <div class="small muted">
-              {{ item.period_label || item.topic_query || (item.group_names || []).join("、") }}
-            </div>
-            <div class="small muted">
-              {{ formatTime(item.updated_at || item.created_at, store.activeTimeZone) }} · {{ item.total_tokens }} Token
-            </div>
-          </button>
-        </div>
-      </aside>
+      <SynthesisSidebar
+        v-if="!listCollapsed"
+        v-model:filter-mode="filterMode"
+        v-model:filter-pinned="filterPinned"
+        v-model:filter-keyword="filterKeyword"
+        :loading="listLoading"
+        :items="items"
+        :total="total"
+        :active-id="current?.id ?? null"
+        @select="openSynthesis"
+        @create="openBuilder()"
+      />
 
       <!-- 右侧阅读器 -->
       <main class="card syn-reader">
@@ -780,11 +600,7 @@ onBeforeUnmount(() => {
               </button>
               <button type="button" class="btn btn-secondary btn-sm" @click="saveFavorite()">⭐ 收藏整篇</button>
               <button type="button" class="btn btn-ghost btn-sm" @click="copyMarkdown">📋 复制</button>
-              <a
-                class="btn btn-ghost btn-sm"
-                download
-                :href="`/api/syntheses/${current.id}/download`"
-              >
+              <a class="btn btn-ghost btn-sm" download :href="`/api/syntheses/${current.id}/download`">
                 ⬇️ 下载 .md
               </a>
               <button type="button" class="kb-link kb-error" @click="removeCurrent">删除</button>
@@ -832,66 +648,14 @@ onBeforeUnmount(() => {
             />
           </div>
 
-          <!-- 引用来源清单 -->
-          <section v-if="(current.sources || []).length" class="syn-sources-panel">
-            <div class="kb-line" style="justify-content: space-between">
-              <h3>📎 引用来源清单（{{ current.sources.length }}）</h3>
-              <span class="small muted">点击正文中的 [D#] / [F#] / [Q#] 角标或下方卡片可回查出处</span>
-            </div>
-            <div class="syn-sources-grid">
-              <div
-                v-for="src in current.sources"
-                :id="'syn-src-' + src.ref_key"
-                :key="src.ref_key"
-                class="syn-source-card"
-                :class="{ 'is-highlight': highlightedRef === src.ref_key }"
-              >
-                <div class="kb-line">
-                  <span class="syn-ref-badge" :class="{ 'is-missing': !src.exists }">[{{ src.ref_key }}]</span>
-                  <span class="pill pill-info pill-compact">{{ KIND_LABELS[src.source_kind] || src.source_kind }}</span>
-                  <span class="small muted">{{ src.source_date }}</span>
-                </div>
-                <strong>{{ src.source_title }}</strong>
-                <div class="syn-source-excerpt">{{ cleanExcerptText(src.source_excerpt) }}</div>
-                <div class="kb-line" style="margin-top: auto">
-                  <button
-                    v-if="src.exists && src.source_kind === 'summary'"
-                    type="button"
-                    class="kb-link"
-                    @click="openArchiveInTab(src.source_id)"
-                  >
-                    打开原日报 ↗
-                  </button>
-                  <button
-                    v-else-if="src.exists && src.source_kind === 'qa'"
-                    type="button"
-                    class="kb-link"
-                    @click="openQaHistorySession(src.source_id)"
-                  >
-                    查看原问答 ↗
-                  </button>
-                  <button
-                    v-else-if="src.exists && src.source_kind === 'favorite'"
-                    type="button"
-                    class="kb-link"
-                    @click="switchTab('favorites')"
-                  >
-                    前往知识收藏 ↗
-                  </button>
-                  <span v-else class="small muted">原记录已删除（已保留来源快照）</span>
-                  <button
-                    type="button"
-                    class="kb-link"
-                    style="margin-left: auto"
-                    title="在右侧对照栏加载完整原文并排对照"
-                    @click="pinSourceSnapshot(src)"
-                  >
-                    {{ isSourcePinned(src) ? "📌 已钉对照" : "📌 对照全文" }}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </section>
+          <SynthesisSourcesSection
+            :synthesis-id="current.id"
+            :sources="current.sources || []"
+            :highlighted-ref="highlightedRef"
+            :preview-source="previewSource"
+            @pin-source="pinSourceSnapshot"
+            @close-preview="previewSource = null"
+          />
         </template>
       </main>
     </div>
@@ -902,49 +666,17 @@ onBeforeUnmount(() => {
       class="selection-quote-popover"
       :style="{ left: selectionPop.x + 'px', top: selectionPop.y + 'px' }"
     >
-      <button type="button" class="btn btn-primary btn-sm" @click="askWithQuote(selectionPop.text, selectionPop.sectionTitle)">
+      <button
+        type="button"
+        class="btn btn-primary btn-sm"
+        @click="askWithQuote(selectionPop.text, selectionPop.sectionTitle)"
+      >
         💬 引用追问
       </button>
       <button type="button" class="btn btn-secondary btn-sm" @click="saveFavorite(selectionPop.text)">
         ⭐ 收藏片段
       </button>
       <button type="button" class="btn btn-ghost btn-sm" @click="hideSelectionPop">✕</button>
-    </div>
-
-    <!-- 来源快照预览弹窗（用于收藏来源或已删除来源） -->
-    <div v-if="previewSource" class="modal">
-      <div class="modal-backdrop" @click="previewSource = null"></div>
-      <div class="modal-dialog syn-source-dialog" role="dialog" aria-modal="true" aria-label="来源快照预览">
-        <div class="modal-header">
-          <div class="kb-line">
-            <span class="syn-ref-badge" :class="{ 'is-missing': !previewSource.exists }">[{{ previewSource.ref_key }}]</span>
-            <strong>{{ previewSource.source_title }}</strong>
-          </div>
-          <button type="button" class="btn btn-ghost btn-sm" @click="previewSource = null">✕</button>
-        </div>
-        <div class="syn-source-popover">
-          <div class="small muted">
-            类型：{{ KIND_LABELS[previewSource.source_kind] || previewSource.source_kind }}
-            · 来源：{{ previewSource.source_group_name }}
-            · 日期：{{ previewSource.source_date }}
-          </div>
-          <div class="kb-quote">{{ cleanExcerptText(previewSource.source_excerpt) || "（无摘要快照）" }}</div>
-          <div v-if="!previewSource.exists" class="small muted">
-            原始记录已被删除，当前显示的是生成整合时保存的来源快照。
-          </div>
-          <div class="kb-line" style="justify-content: flex-end">
-            <button
-              v-if="previewSource.exists && previewSource.source_kind === 'favorite'"
-              type="button"
-              class="btn btn-secondary btn-sm"
-              @click="previewSource = null; switchTab('favorites')"
-            >
-              前往知识收藏 ↗
-            </button>
-            <button type="button" class="btn btn-primary btn-sm" @click="previewSource = null">关闭</button>
-          </div>
-        </div>
-      </div>
     </div>
 
     <!-- 新建知识整合向导弹窗 -->
