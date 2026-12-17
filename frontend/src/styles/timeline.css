@@ -93,7 +93,13 @@
 }
 .gap-fill-btn:hover { background: #dbeafe; border-color: #2563eb; }
 
-.chat-group { display: flex; gap: 11px; align-items: flex-start; }
+.chat-group {
+  display: flex;
+  gap: 11px;
+  align-items: flex-start;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}
 
 .chat-avatar {
   position: relative;

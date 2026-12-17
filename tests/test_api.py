@@ -432,3 +432,20 @@ def test_sync_group_members_from_onebot_merges_silent_members(api_env, monkeypat
     assert r_list.status_code == 200
     assert r_list.json()["qq_roster_synced"] is True
     assert len(r_list.json()["members"]) == 2
+
+
+def test_preview_messages_supports_up_to_10000_limit(api_env, monkeypatch):
+    client, container = api_env
+    captured = []
+    orig_get = container.db.get_recent_messages
+
+    def spy_get(group_id, limit=100, allowed_senders=None):
+        captured.append(limit)
+        return orig_get(group_id, limit=limit, allowed_senders=allowed_senders)
+
+    monkeypatch.setattr(container.db, "get_recent_messages", spy_get)
+
+    assert client.get("/api/groups/90001/messages?limit=5000").status_code == 200
+    assert client.get("/api/groups/90001/messages?limit=10000").status_code == 200
+    assert client.get("/api/groups/90001/messages?limit=99999").status_code == 200
+    assert captured == [5000, 10000, 10000]

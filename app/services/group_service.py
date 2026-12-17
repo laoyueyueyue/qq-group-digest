@@ -112,7 +112,7 @@ class GroupService:
         configured_allowed = cfg.get_allowed_senders(group_id)
         effective_allowed = [] if include_all else configured_allowed
         msgs = self.db.get_recent_messages(
-            group_id, limit=min(3000, max(1, limit)), allowed_senders=effective_allowed
+            group_id, limit=min(10000, max(1, limit)), allowed_senders=effective_allowed
         )
         items = []
         for idx, m in enumerate(msgs, start=1):

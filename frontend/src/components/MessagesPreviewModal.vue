@@ -91,6 +91,8 @@ async function onPullGap(gf) {
             <option :value="500">最近 500 条</option>
             <option :value="1000">最近 1000 条</option>
             <option :value="2000">最近 2000 条</option>
+            <option :value="5000">最近 5000 条</option>
+            <option :value="10000">最近 10000 条</option>
           </select>
           <button type="button" class="btn btn-ghost btn-sm" @click="close">✕ 关闭</button>
         </div>
