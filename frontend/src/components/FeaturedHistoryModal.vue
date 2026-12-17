@@ -44,7 +44,8 @@ const loadingMore = ref(false);
 const error = ref("");
 const retention = ref(null);
 const offset = ref(0);
-const hasOlder = computed(() => items.value[0]?.floor > 1 && offset.value < total.value);
+const reachedStart = ref(false);
+const hasOlder = computed(() => !reachedStart.value && items.value[0]?.floor > 1 && offset.value < total.value);
 const path = `/api/groups/${encodeURIComponent(props.group.group_id)}/featured-history`;
 let controller;
 
@@ -98,12 +99,23 @@ async function fetchHistory(signal, older = false) {
     retention.value = data.retention_days;
     offset.value += data.items.length;
     if (older) {
-      // 翻阅时若群里有新消息，偏移分页的交界处可能重复。
-      const seen = new Set(items.value.map(m => m.id));
-      const previous = data.items.filter(m => !seen.has(m.id));
-      timeline.value?.prependKeepingPosition(() => {
-        items.value = [...previous, ...items.value];
-      });
+      if (!data.items.length) {
+        reachedStart.value = true;
+      } else {
+        // 翻阅时若群里有新消息，偏移分页的交界处可能重复。
+        const seen = new Set(items.value.map(m => m.id));
+        const previous = data.items.filter(m => !seen.has(m.id));
+        if (previous.length) {
+          const applyPrepend = () => {
+            items.value = [...previous, ...items.value];
+          };
+          if (timeline.value) {
+            await timeline.value.prependKeepingPosition(applyPrepend);
+          } else {
+            applyPrepend();
+          }
+        }
+      }
     } else {
       items.value = data.items;
       timeline.value?.scrollToBottomInstant();
@@ -125,6 +137,7 @@ watch([keyword, selected, range, start, end, showReport], ([search], [prevSearch
   if (showReport.value) return;
   items.value = [];
   total.value = offset.value = 0;
+  reachedStart.value = false;
   loading.value = loadingMore.value = false;
   error.value = "";
   if (start.value && end.value && start.value > end.value) {
