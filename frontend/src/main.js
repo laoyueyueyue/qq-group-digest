@@ -9,6 +9,7 @@ import "./styles/modals.css";
 import "./styles/qa.css";
 import "./styles/knowledge.css";
 import "./styles/synthesis.css";
+import "./styles/profiles.css";
 import "./styles/reading.css";
 import "./styles/monitor.css";
 

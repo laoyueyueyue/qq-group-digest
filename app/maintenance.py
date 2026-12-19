@@ -12,8 +12,10 @@ from pathlib import Path
 from app.archive import (
     is_archive_path,
     matches_archive,
+    matches_profile_archive,
     matches_synthesis_archive,
     write_archive_markdown,
+    write_profile_markdown,
     write_synthesis_markdown,
 )
 from app.config import AppConfig, BASE_DIR
@@ -133,6 +135,57 @@ def _scan(conn, paths, timezone, *, repair=False, rebuild=False):
                     )
                     rollback.callback(new_path.unlink, missing_ok=True)
                     conn.execute("UPDATE syntheses SET archive_path=? WHERE id=?", (str(new_path), sid))
+            has_profiles = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_profiles'"
+            ).fetchone()
+            if has_profiles:
+                prof_counts = Counter() if rebuild else Counter(
+                    Path(r[0]) for r in conn.execute("SELECT archive_path FROM member_profiles") if r[0]
+                )
+                prof_ids = [r[0] for r in conn.execute("SELECT id FROM member_profiles ORDER BY id")]
+                for pid in prof_ids:
+                    row = dict(conn.execute("SELECT * FROM member_profiles WHERE id=?", (pid,)).fetchone())
+                    path = Path(row["archive_path"]) if row.get("archive_path") else Path()
+                    if rebuild:
+                        reason = "重新生成"
+                    elif not row.get("archive_path") or not is_archive_path(path, paths.archives_dir):
+                        reason = "路径不在归档目录"
+                    elif prof_counts[path] > 1:
+                        reason = "共用路径"
+                    elif not path.is_file():
+                        reason = "文件缺失"
+                    elif not matches_profile_archive(path, row):
+                        reason = "文件内容与数据库不同"
+                    else:
+                        continue
+                    issues[f"P{pid}"] = reason
+                    if not repair:
+                        continue
+                    new_path = write_profile_markdown(
+                        profile_id=pid,
+                        group_id=row["group_id"],
+                        group_name=row.get("group_name") or row["group_id"],
+                        sender_id=row["sender_id"],
+                        display_name=row.get("display_name") or row["sender_id"],
+                        version=int(row.get("version") or 1),
+                        one_liner=row.get("one_liner") or "",
+                        tags=json.loads(row.get("tags_json") or "[]"),
+                        user_tags=json.loads(row.get("user_tags_json") or "[]"),
+                        aliases=json.loads(row.get("aliases_json") or "[]"),
+                        card=json.loads(row.get("card_json") or "{}"),
+                        biography_md=row.get("biography_md") or "",
+                        evidences=json.loads(row.get("evidences_json") or "[]"),
+                        change_log=json.loads(row.get("change_log_json") or "[]"),
+                        behavior_stats=json.loads(row.get("behavior_stats_json") or "{}"),
+                        user_note=row.get("user_note") or "",
+                        model=row.get("model") or "",
+                        total_tokens=int(row.get("total_tokens") or 0),
+                        updated_at=int(row.get("updated_at") or 0),
+                        tz_name=timezone,
+                        archives_dir=paths.archives_dir,
+                    )
+                    rollback.callback(new_path.unlink, missing_ok=True)
+                    conn.execute("UPDATE member_profiles SET archive_path=? WHERE id=?", (str(new_path), pid))
             if managed_tx and conn.in_transaction:
                 conn.commit()
         except BaseException:

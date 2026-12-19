@@ -6,6 +6,7 @@ import CompareDock from "./components/CompareDock.vue";
 import FavoriteEditor from "./components/FavoriteEditor.vue";
 import SourceContext from "./components/SourceContext.vue";
 import FavoritesView from "./views/FavoritesView.vue";
+import ProfilesView from "./views/ProfilesView.vue";
 import SynthesesView from "./views/SynthesesView.vue";
 import MemberPickerModal from "./components/MemberPickerModal.vue";
 import MessagesPreviewModal from "./components/MessagesPreviewModal.vue";
@@ -51,6 +52,7 @@ onMounted(async () => {
       <ArchivesView v-else-if="store.activeTab === 'archives'" />
       <FavoritesView v-else-if="store.activeTab === 'favorites'" />
       <SynthesesView v-else-if="store.activeTab === 'syntheses'" />
+      <ProfilesView v-else-if="store.activeTab === 'profiles'" />
       <QaHistoryView v-else-if="store.activeTab === 'qa_history'" />
       <QaView v-else-if="store.activeTab === 'qa'" />
       <ImportView v-else-if="store.activeTab === 'import'" />

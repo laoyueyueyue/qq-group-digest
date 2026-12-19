@@ -95,7 +95,12 @@ class SummarizationPipeline:
         if len(chunks) == 1:
             if on_progress:
                 on_progress("summarizing", 1, 1, f"正在调用 {cfg.model} 生成结构化总结...")
-            material_label = "清洗后的群聊记录" if task_type_prefix == "summary" else "待整合的历史素材"
+            if task_type_prefix == "summary":
+                material_label = "清洗后的群聊记录"
+            elif task_type_prefix == "member_profile":
+                material_label = "目标群友的清洗发言与互动上下文"
+            else:
+                material_label = "待整合的历史素材"
             user_content = (
                 f"群聊名称：{group_name}\n"
                 f"时间范围：{time_range_label}\n"
@@ -185,12 +190,22 @@ class SummarizationPipeline:
         combined_notes = "\n\n---\n\n".join(
             f"### 【片段 {i} 提炼笔记】\n{note}" for i, note in enumerate(partials, start=1)
         )
+        if task_type_prefix == "member_profile":
+            reduce_goal = (
+                f"以下为按时间顺序预先提炼出的目标群友线索笔记（共 {len(chunks)} 段）。\n"
+                f"请你按人物维度合并去重、保留原话出处与变更轨迹，"
+                f"严格按系统提示的定界格式直接输出最终群友画像（**不要**提及“分段/笔记/精选1”等内部过程）：\n\n"
+            )
+        else:
+            reduce_goal = (
+                f"以下为按时间顺序预先整理出的群聊素材（共 {len(chunks)} 段）。\n"
+                f"请你**按主题合并去重**（跨段同一话题请整合成一个主题，不要按时间片段机械罗列），"
+                f"直接输出面向读者的最终精读简报（**不要**在正文中提及“分段/笔记/原始消息总数未提供”等内部整理过程，也不要输出 `#` 一级标题）：\n\n"
+            )
         reduce_user = (
             f"群聊名称：{group_name}\n"
             f"时间范围：{time_range_label}\n"
-            f"以下为按时间顺序预先整理出的群聊素材（共 {len(chunks)} 段）。\n"
-            f"请你**按主题合并去重**（跨段同一话题请整合成一个主题，不要按时间片段机械罗列），"
-            f"直接输出面向读者的最终精读简报（**不要**在正文中提及“分段/笔记/原始消息总数未提供”等内部整理过程，也不要输出 `#` 一级标题）：\n\n"
+            f"{reduce_goal}"
             f"{combined_notes}"
         )
         final_res = await self._chat_completion(

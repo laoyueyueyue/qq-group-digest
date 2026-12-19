@@ -8,7 +8,7 @@ from app.tz import DEFAULT_TIMEZONE
 
 logger = logging.getLogger("qq_digest.storage.migrations")
 
-LATEST_SCHEMA_VERSION = 7
+LATEST_SCHEMA_VERSION = 8
 
 
 def _migrate_v1_core_tables(conn: sqlite3.Connection) -> None:
@@ -467,6 +467,148 @@ def _migrate_v7_monitor_telemetry(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_token_usage_task_time ON token_usage(task_type, created_at DESC)")
 
 
+def _migrate_v8_member_profiles(conn: sqlite3.Connection) -> None:
+    """v8: 群友长期个人画像表（独立持久化、增量水位线、FTS5 检索、预留 sender_id 跨群索引）。"""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS member_profiles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id TEXT NOT NULL,
+            group_name TEXT NOT NULL DEFAULT '',
+            sender_id TEXT NOT NULL,
+            display_name TEXT NOT NULL DEFAULT '',
+            aliases_json TEXT NOT NULL DEFAULT '[]',
+            one_liner TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            card_json TEXT NOT NULL DEFAULT '{}',
+            biography_md TEXT NOT NULL DEFAULT '',
+            evidences_json TEXT NOT NULL DEFAULT '[]',
+            change_log_json TEXT NOT NULL DEFAULT '[]',
+            behavior_stats_json TEXT NOT NULL DEFAULT '{}',
+            user_note TEXT NOT NULL DEFAULT '',
+            user_tags_json TEXT NOT NULL DEFAULT '[]',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            version INTEGER NOT NULL DEFAULT 1,
+            last_analyzed_msg_ts INTEGER NOT NULL DEFAULT 0,
+            last_analyzed_msg_id INTEGER NOT NULL DEFAULT 0,
+            analyzed_msg_count INTEGER NOT NULL DEFAULT 0,
+            analyzed_char_count INTEGER NOT NULL DEFAULT 0,
+            first_msg_ts INTEGER NOT NULL DEFAULT 0,
+            last_msg_ts INTEGER NOT NULL DEFAULT 0,
+            model TEXT NOT NULL DEFAULT '',
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            archive_path TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(group_id, sender_id)
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_member_profiles_group_updated ON member_profiles(group_id, updated_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_member_profiles_sender ON member_profiles(sender_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_member_profiles_pinned ON member_profiles(group_id, pinned DESC, updated_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_group_reply ON messages(group_id, reply_to_id)"
+    )
+    conn.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS member_profiles_fts USING fts5(
+            display_name,
+            aliases_json,
+            one_liner,
+            tags_json,
+            user_tags_json,
+            user_note,
+            card_json,
+            biography_md,
+            content='member_profiles',
+            content_rowid='id',
+            tokenize='trigram'
+        )
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_member_profiles_ai AFTER INSERT ON member_profiles BEGIN
+            INSERT INTO member_profiles_fts(
+                rowid, display_name, aliases_json, one_liner, tags_json,
+                user_tags_json, user_note, card_json, biography_md
+            )
+            VALUES (
+                new.id,
+                COALESCE(new.display_name, ''),
+                COALESCE(new.aliases_json, ''),
+                COALESCE(new.one_liner, ''),
+                COALESCE(new.tags_json, ''),
+                COALESCE(new.user_tags_json, ''),
+                COALESCE(new.user_note, ''),
+                COALESCE(new.card_json, ''),
+                COALESCE(new.biography_md, '')
+            );
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_member_profiles_ad AFTER DELETE ON member_profiles BEGIN
+            INSERT INTO member_profiles_fts(
+                member_profiles_fts, rowid, display_name, aliases_json, one_liner, tags_json,
+                user_tags_json, user_note, card_json, biography_md
+            )
+            VALUES (
+                'delete',
+                old.id,
+                COALESCE(old.display_name, ''),
+                COALESCE(old.aliases_json, ''),
+                COALESCE(old.one_liner, ''),
+                COALESCE(old.tags_json, ''),
+                COALESCE(old.user_tags_json, ''),
+                COALESCE(old.user_note, ''),
+                COALESCE(old.card_json, ''),
+                COALESCE(old.biography_md, '')
+            );
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_member_profiles_au AFTER UPDATE ON member_profiles BEGIN
+            INSERT INTO member_profiles_fts(
+                member_profiles_fts, rowid, display_name, aliases_json, one_liner, tags_json,
+                user_tags_json, user_note, card_json, biography_md
+            )
+            VALUES (
+                'delete',
+                old.id,
+                COALESCE(old.display_name, ''),
+                COALESCE(old.aliases_json, ''),
+                COALESCE(old.one_liner, ''),
+                COALESCE(old.tags_json, ''),
+                COALESCE(old.user_tags_json, ''),
+                COALESCE(old.user_note, ''),
+                COALESCE(old.card_json, ''),
+                COALESCE(old.biography_md, '')
+            );
+            INSERT INTO member_profiles_fts(
+                rowid, display_name, aliases_json, one_liner, tags_json,
+                user_tags_json, user_note, card_json, biography_md
+            )
+            VALUES (
+                new.id,
+                COALESCE(new.display_name, ''),
+                COALESCE(new.aliases_json, ''),
+                COALESCE(new.one_liner, ''),
+                COALESCE(new.tags_json, ''),
+                COALESCE(new.user_tags_json, ''),
+                COALESCE(new.user_note, ''),
+                COALESCE(new.card_json, ''),
+                COALESCE(new.biography_md, '')
+            );
+        END
+    """)
+
+
 MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1_core_tables),
     (2, _migrate_v2_qa_history_tables),
@@ -475,6 +617,7 @@ MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (5, _migrate_v5_knowledge),
     (6, _migrate_v6_syntheses),
     (7, _migrate_v7_monitor_telemetry),
+    (8, _migrate_v8_member_profiles),
 ]
 
 

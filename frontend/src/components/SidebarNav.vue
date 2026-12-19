@@ -8,6 +8,7 @@ const navItems = [
   { key: "archives", label: "📚 日报归档阅读" },
   { key: "favorites", label: "⭐ 知识收藏" },
   { key: "syntheses", label: "🧩 知识整合" },
+  { key: "profiles", label: "👤 群友画像" },
   { key: "qa_history", label: "🗂️ 历史提问库" },
   { key: "qa", label: "🔍 跨群搜索 & 问答" },
   { key: "import", label: "📋 零风控手动导入" },

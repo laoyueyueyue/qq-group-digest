@@ -64,6 +64,7 @@ export const store = reactive({
   pendingOpenQaSessionId: null,
   pendingOpenSynthesisId: null,
   pendingSynthesisBuilder: null,
+  pendingOpenProfile: null,
   availableModels: [],
   lastUsedQaModel: loadSavedQaModel(),
   qaChangeVersion: 0,
@@ -151,6 +152,16 @@ export function openSynthesisBuilder(preset = {}) {
   store.qaDrawer.open = false;
   store.pendingSynthesisBuilder = { ts: Date.now(), ...preset };
   store.activeTab = "syntheses";
+}
+
+export function openProfileInTab(groupId, senderId = "") {
+  store.qaDrawer.open = false;
+  store.pendingOpenProfile = {
+    ts: Date.now(),
+    groupId: String(groupId || ""),
+    senderId: String(senderId || ""),
+  };
+  store.activeTab = "profiles";
 }
 
 export function openQaHistorySession(sessionId) {

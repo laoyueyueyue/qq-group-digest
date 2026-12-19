@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ChatTimeline from "./ChatTimeline.vue";
 import MemberReportPanel from "./MemberReportPanel.vue";
 import { api } from "@/core/api";
-import { openMemberPicker, store } from "@/core/store";
+import { openMemberPicker, openProfileInTab, store } from "@/core/store";
 import { formatShortTime, formatTime, getDateOffsetStr } from "@/core/time";
 import ChatAvatar from "./ChatAvatar.vue";
 
@@ -54,6 +54,11 @@ function manageMembers() {
     mode: "dashboard", featured: true, groupId: props.group.group_id,
     groupName: props.group.name, initialSelected: props.group.featured_senders,
   });
+}
+
+function openMemberProfile() {
+  emit("close");
+  openProfileInTab(props.group.group_id, selected.value);
 }
 
 function onEscape(event) {
@@ -172,9 +177,19 @@ watch([keyword, selected, range, start, end, showReport], ([search], [prevSearch
         <div class="member-main">
           <div class="member-switch">
             <strong>{{ activeMember?.name }} <span v-if="isBlocked" class="blocked-count">已屏蔽</span></strong>
-            <div class="reader-mode-bar">
-              <button type="button" class="mode-tab" :class="{ active: !showReport }" @click="showReport = false">历史发言</button>
-              <button type="button" class="mode-tab" :class="{ active: showReport }" @click="showReport = true">深度报告</button>
+            <div class="reader-actions">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                title="跳转到群友画像页查看或生成长期个人画像"
+                @click="openMemberProfile"
+              >
+                👤 查看/生成画像
+              </button>
+              <div class="reader-mode-bar">
+                <button type="button" class="mode-tab" :class="{ active: !showReport }" @click="showReport = false">历史发言</button>
+                <button type="button" class="mode-tab" :class="{ active: showReport }" @click="showReport = true">深度报告</button>
+              </div>
             </div>
           </div>
           <MemberReportPanel v-if="showReport" :key="selected" :group="group" :sender="selected"

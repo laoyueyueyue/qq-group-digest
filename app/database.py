@@ -9,6 +9,7 @@ from app.storage.cursor_repo import CursorRepository
 from app.storage.knowledge_repo import KnowledgeRepository
 from app.storage.message_repo import MessageRepository
 from app.storage.migrations import get_schema_version, run_migrations
+from app.storage.profile_repo import ProfileRepository
 from app.storage.qa_repo import QASessionRepository
 from app.storage.summary_repo import SummaryRepository
 from app.storage.synthesis_repo import SynthesisRepository
@@ -36,6 +37,7 @@ class Database:
         self.messages = MessageRepository(self.conn_mgr, blocked_by_group)
         self.summaries = SummaryRepository(self.conn_mgr)
         self.syntheses = SynthesisRepository(self.conn_mgr)
+        self.profiles = ProfileRepository(self.conn_mgr)
         self.cursors = CursorRepository(self.conn_mgr)
         self.tokens = TokenUsageRepository(self.conn_mgr)
         self.qa = QASessionRepository(self.conn_mgr)

@@ -13,6 +13,7 @@ from app.api import (
     monitor,
     onebot,
     pages,
+    profiles,
     qa,
     search,
     settings,
@@ -29,6 +30,7 @@ def register_routers(app: FastAPI) -> None:
     app.include_router(settings.router)
     app.include_router(summaries.router)
     app.include_router(syntheses.router)
+    app.include_router(profiles.router)
     app.include_router(archives.router)
     app.include_router(groups.router)
     app.include_router(knowledge.router)

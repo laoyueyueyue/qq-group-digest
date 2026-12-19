@@ -42,10 +42,10 @@ def test_sqlite_v6_to_v7_migration_and_maintenance_snapshot(tmp_path: Path):
     conn.commit()
     conn.close()
 
-    # 打开 Database 触发 v6 -> v7 迁移
+    # 打开 Database 触发 v6 -> 最新版本无损迁移
     db = Database(db_path)
     try:
-        assert db.get_schema_version() == LATEST_SCHEMA_VERSION == 7
+        assert db.get_schema_version() == LATEST_SCHEMA_VERSION
         total, logs = db.tokens.query_call_logs(limit=10)
         assert total == 1
         row = logs[0]
@@ -345,7 +345,7 @@ def test_monitor_api_overview_logs_health_repair_and_cache(api_env, monkeypatch)
     r_health = client.get("/api/monitor/health?probe_llm=true")
     assert r_health.status_code == 200
     health = r_health.json()
-    assert health["schema_version"] == 7
+    assert health["schema_version"] == LATEST_SCHEMA_VERSION
     assert health["archive_issue_count"] == 1
     assert health["probe_llm"]["ok"] is True
     assert health["probe_llm"]["model_count"] == 2

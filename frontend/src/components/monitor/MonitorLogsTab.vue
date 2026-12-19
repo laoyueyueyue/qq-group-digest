@@ -149,6 +149,7 @@ onMounted(() => {
           <option value="">全部业务</option>
           <option value="summary*">日报总结（全部阶段）</option>
           <option value="synthesis*">知识整合（全部阶段）</option>
+          <option value="member_profile*">群友画像（全部阶段）</option>
           <option value="qa*">智能问答</option>
           <option value="test">连通性测试</option>
           <option v-for="t in facets.task_types" :key="t" :value="t">{{ t }}</option>

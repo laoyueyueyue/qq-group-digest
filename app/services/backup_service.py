@@ -88,8 +88,8 @@ class BackupService:
             "db_mb": round(db_bytes / (1024 * 1024), 2),
         }
 
-    def build_backup_zip(self, include_raw: bool = True) -> Tuple[bytes, str, str]:
-        """同步构建备份 ZIP 字节流（调用方应通过 asyncio.to_thread 执行，避免阻塞事件循环）。"""
+    def build_backup_zip(self, include_raw: bool = True, include_profiles: bool = False) -> Tuple[bytes, str, str]:
+        """同步构建备份 ZIP 字节流（调用方应通过 asyncio.to_thread 执行，避免阻塞事件循环）。默认不含敏感群友画像。"""
         buf = io.BytesIO()
         cfg = self.cfg_mgr.config
         today_str = now_in_tz(cfg.timezone).strftime("%Y-%m-%d")
@@ -98,6 +98,8 @@ class BackupService:
             if self.paths.archives_dir.exists():
                 for md_file in self.paths.archives_dir.rglob("*.md"):
                     rel = md_file.relative_to(self.paths.archives_dir)
+                    if not include_profiles and rel.parts and rel.parts[0] == "群友画像":
+                        continue
                     zf.write(md_file, arcname=str(Path("archives") / rel))
 
             if include_raw:
