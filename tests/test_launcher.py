@@ -60,26 +60,26 @@ def test_get_running_server_version_validates_signature(monkeypatch):
 
 def test_handle_existing_server_reuse_restart_and_abort(monkeypatch):
     # 1) 同版本 -> 直接复用
-    monkeypatch.setattr(launcher, "get_running_server_version", lambda url: "2.3.0")
-    assert launcher.handle_existing_server(local_version="2.3.0") == "reuse"
+    monkeypatch.setattr(launcher, "get_running_server_version", lambda url: launcher.LOCAL_VERSION)
+    assert launcher.handle_existing_server() == "reuse"
 
     # 2) 旧版本 -> 定位并停止旧进程，等待端口释放，返回 restart
-    monkeypatch.setattr(launcher, "get_running_server_version", lambda url: "2.2.0")
+    monkeypatch.setattr(launcher, "get_running_server_version", lambda url: "2.3.0")
     monkeypatch.setattr(launcher, "find_listening_pid", lambda port: 49860)
     killed = []
     monkeypatch.setattr(launcher, "terminate_pid", lambda pid: (killed.append(pid) or True))
     monkeypatch.setattr(launcher, "wait_port_closed", lambda host, port, timeout=8.0: True)
-    assert launcher.handle_existing_server(local_version="2.3.0") == "restart"
+    assert launcher.handle_existing_server() == "restart"
     assert killed == [49860]
 
     # 3) 禁用自动重启 -> 返回 abort 且不杀进程
     killed.clear()
-    assert launcher.handle_existing_server(local_version="2.3.0", auto_restart=False) == "abort"
+    assert launcher.handle_existing_server(auto_restart=False) == "abort"
     assert killed == []
 
     # 4) 非本助手占用端口 -> 返回 abort 且绝不误杀
     monkeypatch.setattr(launcher, "get_running_server_version", lambda url: None)
-    assert launcher.handle_existing_server(local_version="2.3.0") == "abort"
+    assert launcher.handle_existing_server() == "abort"
     assert killed == []
 
 

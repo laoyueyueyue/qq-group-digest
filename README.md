@@ -4,7 +4,7 @@
 
 > **English Overview** | [中文详细文档](#中文文档)
 >
-> **QQ Group Digest (v2.3.0)** is a local-first, privacy-focused assistant for high-volume QQ group chats — built with **FastAPI**, **SQLite WAL + FTS5**, **APScheduler**, **OneBot v11**, and a **Vue 3 + Vite offline SPA** (zero external CDN, zero Node.js required at daily runtime).
+> **QQ Group Digest (v2.4.0)** is a local-first, privacy-focused assistant for high-volume QQ group chats — built with **FastAPI**, **SQLite WAL + FTS5**, **APScheduler**, **OneBot v11**, and a **Vue 3 + Vite offline SPA** (zero external CDN, zero Node.js required at daily runtime).
 >
 > - **Zero-Token Collection**: Silently archives whitelisted group messages into local SQLite (WAL + FTS5 trigram full-text index) with zero LLM consumption during ingestion; supports paginated offline catch-up (up to 5,000 messages), timeline gap backfill, per-group sender whitelists (with on-demand QQ member roster sync), and manual `.txt` imports.
 > - **Read-Only Account Safety**: Enforces strict read-only protection by default so no automated messages are ever sent back to QQ groups.
@@ -25,7 +25,7 @@
 
 ---
 
-## 群友画像
+## v2.4.0 群友画像
 
 打开「群友画像」，在单群列表里预检并生成长期档案。聊天原文到期后，已生成的档案、证据、备注和标签仍会保留。原有「精选群友」个人报告保持独立。
 
