@@ -34,6 +34,10 @@ const sortOrder = ref("asc");
 const jumpFloorInput = ref("");
 const timelineEl = ref(null);
 const failedAvatars = ref(new Set());
+// 点击箭头时跳到边界，手动翻页时才保留当前消息的位置。
+let edgeTarget = null;
+let lastScrollTop = null;
+let scrollAdjustmentPending = false;
 
 watch(
   () => props.groupId,
@@ -41,6 +45,16 @@ watch(
     keyword.value = "";
     senderFilter.value = "";
     jumpFloorInput.value = "";
+  }
+);
+
+watch(
+  () => props.loading,
+  (isLoading) => {
+    if (isLoading) {
+      edgeTarget = null;
+      lastScrollTop = null;
+    }
   }
 );
 
@@ -89,20 +103,37 @@ const timelineModel = computed(() => {
 
   const canFillGap = Boolean(props.groupId && /^\d+$/.test(String(props.groupId)) && props.onebotConnected);
   const blocks = [];
+  const usedBubbleKeys = new Map();
+  const uniqueKey = (base) => {
+    const count = usedBubbleKeys.get(base) || 0;
+    usedBubbleKeys.set(base, count + 1);
+    return count ? `${base}#${count}` : base;
+  };
   let prevTs = 0;
   let prevDay = "";
   let prevMsg = null;
   let currentGroup = null;
   const placedHourAnchors = new Set();
+  const flushGroup = () => {
+    if (!currentGroup) return;
+    blocks.push({ kind: "group", key: `grp_${currentGroup.bubbles[0].key}`, data: currentGroup });
+    currentGroup = null;
+  };
 
   for (const m of ordered) {
+    const baseKey =
+      m.id != null && m.id !== ""
+        ? `id:${m.id}`
+        : m.message_id
+          ? `mid:${m.message_id}_${m.timestamp ?? ""}`
+          : m.floor != null && m.floor !== ""
+            ? `flr:${m.floor}_${m.timestamp ?? ""}`
+            : `ts:${m.timestamp ?? ""}_${m.sender_id || m.sender_name || ""}`;
+    const bubbleKey = uniqueKey(baseKey);
     const gap = prevTs ? Math.abs(m.timestamp - prevTs) : 999999;
     const hour = hourKeyOf(m.timestamp);
     if (gap >= 600 || hour.day !== prevDay) {
-      if (currentGroup) {
-        blocks.push({ kind: "group", key: `grp_${blocks.length}`, data: currentGroup });
-        currentGroup = null;
-      }
+      flushGroup();
       const label = prevTs
         ? `${formatTime(m.timestamp, tz)} · 间隔 ${Math.round(gap / 60)} 分钟`
         : `${formatTime(m.timestamp, tz)} · ${sortOrder.value === "desc" ? "最新消息" : singleStartLabel()}`;
@@ -113,7 +144,7 @@ const timelineModel = computed(() => {
         const anchorMsgId = m.timestamp >= prevMsg.timestamp ? m.message_id || "" : prevMsg.message_id || "";
         gapFill = { groupId: String(props.groupId), anchorMsgId: String(anchorMsgId), gapStartTs, gapEndTs };
       }
-      blocks.push({ kind: "divider", key: `div_${blocks.length}`, label, gapFill });
+      blocks.push({ kind: "divider", key: `div_${bubbleKey}`, label, gapFill });
     }
 
     prevDay = hour.day;
@@ -126,7 +157,7 @@ const timelineModel = computed(() => {
 
     const bubble = {
       source: m,
-      key: `${m.message_id || m.id || m.floor}_${m.timestamp}`,
+      key: bubbleKey,
       floor: m.floor ?? "",
       floorText: m.floor != null ? `#${m.floor} · ${formatClock(m.timestamp, tz)}` : formatClock(m.timestamp, tz),
       anchorId,
@@ -147,7 +178,7 @@ const timelineModel = computed(() => {
       currentGroup.bubbles.push(bubble);
       currentGroup.last_ts = m.timestamp;
     } else {
-      if (currentGroup) blocks.push({ kind: "group", key: `grp_${blocks.length}`, data: currentGroup });
+      flushGroup();
       const sid = String(m.sender_id || "").trim();
       currentGroup = {
         sender_id: sid,
@@ -161,7 +192,7 @@ const timelineModel = computed(() => {
     prevTs = m.timestamp;
     prevMsg = m;
   }
-  if (currentGroup) blocks.push({ kind: "group", key: `grp_${blocks.length}`, data: currentGroup });
+  flushGroup();
 
   return { count: filtered.length, hours, blocks };
 });
@@ -178,9 +209,16 @@ function toggleSortOrder() {
   edgeTarget = null;
   sortOrder.value = sortOrder.value === "asc" ? "desc" : "asc";
   if (props.modalMode && timelineEl.value) {
+    scrollAdjustmentPending = true;
     nextTick(() => {
+      scrollAdjustmentPending = false;
       const el = timelineEl.value;
-      if (el) el.scrollTop = props.singleSender && sortOrder.value === "asc" ? el.scrollHeight : 0;
+      if (!el) return;
+      el.scrollTop =
+        props.singleSender && sortOrder.value === "asc"
+          ? Math.max(0, el.scrollHeight - el.clientHeight)
+          : 0;
+      lastScrollTop = el.scrollTop;
     });
   }
 }
@@ -212,19 +250,18 @@ function jumpToFloor() {
   scrollAndFlash(target);
 }
 
-// 点击箭头时跳到边界，手动翻页时才保留当前消息的位置。
-let edgeTarget = null;
 function jumpToEdge(bottom) {
   const el = timelineEl.value;
   if (!el) return;
-  const top = bottom ? el.scrollHeight - el.clientHeight : 0;
+  const top = bottom ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
   if (!props.singleSender) {
     el.scrollTo({ top, behavior: "smooth" });
     return;
   }
   const towardOlder = sortOrder.value === "desc" ? bottom : !bottom;
-  edgeTarget = towardOlder ? top : null;
   el.scrollTop = top;
+  edgeTarget = towardOlder ? el.scrollTop : null;
+  lastScrollTop = el.scrollTop;
   if (towardOlder) emit("older");
 }
 
@@ -235,39 +272,88 @@ function onAvatarError(qq) {
 }
 
 function onTimelineScroll() {
-  if (!props.singleSender || props.loading) return;
+  if (!props.singleSender || props.loading || scrollAdjustmentPending) return;
   const el = timelineEl.value;
-  if (edgeTarget !== null && Math.abs(el.scrollTop - edgeTarget) < 1) return;
+  if (!el) return;
+  const currentTop = el.scrollTop;
+  const prevTop = lastScrollTop;
+  lastScrollTop = currentTop;
+  if (edgeTarget !== null && Math.abs(currentTop - edgeTarget) <= 2) return;
   edgeTarget = null;
   const remaining = el.scrollHeight - el.clientHeight;
-  if (remaining > 60 && (sortOrder.value === "asc" ? el.scrollTop : remaining - el.scrollTop) < 32) {
+  if (remaining <= 60) return;
+  const movingTowardOlder =
+    prevTop === null || (sortOrder.value === "asc" ? currentTop < prevTop : currentTop > prevTop);
+  if (!movingTowardOlder) return;
+  const distToOlder = sortOrder.value === "asc" ? currentTop : remaining - currentTop;
+  if (distToOlder < 32) {
     emit("older");
   }
 }
 
 function prependKeepingPosition(update) {
   const el = timelineEl.value;
-  if (el && edgeTarget !== null && Math.abs(el.scrollTop - edgeTarget) < 1) {
-    update();
-    nextTick(() => {
-      edgeTarget = sortOrder.value === "desc" ? el.scrollHeight - el.clientHeight : 0;
-      el.scrollTop = edgeTarget;
+  if (el && edgeTarget !== null && Math.abs(el.scrollTop - edgeTarget) <= 2) {
+    scrollAdjustmentPending = true;
+    try {
+      update();
+    } catch (err) {
+      scrollAdjustmentPending = false;
+      throw err;
+    }
+    return nextTick().then(() => {
+      scrollAdjustmentPending = false;
+      if (el !== timelineEl.value) return;
+      const target = sortOrder.value === "desc" ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
+      el.scrollTop = target;
+      edgeTarget = el.scrollTop;
+      lastScrollTop = el.scrollTop;
     });
-    return;
   }
-  if (!el || sortOrder.value === "desc") return update();
-  // 补入旧发言后，同一人的连续气泡会重新分组。以首条可见消息为锚点。
+  if (!el || sortOrder.value === "desc") {
+    scrollAdjustmentPending = true;
+    try {
+      update();
+    } catch (err) {
+      scrollAdjustmentPending = false;
+      throw err;
+    }
+    return nextTick().then(() => {
+      scrollAdjustmentPending = false;
+      if (el && el === timelineEl.value) lastScrollTop = el.scrollTop;
+    });
+  }
+  // 补入旧发言后，同一人的连续气泡可能重新分组。以首条可见消息为锚点，精确保持其视口位置。
   const top = el.getBoundingClientRect().top;
-  const anchor = Array.from(el.querySelectorAll(".chat-bubble")).find(
-    bubble => bubble.getBoundingClientRect().bottom > top,
-  );
-  const floor = anchor?.dataset.floor;
-  const before = anchor?.getBoundingClientRect().top;
-  update();
-  nextTick(() => {
-    if (!floor || el !== timelineEl.value || sortOrder.value !== "asc") return;
-    const current = el.querySelector(`.chat-bubble[data-floor="${floor}"]`);
-    if (current) el.scrollTop += current.getBoundingClientRect().top - before;
+  const bubbles = Array.from(el.querySelectorAll(".chat-bubble"));
+  const anchor = bubbles.find((bubble) => bubble.getBoundingClientRect().bottom > top);
+  const anchorKey = anchor?.dataset.msgKey || "";
+  const anchorFloor = anchor?.dataset.floor || "";
+  const before = anchor ? anchor.getBoundingClientRect().top : null;
+  scrollAdjustmentPending = true;
+  try {
+    update();
+  } catch (err) {
+    scrollAdjustmentPending = false;
+    throw err;
+  }
+  return nextTick().then(() => {
+    scrollAdjustmentPending = false;
+    if (el !== timelineEl.value || sortOrder.value !== "asc") return;
+    let current = null;
+    if (anchorKey) {
+      current = Array.from(el.querySelectorAll(".chat-bubble")).find(
+        (bubble) => bubble.dataset.msgKey === anchorKey,
+      );
+    }
+    if (!current && anchorFloor) {
+      current = el.querySelector(`.chat-bubble[data-floor="${anchorFloor}"]`);
+    }
+    if (current && before !== null) {
+      const delta = current.getBoundingClientRect().top - before;
+      if (delta) el.scrollTop += delta;
+    }
+    lastScrollTop = el.scrollTop;
   });
 }
 
@@ -275,10 +361,13 @@ defineExpose({
   prependKeepingPosition,
   scrollToBottomInstant() {
     edgeTarget = null;
-    nextTick(() => {
-      if (timelineEl.value) {
-        timelineEl.value.scrollTop = sortOrder.value === "desc" ? 0 : timelineEl.value.scrollHeight;
-      }
+    scrollAdjustmentPending = true;
+    return nextTick().then(() => {
+      scrollAdjustmentPending = false;
+      const el = timelineEl.value;
+      if (!el) return;
+      el.scrollTop = sortOrder.value === "desc" ? 0 : Math.max(0, el.scrollHeight - el.clientHeight);
+      lastScrollTop = el.scrollTop;
     });
   },
 });
@@ -425,6 +514,7 @@ defineExpose({
                 v-for="b in blk.data.bubbles"
                 :id="b.anchorId || undefined"
                 :key="b.key"
+                :data-msg-key="b.key"
                 :data-floor="b.floor"
                 class="chat-bubble"
                 :class="[b.typeCls, b.noiseCls]"

@@ -51,6 +51,8 @@
   box-shadow: none;
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
   padding: 18px 24px 24px;
 }
 
@@ -97,8 +99,6 @@
   display: flex;
   gap: 11px;
   align-items: flex-start;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 72px;
 }
 
 .chat-avatar {
