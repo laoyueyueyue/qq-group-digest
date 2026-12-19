@@ -132,7 +132,7 @@ def test_sqlite_v7_to_v8_migration_and_cleanup_isolation(tmp_path: Path):
 
     db = Database(db_path)
     try:
-        assert db.get_schema_version() == LATEST_SCHEMA_VERSION == 8
+        assert db.get_schema_version() == LATEST_SCHEMA_VERSION == 9
         with db.conn_mgr.read() as conn:
             idxs = {r[1] for r in conn.execute("PRAGMA index_list(member_profiles)").fetchall()}
             assert "idx_member_profiles_sender" in idxs

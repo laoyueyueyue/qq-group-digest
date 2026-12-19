@@ -401,16 +401,18 @@ defineExpose({
             </button>
           </div>
 
-          <div v-else class="chat-group">
-            <ChatAvatar :identifier="blk.data.sender_id" :name="blk.data.sender_name"
+          <div v-else class="chat-group" :data-profile-group="groupId">
+            <ChatAvatar :data-profile-name="blk.data.sender_name" :data-profile-sender="blk.data.sender_id"
+              :identifier="blk.data.sender_id" :name="blk.data.sender_name"
               :failed="failedAvatars.has(blk.data.sender_id)" @error="onAvatarError" />
 
             <div class="chat-group-body">
               <div class="chat-group-header">
-                <strong v-if="singleSender">{{ blk.data.sender_name }}</strong>
+                <strong v-if="singleSender" :data-profile-name="blk.data.sender_name" :data-profile-sender="blk.data.sender_id">{{ blk.data.sender_name }}</strong>
                 <span
                   v-else
-                  class="chat-sender-name"
+                  class="chat-sender-name" tabindex="0"
+                  :data-profile-name="blk.data.sender_name" :data-profile-sender="blk.data.sender_id"
                   title="点击只看 TA 的发言"
                   @click="toggleSenderFilter(blk.data.sender_name)"
                 >

@@ -19,6 +19,7 @@ from app.prompts.profile import (
     PROFILE_MAP_PROMPT,
     build_profile_final_prompt,
 )
+from app.services.profile_insights import compare_profiles, interaction_graph, mini_index, visible_profile
 from app.services.task_manager import TaskCancelledError, TaskManager
 from app.storage.message_repo import MessageRepository
 from app.tz import dt_from_ts, fmt_ts
@@ -273,6 +274,49 @@ def parse_profile_llm_output(raw_text: str) -> Dict[str, Any]:
         "evidences": evidences[:60],
         "change_log": change_log[:40],
     }
+
+
+def validated_profile_json(text: str) -> dict:
+    """自动写入不能依赖手动模式的空卡片、缺失正文等降级路径。"""
+    match = _JSON_BLOCK_RE.search(text)
+    bio = re.search(r"<!--\s*PROFILE_BIO_START\s*-->(.+?)<!--\s*PROFILE_BIO_END\s*-->", text, re.S)
+    if not match or not bio or not bio[1].strip() or match.end() > bio.start():
+        raise ValueError("档案格式不完整")
+    data = _extract_json_object(match[1])
+    if not data or not isinstance(data.get("card"), dict) or not str(data.get("one_liner") or "").strip():
+        raise ValueError("缺少结构化档案")
+    if not all(isinstance(data.get(k), list) for k in ("tags", "change_log", "evidences")):
+        raise ValueError("档案缺少标签、证据或变更记录")
+    if any(not isinstance(change, dict) or not change.get("current") or not change.get("previous")
+           for change in data["change_log"]):
+        raise ValueError("档案变更记录不完整")
+    for dim, _, fields in PROFILE_DIMENSIONS:
+        section = data["card"].get(dim)
+        for key, _ in fields:
+            field = section.get(key) if isinstance(section, dict) else None
+            if not isinstance(field, dict) or field.get("confidence") not in ("unknown", "fact", "inferred"):
+                raise ValueError("档案缺少有效字段或置信度")
+            if field["confidence"] != "unknown" and not str(field.get("value") or "").strip():
+                raise ValueError("有效档案字段缺少内容")
+            if field["confidence"] == "fact" and not field.get("evidence"):
+                raise ValueError("自述事实缺少证据")
+    return data
+
+
+def preserve_profile_history(parsed: dict, existing: Optional[dict]) -> None:
+    """模型可能省略旧证据或变更，重新融合时按原始出处去重并保留历史。"""
+    if not existing:
+        return
+    for field, identity in (("evidences", ("date", "time", "quote")),
+                            ("change_log", ("date", "dimension", "previous", "current"))):
+        seen = set()
+        merged = []
+        for entry in [*parsed[field], *existing.get(field, [])]:
+            key = tuple(entry.get(k, "") for k in identity)
+            if key not in seen:
+                seen.add(key)
+                merged.append(entry)
+        parsed[field] = merged
 
 
 class ProfileService:
@@ -1144,6 +1188,7 @@ class ProfileService:
         member_idx: int,
         total_members: int,
         member_name: str,
+        automatic: bool = False,
     ) -> Dict[str, Any]:
         cfg = self.cfg_mgr.config
         existing = self.db.profiles.get_by_member(group.group_id, sender_id)
@@ -1178,6 +1223,12 @@ class ProfileService:
             if model_override
             else cfg.llm
         )
+        if automatic:
+            if not existing or not prepared["use_incremental"] or not visible_profile(cfg, existing):
+                raise ValueError("自动刷新仅支持可见的已有档案")
+            if prepared["effective_count"] < cfg.schedule.auto_profile_min_new_msgs:
+                raise ValueError("新增有效发言不足")
+            llm_cfg = cfg.llm.model_copy(update={"model": model_override, "map_model": model_override})
         final_prompt = build_profile_final_prompt(
             existing_profile=existing if prepared["use_incremental"] else None,
             low_data_warning=bool(prepared["low_data"]),
@@ -1199,12 +1250,43 @@ class ProfileService:
             on_progress=sub_progress,
             should_cancel=lambda: self.task_manager.is_cancelled(task_id),
         )
+        if automatic:
+            self._count_refresh_tokens(task_id, result.total_tokens)
         if self.task_manager.is_cancelled(task_id):
             raise TaskCancelledError("已手动停止群友画像任务")
         if not (result.content or "").strip():
             raise ValueError("模型返回了空画像，本次未保存")
 
+        if automatic:
+            try:
+                validated_profile_json(result.content)
+            except ValueError as exc:
+                sub_progress("repair", 0, 1, "正在重新整理不完整的输出")
+                retry = await self.llm_client.chat_completion(
+                    cfg=llm_cfg, group_id=group.group_id, task_type="member_profile_repair",
+                    messages=[
+                        {"role": "system", "content": final_prompt},
+                        {"role": "user", "content": f"上次输出存在问题（{exc}）。仅根据下列草稿恢复完整格式，"
+                         "不要编造缺失内容。必须包含 JSON 与人物志的四个完整标记。\n" + result.content},
+                    ],
+                )
+                self._count_refresh_tokens(task_id, retry.total_tokens)
+                if self.task_manager.is_cancelled(task_id):
+                    raise TaskCancelledError("已停止自动刷新")
+                validated_profile_json(retry.content)
+                result.content = retry.content
+                result.prompt_tokens += retry.prompt_tokens
+                result.completion_tokens += retry.completion_tokens
+                result.total_tokens += retry.total_tokens
         parsed = parse_profile_llm_output(result.content)
+        if automatic:
+            preserve_profile_history(parsed, existing)
+            for dim, _, fields in PROFILE_DIMENSIONS:
+                for key, _ in fields:
+                    old = existing.get("card", {}).get(dim, {}).get(key, {})
+                    new = parsed["card"][dim][key]
+                    if old.get("confidence") == "fact" and new["confidence"] == "unknown":
+                        parsed["card"][dim][key] = old
         obj_stats = await asyncio.to_thread(
             self.compute_member_objective_stats,
             group.group_id,
@@ -1219,6 +1301,12 @@ class ProfileService:
             total_analyzed_msgs = prepared["effective_count"]
             total_analyzed_chars = prepared["char_count"]
 
+        if self.task_manager.is_cancelled(task_id):
+            raise TaskCancelledError("已停止生成画像")
+        if automatic:
+            current = self.db.profiles.get(existing["id"])
+            if not current or current["version"] != existing["version"] or not visible_profile(self.cfg_mgr.config, current):
+                raise ValueError("原档案已变化，跳过本次自动更新")
         pid = self.db.profiles.upsert_generated(
             group_id=group.group_id,
             group_name=group.name,
@@ -1422,3 +1510,102 @@ class ProfileService:
         if removed.get("archive_path"):
             delete_archive_file(removed["archive_path"])
         return True
+
+    def get_mini_index(self, group_id=""):
+        return mini_index(self.db, self.cfg_mgr.config, group_id)
+
+    def compare(self, profile_ids):
+        return compare_profiles(self.db, self.cfg_mgr.config, profile_ids)
+
+    def compute_interaction_graph(self, group_id, min_weight=2, max_nodes=24):
+        return interaction_graph(self.db, self._require_group(group_id), min_weight, max_nodes)
+
+    def _count_refresh_tokens(self, tid, count):
+        task = self.task_manager.get_task(tid)
+        self.task_manager.update_task(tid, tokens_used=task.get("tokens_used", 0) + count)
+
+    def start_refresh(self):
+        running = self.task_manager.find_running("member_profile_refresh", "*")
+        if running:
+            return {"task_id": running["task_id"], "already_running": True}
+        tid = self.task_manager.create_task(
+            kind="member_profile_refresh", group_id="*", group_name="自动画像", id_prefix="refresh_",
+            initial_fields={"tokens_used": 0, "message": "正在检查各群新增发言"},
+        )
+        return {"task_id": tid, "already_running": False}
+
+    def _refresh_candidates(self):
+        cfg = self.cfg_mgr.config
+        candidates = []
+        for group in cfg.whitelist_groups:
+            if not group.enabled or not group.auto_profile:
+                continue
+            gid = group.group_id
+            for member in self.list_group_members_status(gid, filter_mode="has_new")["items"]:
+                if member["new_effective_since_profile"] >= cfg.schedule.auto_profile_min_new_msgs:
+                    candidates.append((member["profile_updated_at"], gid, member["sender_id"], member["display_name"]))
+        return sorted(candidates)
+
+    async def run_scheduled_auto_refresh(self, task_id=None):
+        if not task_id:
+            started = self.start_refresh()
+            if started["already_running"]:
+                return {"refreshed": 0, "skipped": 0, "tokens_used": 0, "stopped_reason": "already_running"}
+            task_id = started["task_id"]
+        tm = self.task_manager
+        sched = self.cfg_mgr.config.schedule
+        model = sched.auto_profile_model.strip()
+        summary = {"refreshed": 0, "skipped": 0, "failed": [], "tokens_used": 0, "stopped_reason": ""}
+        status = "done"
+        try:
+            if not sched.auto_profile_enabled:
+                summary["stopped_reason"] = "disabled"
+            elif not re.fullmatch(r"(?:[\w.-]+/)*deepseek[\w.:-]*", model, re.I):
+                raise ValueError("请设置有效的专用 DeepSeek 模型，禁止回退至主模型")
+            else:
+                candidates = await asyncio.to_thread(self._refresh_candidates)
+                total = min(len(candidates), sched.auto_profile_max_members_per_run)
+                tm.update_task(task_id, total=total, model=model)
+                attempts = 0
+                for i, (_, gid, sid, name) in enumerate(candidates):
+                    if tm.is_cancelled(task_id):
+                        raise TaskCancelledError()
+                    if attempts >= total:
+                        summary["skipped"] += len(candidates) - i
+                        summary["stopped_reason"] = "member_limit"
+                        break
+                    group = self.cfg_mgr.config.get_group(gid)
+                    lock = tm.group_lock("member_profile", gid)
+                    if (not group or not group.auto_profile or not group.enabled or
+                            not self.cfg_mgr.config.schedule.auto_profile_enabled or
+                            lock.locked() or tm.find_running("member_profile", gid)):
+                        summary["skipped"] += 1
+                        continue
+                    attempts += 1
+                    try:
+                        async with lock:
+                            await self._generate_single_member(
+                                group=group, sender_id=sid, mode="incremental", force=False, model_override=model,
+                                task_id=task_id, member_idx=attempts, total_members=total, member_name=name,
+                                automatic=True,
+                            )
+                        summary["refreshed"] += 1
+                    except TaskCancelledError:
+                        raise
+                    except Exception as exc:
+                        summary["failed"].append({"group_id": gid, "sender_id": sid, "error": str(exc)})
+                    tm.update_task(task_id, current=attempts)
+                if summary["failed"] and not summary["refreshed"]:
+                    status = "failed"
+        except TaskCancelledError:
+            status = summary["stopped_reason"] = "cancelled"
+        except Exception as exc:
+            status = summary["stopped_reason"] = "failed"
+            summary["failed"].append({"error": str(exc)})
+        summary["tokens_used"] = tm.get_task(task_id)["tokens_used"]
+        msg = f"已刷新 {summary['refreshed']} 人，跳过 {summary['skipped']} 人，失败 {len(summary['failed'])} 人"
+        if summary["stopped_reason"] == "disabled":
+            msg = "自动画像尚未开启"
+        tm.update_task(task_id, status=status, stage=status, result=summary, message=msg,
+                       error=summary["failed"][0]["error"] if summary["failed"] else None)
+        return summary

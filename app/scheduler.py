@@ -24,10 +24,12 @@ class DigestScheduler:
         db: Database,
         service: DigestService,
         cache_dir: Optional[Path] = None,
+        profile_service=None,
     ):
         self.cfg_mgr = cfg_mgr
         self.db = db
         self.service = service
+        self.profile_service = profile_service
         self.cache_dir = cache_dir
         self.scheduler = AsyncIOScheduler()
         self._started = False
@@ -58,6 +60,15 @@ class DigestScheduler:
             replace_existing=True,
         )
 
+        if sched.auto_profile_enabled and self.profile_service:
+            weekday = sched.auto_profile_weekday if sched.auto_profile_frequency == "weekly" else "*"
+            self.scheduler.add_job(
+                self.run_auto_profile_refresh,
+                CronTrigger(day_of_week=weekday, hour=sched.auto_profile_hour,
+                            minute=sched.auto_profile_minute, timezone=tz),
+                id="auto_profile_refresh", replace_existing=True, max_instances=1, coalesce=True,
+            )
+
         # 2) 可选每日定时自动总结
         if sched.auto_summary_enabled:
             self.scheduler.add_job(
@@ -72,6 +83,12 @@ class DigestScheduler:
                 sched.auto_summary_minute,
                 self.cfg_mgr.config.timezone,
             )
+
+    async def run_auto_profile_refresh(self):
+        if self.profile_service:
+            result = await self.profile_service.run_scheduled_auto_refresh()
+            logger.info("群友画像自动刷新完成 %s", result)
+            return result
 
     def run_cleanup(self) -> int:
         days = self.cfg_mgr.config.schedule.retention_days

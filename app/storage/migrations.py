@@ -8,7 +8,7 @@ from app.tz import DEFAULT_TIMEZONE
 
 logger = logging.getLogger("qq_digest.storage.migrations")
 
-LATEST_SCHEMA_VERSION = 8
+LATEST_SCHEMA_VERSION = 9
 
 
 def _migrate_v1_core_tables(conn: sqlite3.Connection) -> None:
@@ -609,6 +609,59 @@ def _migrate_v8_member_profiles(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _migrate_v9_cross_group_profiles(conn: sqlite3.Connection) -> None:
+    """独立的跨群快照。原始消息过期、单群画像重算均不级联删除。"""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    conn.execute("""
+        CREATE TABLE cross_group_profiles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender_id TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL,
+            aliases_json TEXT NOT NULL DEFAULT '[]',
+            source_group_ids_json TEXT NOT NULL,
+            source_group_names_json TEXT NOT NULL,
+            source_profile_ids_json TEXT NOT NULL,
+            group_differences_json TEXT NOT NULL DEFAULT '[]',
+            behavior_summary_json TEXT NOT NULL DEFAULT '{}',
+            one_liner TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            card_json TEXT NOT NULL DEFAULT '{}',
+            biography_md TEXT NOT NULL DEFAULT '',
+            evidences_json TEXT NOT NULL DEFAULT '[]',
+            change_log_json TEXT NOT NULL DEFAULT '[]',
+            user_note TEXT NOT NULL DEFAULT '',
+            user_tags_json TEXT NOT NULL DEFAULT '[]',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            version INTEGER NOT NULL DEFAULT 1,
+            model TEXT NOT NULL DEFAULT '',
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            archive_path TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+    """)
+    fields = ("display_name", "aliases_json", "one_liner", "tags_json", "user_tags_json",
+              "user_note", "card_json", "biography_md", "group_differences_json")
+    cols = ", ".join(fields)
+    conn.execute(f"""
+        CREATE VIRTUAL TABLE cross_group_profiles_fts USING fts5(
+            {cols}, content='cross_group_profiles', content_rowid='id', tokenize='trigram'
+        )
+    """)
+    new = ", ".join("new." + f for f in fields)
+    old = ", ".join("old." + f for f in fields)
+    insert = f"INSERT INTO cross_group_profiles_fts(rowid, {cols}) VALUES (new.id, {new});"
+    delete = (f"INSERT INTO cross_group_profiles_fts(cross_group_profiles_fts, rowid, {cols}) "
+              f"VALUES ('delete', old.id, {old});")
+    for suffix, event, action in (("ai", "INSERT", insert), ("ad", "DELETE", delete),
+                                  ("au", "UPDATE", delete + insert)):
+        conn.execute(f"CREATE TRIGGER trg_cross_group_profiles_{suffix} AFTER {event} "
+                     f"ON cross_group_profiles BEGIN {action} END")
+
+
 MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1_core_tables),
     (2, _migrate_v2_qa_history_tables),
@@ -618,6 +671,7 @@ MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (6, _migrate_v6_syntheses),
     (7, _migrate_v7_monitor_telemetry),
     (8, _migrate_v8_member_profiles),
+    (9, _migrate_v9_cross_group_profiles),
 ]
 
 

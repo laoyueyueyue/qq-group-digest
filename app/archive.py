@@ -580,9 +580,11 @@ def write_profile_markdown(
     if not folder.resolve().is_relative_to(root.resolve()):
         raise ValueError("归档目录超出项目范围")
     folder.mkdir(parents=True, exist_ok=True)
-    safe_name = sanitize_name(display_name)[:36]
-    safe_sid = sanitize_name(sender_id)[:24]
-    stem = f"{safe_name}_{safe_sid}_p{int(profile_id)}"
+    stem = f"{sanitize_name(display_name)[:36]}_{sanitize_name(sender_id)[:24]}_p{int(profile_id)}"
+    return _new_profile_file(folder, stem, data)
+
+
+def _new_profile_file(folder: Path, stem: str, data: bytes) -> Path:
     seq = 0
     while True:
         path = folder / (f"{stem}_{seq}.md" if seq else f"{stem}.md")
@@ -598,3 +600,38 @@ def write_profile_markdown(
             path.unlink(missing_ok=True)
             raise
         return path
+
+
+def render_cross_profile_markdown(row: dict, tz_name=DEFAULT_TIMEZONE) -> str:
+    text = render_profile_markdown(
+        profile_id=row["id"], group_id="cross", group_name="、".join(row["source_group_names"]),
+        tz_name=tz_name, **row,
+    ).replace("\nprofile_id:", "\ncross_profile_id:", 1).replace(" · 群友画像\n", " · 跨群总档案\n", 1)
+    lines = ["## 各群表现与身份差异"]
+    for diff in row["group_differences"]:
+        lines.append(f"- **{diff['group_name']}**（{diff['group_id']}） {diff['summary']}")
+    lines.append("\n## 跨群发言统计（建档时快照）")
+    for group in row["behavior_summary"].get("groups", []):
+        lines.append(f"- {group['group_name']} · {group['total_msgs']} 条")
+    return text + "\n" + "\n".join(lines) + "\n"
+
+
+def matches_cross_profile_archive(path: Path, row: dict, tz_name=DEFAULT_TIMEZONE) -> bool:
+    try:
+        return path.read_text(encoding="utf-8-sig") == render_cross_profile_markdown(row, tz_name).replace("\r\n", "\n")
+    except (OSError, UnicodeError):
+        return False
+
+
+def write_cross_profile_markdown(row: dict, archives_dir: Path, tz_name=DEFAULT_TIMEZONE,
+                                 replace_owned: Optional[Path] = None) -> Path:
+    folder = archives_dir / "群友画像" / "跨群总档案"
+    if not folder.resolve().is_relative_to(archives_dir.resolve()):
+        raise ValueError("归档目录超出项目范围")
+    folder.mkdir(parents=True, exist_ok=True)
+    data = render_cross_profile_markdown(row, tz_name).encode("utf-8")
+    if replace_owned and is_archive_path(replace_owned, folder) and replace_owned.is_file():
+        atomic_replace(replace_owned, data)
+        return replace_owned
+    stem = f"{sanitize_name(row['display_name'])[:36]}_{sanitize_name(row['sender_id'])[:24]}_c{row['id']}"
+    return _new_profile_file(folder, stem, data)

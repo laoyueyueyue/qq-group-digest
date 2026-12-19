@@ -13,6 +13,8 @@ from app.archive import (
     is_archive_path,
     matches_archive,
     matches_profile_archive,
+    matches_cross_profile_archive,
+    write_cross_profile_markdown,
     matches_synthesis_archive,
     write_archive_markdown,
     write_profile_markdown,
@@ -20,6 +22,7 @@ from app.archive import (
 )
 from app.config import AppConfig, BASE_DIR
 from app.paths import AppPaths
+from app.storage.profile_repo import decode_cross_profile
 from app.storage.migrations import LATEST_SCHEMA_VERSION, get_schema_version, run_migrations
 
 
@@ -186,6 +189,29 @@ def _scan(conn, paths, timezone, *, repair=False, rebuild=False):
                     )
                     rollback.callback(new_path.unlink, missing_ok=True)
                     conn.execute("UPDATE member_profiles SET archive_path=? WHERE id=?", (str(new_path), pid))
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cross_group_profiles'").fetchone():
+                root = paths.archives_dir / "群友画像" / "跨群总档案"
+                counts = Counter(Path(r[0]) for r in conn.execute("SELECT archive_path FROM cross_group_profiles") if r[0])
+                for raw in conn.execute("SELECT * FROM cross_group_profiles ORDER BY id").fetchall():
+                    row = decode_cross_profile(raw)
+                    cid, path = row["id"], Path(row["archive_path"])
+                    if rebuild:
+                        reason = "重新生成"
+                    elif not is_archive_path(path, root) or not is_archive_path(path, paths.archives_dir):
+                        reason = "归档路径异常"
+                    elif counts[path] > 1:
+                        reason = "共用路径"
+                    elif not path.is_file():
+                        reason = "文件缺失"
+                    elif not matches_cross_profile_archive(path, row, timezone):
+                        reason = "文件内容与数据库不同"
+                    else:
+                        continue
+                    issues[f"C{cid}"] = reason
+                    if repair:
+                        new_path = write_cross_profile_markdown(row, paths.archives_dir, timezone)
+                        rollback.callback(new_path.unlink, missing_ok=True)
+                        conn.execute("UPDATE cross_group_profiles SET archive_path=? WHERE id=?", (str(new_path), cid))
             if managed_tx and conn.in_transaction:
                 conn.commit()
         except BaseException:
@@ -239,6 +265,9 @@ def restore(snapshot: Path, target: Path) -> None:
         if _digest(snapshot / name) != manifest.get(name):
             raise ValueError(f"快照校验失败 {name}")
     cfg = AppConfig.model_validate_json((snapshot / "groups.json").read_bytes())
+    cfg.schedule.auto_profile_enabled = False
+    for group in cfg.whitelist_groups:
+        group.auto_profile = False
     paths = AppPaths.from_root(target)
     target.mkdir(parents=True, exist_ok=False)
     paths.data_dir.mkdir()

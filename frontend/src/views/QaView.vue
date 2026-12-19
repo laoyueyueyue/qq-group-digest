@@ -6,6 +6,7 @@ import { api } from "@/core/api";
 import {
   getModeLabel,
   openArchiveInTab,
+  openProfileInTab,
   openQaHistorySession,
   openQuoteAskDrawer,
   showToast,
@@ -59,6 +60,16 @@ async function runCrossGroupSearch() {
   } finally {
     searching.value = false;
   }
+}
+
+function askAboutProfile(p) {
+  openQuoteAskDrawer({
+    groupIds: p.group_ids,
+    quotedText: [p.display_name, p.one_liner, ...p.facts, p.snippet].join("\n"),
+    quoteSection: "群友画像 · " + p.group_name,
+    sourceType: "group_qa",
+    contextMode: p.cross_group ? "cross_group" : "hybrid",
+  });
 }
 
 function askAboutMessage(m) {
@@ -176,7 +187,8 @@ function onChatCreated(sess) {
           <div class="field" style="max-width: 190px;">
             <label>搜索范围</label>
             <select v-model="searchScope">
-              <option value="all">全部（消息+日报+问答）</option>
+              <option value="all">全部（含群友画像）</option>
+              <option value="profiles">仅群友画像</option>
               <option value="messages">仅原始聊天记录</option>
               <option value="summaries">仅历史日报归档</option>
               <option value="qa">仅历史提问库</option>
@@ -209,7 +221,7 @@ function onChatCreated(sess) {
           v-if="
             !searchResult.summaries.length &&
             !searchResult.messages.length &&
-            !searchResult.qa_sessions.length
+            !searchResult.qa_sessions.length && !searchResult.profiles?.length
           "
           class="card empty-state"
           style="padding: 46px 20px;"
@@ -219,6 +231,23 @@ function onChatCreated(sess) {
         </div>
 
         <!-- 命中日报归档 -->
+        <div v-if="searchResult.profiles?.length" class="card">
+          <h3>👤 命中的群友画像（{{ searchResult.profiles.length }}）</h3>
+          <div class="search-results-grid">
+            <div v-for="p in searchResult.profiles" :key="p.cross_group + ':' + p.id" class="search-result-card">
+              <div class="search-result-top">
+                <strong>{{ p.display_name }}</strong>
+                <span class="pill pill-info pill-compact">{{ p.cross_group ? '跨群 · ' : '' }}{{ p.group_name }}</span>
+              </div>
+              <div class="search-result-snippet" v-html="formatSourceText(p.snippet, searchResult.keywords[0] || '')"></div>
+              <div class="prof-row">
+                <button class="btn btn-secondary btn-sm" @click="openProfileInTab(p.group_id,p.sender_id,{ crossGroup: p.cross_group })">打开画像</button>
+                <button class="btn btn-ghost btn-sm" @click="askAboutProfile(p)">引用追问</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div v-if="searchResult.summaries.length" class="card">
           <h3>📚 命中的历史日报归档（{{ searchResult.summaries.length }}）</h3>
           <div class="search-results-grid">
@@ -281,7 +310,8 @@ function onChatCreated(sess) {
               <div class="search-result-top">
                 <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                   <span class="pill pill-info pill-compact">{{ m.group_name }}</span>
-                  <strong>{{ m.sender_name }}</strong>
+                  <strong :data-profile-group="m.group_id" :data-profile-sender="m.sender_id"
+                    :data-profile-name="m.sender_name" tabindex="0">{{ m.sender_name }}</strong>
                   <span class="muted small">{{ formatTime(m.timestamp, store.activeTimeZone) }}</span>
                 </div>
                 <button type="button" class="kb-link" @click="collectMessage(m)">☆ 收藏</button>

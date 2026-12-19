@@ -1,4 +1,5 @@
 <script setup>
+import { ensureMiniIndex } from "@/core/profileMini";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { collect, showCitation } from "@/core/knowledge";
 import ChatTimeline from "@/components/ChatTimeline.vue";
@@ -48,6 +49,7 @@ const selectionPop = ref({
 });
 
 const groups = computed(() => store.dashboard?.groups || []);
+watch(() => currentArchive.value?.group_id, (gid) => { if (gid) ensureMiniIndex(gid); });
 const archiveGroup = computed(() => groups.value.find((g) => g.group_id === currentArchive.value?.group_id));
 const historySender = ref("");
 const onebotConnected = computed(() => Boolean(store.dashboard?.onebot?.connected));
@@ -701,6 +703,7 @@ onBeforeUnmount(() => {
             </div>
             <article
               ref="articleEl"
+              :data-profile-group="currentArchive.group_id"
               class="digest-article"
               :class="{ 'font-lg': fontLarge }"
               @mouseup="onArticleMouseUp"

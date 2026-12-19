@@ -89,7 +89,13 @@ export function inlineFormat(line, isQuote = false, sourceMap = null) {
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
   s = s.replace(/(^|[^"'>])(https?:\/\/[^\s<]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
   if (isQuote) {
-    s = s.replace(/(\s*[—\-]{2}\s*)(.+)$/, ' <span class="quote-author">— $2</span>');
+    s = s.replace(/\s*[—-]{2}\s*(.+)$/, (full, signature) => {
+      if (/<\/?code\b|<a\b|<\/a>/.test(signature)) return full;
+      const name = signature.replace(/<\/?(?:em|strong)>/g, "")
+        .replace(/\s*[(（\[]\s*(?:\d{4}-\d\d-\d\d\s+)?\d{1,2}:\d\d(?::\d\d)?\s*[)）\]]\s*$/, "").trim();
+      if (!name || name.includes("<") || name.length > 120) return full;
+      return ' <span class="quote-author" data-profile-name="' + name + '" tabindex="0">— ' + signature + '</span>';
+    });
   }
   if (sourceMap && sourceMap.size) {
     s = injectSourceBadges(s, sourceMap);

@@ -30,6 +30,8 @@ TASK_TYPE_META: Dict[str, Tuple[str, str, str]] = {
     "synthesis_direct": ("synthesis", "知识整合", "知识整合 · 直出"),
     "synthesis_map": ("synthesis", "知识整合", "知识整合 · 分段提炼"),
     "synthesis_reduce": ("synthesis", "知识整合", "知识整合 · 终稿合并"),
+    "member_profile_cross_merge": ("member_profile", "群友画像", "群友画像 · 跨群融合"),
+    "member_profile_repair": ("member_profile", "群友画像", "群友画像 · 格式修复"),
     "member_profile": ("member_profile", "群友画像", "群友画像"),
     "member_profile_direct": ("member_profile", "群友画像", "群友画像 · 直出"),
     "member_profile_map": ("member_profile", "群友画像", "群友画像 · 分段取材"),
@@ -603,6 +605,7 @@ class MonitorService:
             archive_issues = scan_archives(conn, self.paths, cfg.timezone, repair=False)
             summary_count = int(conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0])
             synthesis_count = int(conn.execute("SELECT COUNT(*) FROM syntheses").fetchone()[0])
+            cross_count = conn.execute("SELECT COUNT(*) FROM cross_group_profiles").fetchone()[0]
             profile_count = int(conn.execute("SELECT COUNT(*) FROM member_profiles").fetchone()[0])
             msg_count = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
 
@@ -613,7 +616,7 @@ class MonitorService:
                 "title": "SQLite 数据库完整性",
                 "status": "ok" if db_ok else "error",
                 "summary": f"Schema v{schema_version} · 完整性 {'正常' if integrity_ok else '异常'} · 外键冲突 {len(fk_issues)} 处",
-                "detail": f"共索引 {msg_count} 条原始消息、{summary_count} 份日报归档、{synthesis_count} 份知识整合、{profile_count} 份群友画像。",
+                "detail": f"共索引 {msg_count} 条原始消息、{summary_count} 份日报归档、{synthesis_count} 份知识整合、{profile_count} 份群友画像、{cross_count} 份跨群总档案。",
                 "action": None,
             }
         )
@@ -627,7 +630,7 @@ class MonitorService:
                 "title": "Markdown 归档文件一致性",
                 "status": "ok" if issue_count == 0 else "warn",
                 "summary": "全部归档与数据库完全一致" if issue_count == 0 else f"发现 {issue_count} 处归档路径或内容漂移",
-                "detail": "；".join(sample_issues) if sample_issues else f"已校验 {summary_count} 份日报、{synthesis_count} 份知识整合与 {profile_count} 份群友画像。",
+                "detail": "；".join(sample_issues) if sample_issues else f"已校验 {summary_count} 份日报、{synthesis_count} 份知识整合与 {profile_count} 份群友画像、{cross_count} 份跨群总档案。",
                 "action": "repair_archives" if issue_count > 0 else None,
             }
         )

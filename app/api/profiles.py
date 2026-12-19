@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_container
+from app.archive import render_cross_profile_markdown
 from app.archive import is_archive_path, matches_profile_archive, render_profile_markdown, sanitize_name
 from app.container import AppContainer
 from app.services.profile_service import DEFAULT_MIN_CHARS, DEFAULT_MIN_EFFECTIVE_MSGS
@@ -136,6 +137,107 @@ async def list_member_profiles(
         limit=limit,
         offset=offset,
     )
+
+
+class ProfileCompareRequest(BaseModel):
+    profile_ids: List[int] = Field(min_length=2, max_length=4)
+
+
+class CrossGenerateRequest(BaseModel):
+    sender_id: str
+    group_ids: Optional[List[str]] = None
+    model: str = Field(default="", max_length=160)
+
+
+@router.get("/mini-index")
+def profile_mini_index(container: Container, group_id: str = ""):
+    return container.profile_service.get_mini_index(group_id)
+
+
+@router.get("/groups/{group_id}/interaction-graph")
+def group_interaction_graph(group_id: str, container: Container,
+                            min_weight: int = Query(2, ge=1), max_nodes: int = Query(24, ge=2, le=80)):
+    try:
+        return container.profile_service.compute_interaction_graph(group_id, min_weight, max_nodes)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/compare")
+def compare_profiles(req: ProfileCompareRequest, container: Container):
+    try:
+        return container.profile_service.compare(req.profile_ids)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/auto-refresh/run-now")
+async def refresh_now(container: Container, background_tasks: BackgroundTasks):
+    if not container.config_manager.config.schedule.auto_profile_enabled:
+        raise HTTPException(400, "请先在系统设置中启用并保存自动画像")
+    service = container.profile_service
+    started = service.start_refresh()
+    if not started["already_running"]:
+        background_tasks.add_task(service.run_scheduled_auto_refresh, started["task_id"])
+    return {"ok": True, **started}
+
+
+@router.get("/cross-group/candidates")
+def cross_candidates(container: Container, keyword: str = ""):
+    return container.cross_profiles.candidates(keyword)
+
+
+@router.get("/cross-group")
+def list_cross_profiles(container: Container, keyword: str = "", pinned_only: bool = False,
+                        limit: int = Query(100, ge=1, le=300), offset: int = Query(0, ge=0)):
+    return container.cross_profiles.list_profiles(keyword, pinned_only, limit, offset)
+
+
+@router.post("/cross-group/generate")
+async def generate_cross_profile(req: CrossGenerateRequest, background_tasks: BackgroundTasks, container: Container):
+    try:
+        started = container.cross_profiles.start(**req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not started["already_running"]:
+        background_tasks.add_task(container.cross_profiles.run, started["task_id"])
+    return {"ok": True, **started}
+
+
+def _require_cross(container, item):
+    if not container.cross_profiles.visible(item):
+        raise HTTPException(404, "跨群档案不存在或来源不可见")
+    return item
+
+
+@router.get("/cross-group/by-sender/{sender_id}")
+def cross_by_sender(sender_id: str, container: Container):
+    return _require_cross(container, container.db.profiles.get_cross_group_by_sender(sender_id))
+
+
+@router.get("/cross-group/{cross_id}")
+def get_cross_profile(cross_id: int, container: Container):
+    return _require_cross(container, container.db.profiles.get_cross_group(cross_id))
+
+
+@router.patch("/cross-group/{cross_id}")
+def update_cross_profile(cross_id: int, req: ProfileUpdateRequest, container: Container):
+    return container.cross_profiles.annotate(get_cross_profile(cross_id, container), **req.model_dump())
+
+
+@router.get("/cross-group/{cross_id}/download")
+def download_cross_profile(cross_id: int, container: Container):
+    item = get_cross_profile(cross_id, container)
+    filename = quote(sanitize_name(item["display_name"]) + "_跨群总档案.md")
+    return Response(render_cross_profile_markdown(item, container.config_manager.config.timezone),
+                    media_type="text/markdown",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"})
+
+
+@router.delete("/cross-group/{cross_id}")
+def delete_cross_profile(cross_id: int, container: Container):
+    container.cross_profiles.delete(get_cross_profile(cross_id, container))
+    return {"ok": True}
 
 
 @router.get("/{profile_id}")

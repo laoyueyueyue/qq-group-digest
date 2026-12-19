@@ -154,9 +154,10 @@ export function openSynthesisBuilder(preset = {}) {
   store.activeTab = "syntheses";
 }
 
-export function openProfileInTab(groupId, senderId = "") {
+export function openProfileInTab(groupId, senderId = "", { crossGroup = false } = {}) {
   store.qaDrawer.open = false;
   store.pendingOpenProfile = {
+    crossGroup,
     ts: Date.now(),
     groupId: String(groupId || ""),
     senderId: String(senderId || ""),

@@ -208,3 +208,73 @@ test("群友画像预检弹窗与手动备注保存使用正确 HTTP 方法，�
   );
   assert.match(featuredHtml, /查看\/生成画像/);
 });
+
+
+test("二期 · SVG 布局可重复，连线绑定到对应节点且不改变原数据", async (t) => {
+  const get = await load(t);
+  const { layoutProfileGraph } = await get("core/profileGraph.js");
+  const raw = {
+    nodes: Array.from({ length: 24 }, (_, i) => ({ id: String(i), weight: 24 - i })),
+    edges: [{ source: "0", target: "1", weight: 13 }, { source: "1", target: "2", weight: 2 }],
+  };
+  const graph = layoutProfileGraph(raw);
+  assert.deepEqual(graph, layoutProfileGraph(raw));
+  assert.ok(graph.nodes.every(n => n.x >= n.r && n.y >= n.r && n.x < graph.width && n.y < graph.height));
+  assert.equal(graph.edges[0].a, graph.nodes[0]);
+  assert.ok(graph.edges[0].thickness > graph.edges[1].thickness);
+  assert.equal(raw.nodes[0].x, undefined);
+  assert.equal(layoutProfileGraph({}).nodes.length, 0);
+});
+
+test("二期 · 迷你卡缓存按群隔离，优先账号，旧请求不能覆盖失效后的数据", async (t) => {
+  const get = await load(t);
+  const { ensureMiniIndex, lookupMiniProfile, invalidateMiniIndex } = await get("core/profileMini.js");
+  let calls = 0;
+  const member = { display_name: "阿澈", sender_id: "11000" };
+  t.mock.method(globalThis, "fetch", async url => {
+    calls++;
+    assert.equal(url, "/api/profiles/mini-index?group_id=1");
+    return Response.json({ by_sender_id: { 1: { 11000: member } }, by_name: { 1: { 旧名: "11000" } } });
+  });
+  await Promise.all([ensureMiniIndex("1"), ensureMiniIndex("1")]);
+  assert.equal(calls, 1);
+  assert.deepEqual(lookupMiniProfile("1", { name: "旧名" }), member);
+  assert.equal(lookupMiniProfile("1", { senderId: "99999", name: "旧名" }), null);
+  assert.equal(lookupMiniProfile("2", { senderId: "11000" }), null);
+  invalidateMiniIndex();
+  const old = ensureMiniIndex("1");
+  invalidateMiniIndex();
+  await old;
+  assert.equal(lookupMiniProfile("1", { name: "旧名" }), null);
+});
+
+test("二期 · 仅标注引用署名，剔除时刻并保留属性转义", async (t) => {
+  const get = await load(t);
+  const { renderMarkdown } = await get("core/markdown.js");
+  assert.match(renderMarkdown("> 「有原话」 —— **阿澈** (12:30)"), /data-profile-name="阿澈"/);
+  assert.match(renderMarkdown("> 「有原话」 —— 甲\"乙（08:00）"), /data-profile-name="甲&quot;乙"/);
+  assert.doesNotMatch(renderMarkdown("正文 —— 阿澈\n\n~~~\n普通段落\n~~~"), /data-profile-name/);
+  const tick = String.fromCharCode(96);
+  const fence = tick.repeat(3);
+  assert.doesNotMatch(renderMarkdown(fence + "\n> 原话 —— 人\n" + fence), /data-profile-name/);
+  assert.doesNotMatch(renderMarkdown("> " + tick + "示例 —— 甲" + tick), /data-profile-name/);
+});
+
+test("二期 · 四模式、来源检索、专用模型与跨群跳转", async (t) => {
+  const get = await load(t);
+  const { store, openProfileInTab } = await get("core/store.js");
+  store.dashboard = { groups: [] };
+  const render = async (name, props = {}) => renderToString(createSSRApp((await get(name)).default, props));
+  const modes = await render("views/ProfilesView.vue");
+  for (const label of ["成员画像", "跨群总档案", "群友对比", "互动关系图谱"]) assert.ok(modes.includes(label));
+  assert.match(await render("views/QaView.vue"), /仅群友画像/);
+  assert.match(await render("components/profiles/ProfileCrossGroupPanel.vue"), /同一 QQ/);
+  assert.match(await render("components/profiles/ProfileComparePanel.vue", { ids: [] }), /添加已建档成员/);
+  const settings = await render("views/SettingsView.vue");
+  assert.match(settings, /workbuddy\/deepseek-v4\.1-flash/);
+  assert.match(settings, /整轮 Token 不限额/);
+  assert.doesNotMatch(settings, /60000 Token|60,000 Token/);
+  openProfileInTab("1", "10001", { crossGroup: true });
+  assert.equal(store.pendingOpenProfile.crossGroup, true);
+  assert.equal(store.activeTab, "profiles");
+});

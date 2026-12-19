@@ -22,7 +22,7 @@ async def cross_group_search(
 ):
     """
     全局跨群全文检索（基于 SQLite FTS5 trigram）：
-    - scope: all | messages | summaries | qa
+    - scope: all | messages | summaries | qa | syntheses | profiles
     - group_ids: 逗号分隔的群号列表，留空表示全群检索
     """
     gid_list = [g.strip() for g in (group_ids or "").split(",") if g.strip()] or None

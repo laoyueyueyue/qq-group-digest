@@ -12,6 +12,7 @@ from app.scheduler import DigestScheduler
 from app.service import DigestService
 from app.services.avatar_service import AvatarService
 from app.services.backup_service import BackupService
+from app.services.cross_profile_service import CrossProfileService
 from app.services.group_service import GroupService
 from app.services.knowledge_service import KnowledgeService
 from app.services.monitor_service import MonitorService
@@ -49,11 +50,22 @@ class AppContainer:
             self.digest_service,
             task_manager=self.task_manager,
         )
+        self.profile_service = ProfileService(
+            self.config_manager,
+            self.db,
+            self.llm_client,
+            self.task_manager,
+            self.paths,
+        )
+        self.cross_profiles = CrossProfileService(
+            self.config_manager, self.db, self.llm_client, self.task_manager, self.paths,
+        )
         self.digest_scheduler = DigestScheduler(
             self.config_manager,
             self.db,
             self.digest_service,
             cache_dir=self.paths.cache_dir,
+            profile_service=self.profile_service,
         )
         self.backup_service = BackupService(
             self.config_manager,
@@ -70,13 +82,6 @@ class AppContainer:
             self.db,
             self.llm_client,
             self.search_service,
-            self.task_manager,
-            self.paths,
-        )
-        self.profile_service = ProfileService(
-            self.config_manager,
-            self.db,
-            self.llm_client,
             self.task_manager,
             self.paths,
         )

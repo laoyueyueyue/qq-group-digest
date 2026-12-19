@@ -1,9 +1,20 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from "vue";
+import { invalidateMiniIndex } from "@/core/profileMini";
+import { useProfileTask } from "@/core/useProfileTask";
 import { api, apiJson } from "@/core/api";
 import { loadDashboard, openMemberPicker, showToast, store } from "@/core/store";
 import { copyToClipboard, parseNumberOr, parseSenderList } from "@/core/utils";
 
+const profileDefaults = {
+  auto_profile_enabled: false, auto_profile_frequency: "weekly", auto_profile_weekday: 6,
+  auto_profile_hour: 2, auto_profile_minute: 30, auto_profile_min_new_msgs: 15,
+  auto_profile_max_members_per_run: 10, auto_profile_model: "workbuddy/deepseek-v4.1-flash",
+};
+const refreshSummary = ref("");
+const { task: refreshTask, start: startRefresh, cancel: cancelRefresh } = useProfileTask(t => {
+  refreshSummary.value = t.message + " · " + (t.result?.tokens_used || 0).toLocaleString() + " Token";
+});
 const loading = ref(false);
 const saving = ref(false);
 const fetchingModels = ref(false);
@@ -36,6 +47,7 @@ const form = reactive({
     auto_pull_history_on_connect: false,
   },
   schedule: {
+    ...profileDefaults,
     retention_days: 15,
     backup_reminder_days: 15,
     backup_reminder_enabled: true,
@@ -81,6 +93,9 @@ async function loadSettings() {
       pull_page_delay_sec: cfg.onebot.pull_page_delay_sec ?? 1.2,
       auto_pull_history_on_connect: cfg.onebot.auto_pull_history_on_connect,
     });
+    for (const [key, fallback] of Object.entries(profileDefaults)) {
+      form.schedule[key] = cfg.schedule[key] ?? fallback;
+    }
     Object.assign(form.schedule, {
       retention_days: cfg.schedule.retention_days,
       backup_reminder_days: cfg.schedule.backup_reminder_days ?? 15,
@@ -96,6 +111,7 @@ async function loadSettings() {
       custom_focus: g.custom_focus || "",
       summary_style: g.summary_style || "auto",
       enabled: g.enabled !== false,
+      auto_profile: Boolean(g.auto_profile),
       auto_summary: g.auto_summary !== false,
       senders_text: (g.allowed_senders || []).join(", "),
       blocked_text: (g.blocked_senders || []).join(", "),
@@ -116,6 +132,7 @@ function addGroupRow() {
     custom_focus: "",
     summary_style: "auto",
     enabled: true,
+    auto_profile: false,
     auto_summary: true,
     senders_text: "",
     blocked_text: "",
@@ -214,6 +231,7 @@ async function saveConfig() {
         summary_style: r.summary_style || "auto",
         enabled: Boolean(r.enabled),
         auto_summary: Boolean(r.auto_summary),
+        auto_profile: Boolean(r.auto_profile),
         allowed_senders: parseSenderList(r.senders_text),
         blocked_senders: parseSenderList(r.blocked_text),
         featured_senders: parseSenderList(r.featured_text),
@@ -250,6 +268,7 @@ async function saveConfig() {
         auto_pull_history_on_connect: Boolean(form.onebot.auto_pull_history_on_connect),
       },
       schedule: {
+        ...Object.fromEntries(Object.keys(profileDefaults).map(key => [key, form.schedule[key]])),
         retention_days: parseNumberOr(form.schedule.retention_days, 15),
         backup_reminder_days: parseNumberOr(form.schedule.backup_reminder_days, 15),
         backup_reminder_enabled: Boolean(form.schedule.backup_reminder_enabled),
@@ -266,6 +285,7 @@ async function saveConfig() {
     }
 
     await apiJson("/api/config", "PATCH", payload);
+    invalidateMiniIndex();
     pendingMapPromptReset.value = null;
     showToast("设置已保存并立即生效！", "success");
     await loadSettings();
@@ -493,6 +513,7 @@ onMounted(() => {
             <button type="button" class="btn btn-danger btn-sm" @click="removeGroupRow(idx)">删除</button>
           </div>
           <div class="wl-row-senders">
+            <label class="checkbox-label"><input v-model="row.auto_profile" type="checkbox" /> 自动画像</label>
             <span class="wl-senders-label">🎨 风格：</span>
             <select v-model="row.summary_style" class="wl-style">
               <option v-for="opt in stylePresets" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
@@ -590,6 +611,38 @@ onMounted(() => {
         </label>
       </div>
     </div>
+
+    <section class="card">
+      <div class="prof-row">
+        <h3 style="margin:0">群友画像 · 定时增量刷新</h3>
+        <label class="checkbox-label"><input v-model="form.schedule.auto_profile_enabled" type="checkbox"> 启用自动画像</label>
+      </div>
+      <p class="small muted">只更新启用采集并勾选「自动画像」的群中已有的档案。全程使用专用 DeepSeek，整轮 Token 不限额，用量可在监控查看。模型不可用时保留原档案。</p>
+      <div class="prof-schedule">
+        <label>执行频率<select v-model="form.schedule.auto_profile_frequency">
+          <option value="daily">每天</option><option value="weekly">每周</option>
+        </select></label>
+        <label v-if="form.schedule.auto_profile_frequency === 'weekly'">星期
+          <select v-model.number="form.schedule.auto_profile_weekday">
+            <option v-for="(d,i) in '一二三四五六日'" :key="i" :value="i">周{{ d }}</option>
+          </select>
+        </label>
+        <label>小时<input type="number" v-model.number="form.schedule.auto_profile_hour" min="0" max="23"></label>
+        <label>分钟<input type="number" v-model.number="form.schedule.auto_profile_minute" min="0" max="59"></label>
+        <label>新增有效发言至少（条）<input type="number" v-model.number="form.schedule.auto_profile_min_new_msgs" min="1" max="5000"></label>
+        <label>单轮最多（人）<input type="number" v-model.number="form.schedule.auto_profile_max_members_per_run" min="1" max="500"></label>
+        <label class="prof-model">专用 DeepSeek 模型<input type="text" v-model.trim="form.schedule.auto_profile_model" list="prof-models"></label>
+        <datalist id="prof-models">
+          <option v-for="m in fetchedModels.filter(m => /deepseek/i.test(m))" :key="m" :value="m"></option>
+        </datalist>
+      </div>
+      <div class="prof-row">
+        <button v-if="!refreshTask" class="btn btn-secondary btn-sm" :disabled="!form.schedule.auto_profile_enabled || saving"
+          @click="startRefresh('/api/profiles/auto-refresh/run-now')">按已保存设置立即执行</button>
+        <button v-else class="btn btn-danger btn-sm" @click="cancelRefresh">停止本轮</button>
+        <span role="status" class="muted small">{{ refreshTask?.message || refreshSummary || "修改后请先保存全部设置" }}</span>
+      </div>
+    </section>
 
     <!-- 5. Prompt 编辑 -->
     <div class="card">

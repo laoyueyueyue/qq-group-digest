@@ -46,6 +46,14 @@ def _decode(row: Any, *, full: bool = True) -> Dict[str, Any]:
     return item
 
 
+def decode_cross_profile(row: Any) -> Dict[str, Any]:
+    item = _decode(row)
+    for key in ("source_group_ids", "source_group_names", "source_profile_ids", "group_differences"):
+        item[key] = _loads_json(item.pop(key + "_json"), [])
+    item["behavior_summary"] = _loads_json(item.pop("behavior_summary_json"), {})
+    return item
+
+
 def _clean_tags(tags: Optional[List[str]]) -> List[str]:
     seen = set()
     out: List[str] = []
@@ -267,6 +275,7 @@ class ProfileRepository:
         user_note: Optional[str] = None,
         user_tags: Optional[List[str]] = None,
         pinned: Optional[bool] = None,
+        cross: bool = False,
     ) -> Optional[Dict[str, Any]]:
         sets: List[str] = []
         params: List[Any] = []
@@ -279,19 +288,21 @@ class ProfileRepository:
         if pinned is not None:
             sets.append("pinned = ?")
             params.append(1 if pinned else 0)
+        table = "cross_group_profiles" if cross else "member_profiles"
+        get = self.get_cross_group if cross else self.get
         if not sets:
-            return self.get(profile_id)
+            return get(profile_id)
         sets.append("updated_at = ?")
         params.append(int(time.time()))
         params.append(int(profile_id))
         with self.conn_mgr.write() as conn:
             cur = conn.execute(
-                f"UPDATE member_profiles SET {', '.join(sets)} WHERE id = ?",
+                f"UPDATE {table} SET {', '.join(sets)} WHERE id = ?",
                 params,
             )
             if cur.rowcount == 0:
                 return None
-        return self.get(profile_id)
+        return get(profile_id)
 
     def delete(self, profile_id: int) -> Optional[Dict[str, Any]]:
         with self.conn_mgr.write() as conn:
@@ -313,3 +324,100 @@ class ProfileRepository:
             else:
                 row = conn.execute("SELECT COUNT(*) FROM member_profiles").fetchone()
             return int(row[0]) if row else 0
+
+    def list_by_sender(self, sender_id: str) -> list[dict]:
+        with self.conn_mgr.read() as conn:
+            return [_decode(r) for r in conn.execute(
+                "SELECT * FROM member_profiles WHERE sender_id=? ORDER BY updated_at DESC, id DESC",
+                (sender_id,),
+            )]
+
+    def search(self, keywords, *, group_ids=None, limit=20, cross=False, visible=None,
+               pinned_only=False) -> list[dict]:
+        """短词回退和 trigram 查询取并集。先过滤来源再截断，避免被屏蔽记录挤占名额。"""
+        table = "cross_group_profiles" if cross else "member_profiles"
+        terms = list(dict.fromkeys(t.strip().lower() for t in keywords if t.strip()))[:10]
+        clauses, params, matches, values = [], [], [], []
+        if pinned_only:
+            clauses.append("pinned=1")
+        if not cross and group_ids is not None:
+            if not group_ids:
+                return []
+            clauses.append("group_id IN (" + ",".join("?" for _ in group_ids) + ")")
+            params.extend(group_ids)
+        fts = build_fts_or_query(terms)
+        if fts:
+            matches.append(f"id IN (SELECT rowid FROM {table}_fts WHERE {table}_fts MATCH ?)")
+            values.append(fts)
+        fields = ("display_name aliases_json one_liner tags_json user_tags_json "
+                  "user_note card_json biography_md sender_id").split()
+        if cross:
+            fields.append("group_differences_json")
+        for term in terms:
+            cols = " || char(10) || ".join(fields) if len(term) < 3 else "sender_id"
+            matches.append(f"instr(lower({cols}), ?) > 0")
+            values.append(term)
+        if matches:
+            clauses.append("(" + " OR ".join(matches) + ")")
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        rows = []
+        with self.conn_mgr.read() as conn:
+            for r in conn.execute(f"SELECT * FROM {table}{where} ORDER BY pinned DESC, updated_at DESC, id DESC",
+                                  params + values):
+                item = decode_cross_profile(r) if cross else _decode(r)
+                if cross and group_ids is not None and not set(item["source_group_ids"]).issubset(group_ids):
+                    continue
+                if visible and not visible(item):
+                    continue
+                if terms:
+                    haystack = " ".join(str(r[key]) for key in fields).lower()
+                    item["match_count"] = sum(t in haystack for t in terms)
+                rows.append(item)
+        if terms:
+            rows.sort(key=lambda p: -p["match_count"])
+        return rows[:limit]
+
+    def search_cross_group(self, keywords, **options):
+        return self.search(keywords, cross=True, **options)
+
+    def upsert_cross_group(self, **data) -> int:
+        """仅允许更新生成字段。保留原归档路径、人工字段与初次建档时间。"""
+        scalar = ("sender_id", "display_name", "one_liner", "biography_md", "model",
+                  "prompt_tokens", "completion_tokens", "total_tokens")
+        fields = {k: data[k] for k in scalar}
+        for key in ("aliases", "source_group_ids", "source_group_names", "source_profile_ids",
+                    "group_differences", "tags", "card", "evidences", "change_log", "behavior_summary"):
+            fields[key + "_json"] = json.dumps(data[key], ensure_ascii=False)
+        fields["updated_at"] = int(time.time())
+        updates = ", ".join(f"{k}=excluded.{k}" for k in fields if k != "sender_id")
+        fields["created_at"] = fields["updated_at"]
+        with self.conn_mgr.write() as conn:
+            conn.execute(
+                f"INSERT INTO cross_group_profiles ({', '.join(fields)}) "
+                f"VALUES ({', '.join('?' for _ in fields)}) ON CONFLICT(sender_id) "
+                f"DO UPDATE SET {updates}, version=version+1", list(fields.values()),
+            )
+            return conn.execute("SELECT id FROM cross_group_profiles WHERE sender_id=?",
+                                (data["sender_id"],)).fetchone()[0]
+
+    def get_cross_group(self, cross_id: int) -> Optional[dict]:
+        with self.conn_mgr.read() as conn:
+            row = conn.execute("SELECT * FROM cross_group_profiles WHERE id=?", (cross_id,)).fetchone()
+            return decode_cross_profile(row) if row else None
+
+    def get_cross_group_by_sender(self, sender_id: str) -> Optional[dict]:
+        with self.conn_mgr.read() as conn:
+            row = conn.execute("SELECT * FROM cross_group_profiles WHERE sender_id=?", (sender_id,)).fetchone()
+            return decode_cross_profile(row) if row else None
+
+    def set_cross_group_archive_path(self, cross_id, path):
+        with self.conn_mgr.write() as conn:
+            conn.execute("UPDATE cross_group_profiles SET archive_path=? WHERE id=?", (str(path), cross_id))
+
+    def delete_cross_group(self, cross_id):
+        with self.conn_mgr.write() as conn:
+            return conn.execute("DELETE FROM cross_group_profiles WHERE id=?", (cross_id,)).rowcount > 0
+
+    def count_cross_group(self):
+        with self.conn_mgr.read() as conn:
+            return conn.execute("SELECT COUNT(*) FROM cross_group_profiles").fetchone()[0]

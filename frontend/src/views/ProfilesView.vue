@@ -1,5 +1,9 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import ProfileComparePanel from "@/components/profiles/ProfileComparePanel.vue";
+import ProfileRelationGraph from "@/components/profiles/ProfileRelationGraph.vue";
+import ProfileCrossGroupPanel from "@/components/profiles/ProfileCrossGroupPanel.vue";
+import { invalidateMiniIndex } from "@/core/profileMini";
 import ChatAvatar from "@/components/ChatAvatar.vue";
 import ProfileBehaviorPanel from "@/components/profiles/ProfileBehaviorPanel.vue";
 import ProfileMemberSidebar from "@/components/profiles/ProfileMemberSidebar.vue";
@@ -14,6 +18,26 @@ import { copyToClipboard } from "@/core/utils";
 
 const groups = computed(() => store.dashboard?.groups || []);
 const activeGroupId = ref("");
+const mode = ref("member");
+const crossSenderId = ref("");
+const comparison = ref([]);
+const modes = [
+  ["member", "成员画像"], ["cross", "跨群总档案"], ["compare", "群友对比"], ["graph", "互动关系图谱"],
+];
+const checkedProfiles = computed(() => members.value
+  .filter(m => selectedIds.value.has(m.sender_id) && m.profile_id).map(m => m.profile_id));
+function compareChecked() {
+  comparison.value = checkedProfiles.value;
+  mode.value = "compare";
+}
+function showMember(sid) {
+  mode.value = "member";
+  openMember(sid);
+}
+function addComparison(id) {
+  if (comparison.value.length < 4 && !comparison.value.includes(id)) comparison.value = [...comparison.value,id];
+}
+
 const minEffectiveMsgs = ref(20);
 const minChars = ref(300);
 const topNCount = ref(5);
@@ -53,6 +77,7 @@ const activeTask = ref(null);
 let pollTimer = null;
 let kwTimer = null;
 let workspaceReqSeq = 0;
+let rosterSeq = 0;
 
 const activeProfile = computed(() => workspace.value?.profile || null);
 const activeStats = computed(() => workspace.value?.stats || null);
@@ -103,6 +128,7 @@ async function loadRoster(selectSender = null) {
     workspace.value = null;
     return;
   }
+  const seq = ++rosterSeq;
   rosterLoading.value = true;
   try {
     const qs = new URLSearchParams({
@@ -115,6 +141,7 @@ async function loadRoster(selectSender = null) {
     const data = await api(
       `/api/profiles/groups/${encodeURIComponent(activeGroupId.value)}/members?${qs.toString()}`
     );
+    if (seq !== rosterSeq) return;
     members.value = data.items || [];
     summary.value = data.summary || { total_members: 0, qualified_members: 0, profiled_members: 0 };
 
@@ -134,7 +161,7 @@ async function loadRoster(selectSender = null) {
   } catch (err) {
     showToast(`加载群成员列表失败: ${err.message}`, "error");
   } finally {
-    rosterLoading.value = false;
+    if (seq === rosterSeq) rosterLoading.value = false;
   }
 }
 
@@ -204,6 +231,7 @@ async function saveUserAnnotations() {
       user_tags: tags,
     });
     workspace.value = { ...workspace.value, profile: updated };
+    invalidateMiniIndex();
     syncNoteForm(updated);
     const hit = members.value.find((m) => m.sender_id === updated.sender_id);
     if (hit) {
@@ -253,6 +281,8 @@ async function removeCurrentProfile() {
   if (!confirm(`确定删除「${prof.display_name}」的群友画像与归档文件？原始聊天记录不会被删除。`)) return;
   try {
     await api(`/api/profiles/${prof.id}`, { method: "DELETE" });
+    invalidateMiniIndex();
+    comparison.value = comparison.value.filter(id => id !== prof.id);
     showToast("已删除该群友画像", "success");
     await loadRoster(prof.sender_id);
   } catch (err) {
@@ -275,6 +305,7 @@ function startPolling(taskId) {
     try {
       const t = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
       activeTask.value = t;
+      if (t.status !== "running") invalidateMiniIndex();
       if (t.status === "done") {
         stopPolling();
         showToast(t.message || "群友画像已生成并归档", "success");
@@ -339,17 +370,24 @@ async function applyPendingOpen() {
   const pending = store.pendingOpenProfile;
   if (!pending) return;
   store.pendingOpenProfile = null;
+  mode.value = pending.crossGroup ? "cross" : "member";
+  crossSenderId.value = pending.crossGroup ? pending.senderId : "";
   if (pending.groupId && pending.groupId !== activeGroupId.value) {
     activeGroupId.value = pending.groupId;
   }
   filterMode.value = "all";
   keyword.value = "";
+  await nextTick();
   await loadRoster(pending.senderId || null);
   await checkRunningTask();
 }
 
 watch(activeGroupId, async () => {
   clearChecks();
+  comparison.value = [];
+  workspaceReqSeq++;
+  activeSenderId.value = "";
+  workspace.value = null;
   await loadRoster();
   await checkRunningTask();
 });
@@ -374,10 +412,7 @@ onMounted(async () => {
   }
   const pending = store.pendingOpenProfile;
   if (pending?.groupId) {
-    store.pendingOpenProfile = null;
-    activeGroupId.value = pending.groupId;
-    await loadRoster(pending.senderId || null);
-    await checkRunningTask();
+    await applyPendingOpen();
     return;
   }
   if (!activeGroupId.value && groups.value.length) {
@@ -409,13 +444,14 @@ defineExpose({
       <div>
         <h1>👤 群友画像</h1>
         <p class="muted">
-          面向“人”建立长期个人档案：0 Token 客观行为统计 + AI 结构化卡片与深度人物志 + 增量滚雪球更新，原始聊天过期不丢失。
+          查看群友的发言轨迹、跨群经历与高频互动。原始消息过期后仍可查阅已保存的档案。
         </p>
       </div>
       <div class="header-actions">
         <button
           type="button"
           class="btn btn-ghost btn-sm"
+          v-if="mode === 'member'"
           @click="listCollapsed = !listCollapsed"
         >
           {{ listCollapsed ? "📂 展开成员" : "◀ 收起成员" }}
@@ -430,8 +466,11 @@ defineExpose({
       </div>
     </div>
 
-    <!-- 群聊与门槛控制条 -->
-    <div class="card prof-toolbar">
+    <nav class="prof-modes" aria-label="群友画像视图">
+      <button v-for="[key,label] in modes" :key="key" :aria-pressed="mode === key"
+        @click="mode = key">{{ label }}<span v-if="key === 'compare' && comparison.length"> · {{ comparison.length }}</span></button>
+    </nav>
+    <div v-if="mode !== 'cross'" class="card prof-toolbar">
       <div class="prof-toolbar-group">
         <label class="small muted">目标群聊</label>
         <select v-model="activeGroupId" class="prof-group-select" aria-label="选择目标群聊">
@@ -442,7 +481,7 @@ defineExpose({
         </select>
       </div>
 
-      <div class="prof-toolbar-group prof-threshold-inputs">
+      <div v-if="mode === 'member'" class="prof-toolbar-group prof-threshold-inputs">
         <label class="small muted">活跃门槛：有效发言 ≥</label>
         <input v-model.number="minEffectiveMsgs" type="number" min="1" max="5000" aria-label="最低有效发言数" />
         <span class="small muted">条 或 总字数 ≥</span>
@@ -450,7 +489,9 @@ defineExpose({
         <span class="small muted">字</span>
       </div>
 
-      <div class="prof-toolbar-actions">
+      <div v-if="mode === 'member'" class="prof-toolbar-actions">
+        <button v-if="selectedIds.size >= 2 && selectedIds.size <= 4" class="btn btn-secondary btn-sm"
+          :disabled="checkedProfiles.length !== selectedIds.size" title="选择 2 至 4 位已建档成员" @click="compareChecked">对比已勾选</button>
         <div class="prof-topn-wrap">
           <span class="small muted">活跃 Top</span>
           <input v-model.number="topNCount" type="number" min="1" max="50" aria-label="Top N 数量" />
@@ -492,6 +533,11 @@ defineExpose({
       <p class="muted small">请先在「系统与白名单设置」添加白名单群聊并采集或导入聊天记录。</p>
     </div>
 
+    <ProfileCrossGroupPanel v-else-if="mode === 'cross'" :sender-id="crossSenderId" />
+    <ProfileComparePanel v-else-if="mode === 'compare'" v-model:ids="comparison" :group-id="activeGroupId"
+      @open="showMember" />
+    <ProfileRelationGraph v-else-if="mode === 'graph' && activeGroupId" :key="activeGroupId"
+      :group-id="activeGroupId" :comparison="comparison" @open="showMember" @compare="addComparison" />
     <div v-else class="prof-layout" :class="{ 'is-list-collapsed': listCollapsed }">
       <ProfileMemberSidebar
         v-if="!listCollapsed"

@@ -6,6 +6,7 @@ import CompareDock from "./components/CompareDock.vue";
 import FavoriteEditor from "./components/FavoriteEditor.vue";
 import SourceContext from "./components/SourceContext.vue";
 import FavoritesView from "./views/FavoritesView.vue";
+import ProfileMiniCard from "./components/profiles/ProfileMiniCard.vue";
 import ProfilesView from "./views/ProfilesView.vue";
 import SynthesesView from "./views/SynthesesView.vue";
 import MemberPickerModal from "./components/MemberPickerModal.vue";
@@ -80,6 +81,7 @@ onMounted(async () => {
 
     <SourceContext v-if="evidence" />
     <FavoriteEditor v-if="editor" />
+    <ProfileMiniCard />
     <ToastContainer />
   </div>
 </template>

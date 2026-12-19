@@ -76,6 +76,9 @@ async function copyAnswer(text) {
           <span v-if="turn.assistantMsg.total_tokens">
             ⚡ {{ turn.assistantMsg.total_tokens.toLocaleString() }} Token
           </span>
+          <span v-if="turn.assistantMsg.context_refs?.matched_profiles">
+            👤 参考 {{ turn.assistantMsg.context_refs.matched_profiles }} 份群友画像
+          </span>
           <span v-if="turn.assistantMsg.context_refs?.matched_messages">
             💬 参考 {{ turn.assistantMsg.context_refs.matched_messages }} 条群消息
           </span>

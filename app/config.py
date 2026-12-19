@@ -6,7 +6,7 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -29,6 +29,7 @@ class WhitelistGroup(BaseModel):
     group_id: str = Field(..., description="QQ 群号（纯数字字符串，手动导入群也可用自定义 ID）")
     name: str = Field(..., description="群聊显示名称 / 别名")
     enabled: bool = Field(default=True, description="是否启用消息采集")
+    auto_profile: bool = False
     auto_summary: bool = Field(default=True, description="是否参与每日定时自动总结")
     custom_focus: str = Field(default="", description="该群专属关注点（可选，例如：重点关注AI工具、量化策略）")
     summary_style: str = Field(
@@ -99,6 +100,15 @@ class OneBotConfig(BaseModel):
 
 
 class ScheduleConfig(BaseModel):
+    auto_profile_enabled: bool = False
+    auto_profile_frequency: Literal["daily", "weekly"] = "weekly"
+    auto_profile_weekday: int = Field(6, ge=0, le=6)
+    auto_profile_hour: int = Field(2, ge=0, le=23)
+    auto_profile_minute: int = Field(30, ge=0, le=59)
+    auto_profile_min_new_msgs: int = Field(15, ge=1, le=5000)
+    auto_profile_max_members_per_run: int = Field(10, ge=1, le=500)
+    auto_profile_model: str = Field("workbuddy/deepseek-v4.1-flash", max_length=160)
+
     retention_days: int = Field(default=15, ge=1, le=90, description="原始聊天记录保留天数")
     cleanup_hour: int = Field(default=3, ge=0, le=23, description="每天自动清理过期记录的小时(0-23)")
     auto_summary_enabled: bool = Field(default=False, description="是否开启每日定时自动总结")

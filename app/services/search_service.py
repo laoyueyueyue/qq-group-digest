@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from app.config import ConfigManager
 from app.database import Database
+from app.services.profile_insights import profile_fields, visible_profile
 
 
 def extract_search_keywords(query: str) -> List[str]:
@@ -39,6 +40,45 @@ class SearchService:
         self.cfg_mgr = cfg_mgr
         self.db = db
 
+    def search_profiles(self, keywords, group_ids=None, limit=40, respect_allowed=True):
+        if not keywords:
+            return []
+        cfg = self.cfg_mgr.config
+        gids = [g.group_id for g in cfg.whitelist_groups if g.enabled and (not group_ids or g.group_id in group_ids)]
+        if not gids:
+            return []
+
+        def visible(p):
+            return visible_profile(cfg, p, respect_allowed=respect_allowed)
+
+        items = self.db.profiles.search(keywords, group_ids=gids, limit=limit, visible=visible)
+        if len(gids) > 1:
+            items += self.db.profiles.search_cross_group(keywords, group_ids=gids, limit=limit, visible=visible)
+        items.sort(key=lambda p: (-p["match_count"], -p["updated_at"]))
+        hits = []
+        for p in items[:limit]:
+            fields = list(profile_fields(p))
+            fields.sort(key=lambda x: (
+                -sum(k.lower() in x["value"].lower() for k in keywords), x["confidence"] != "fact"
+            ))
+            facts = []
+            for f in fields[:5]:
+                confidence = "自述" if f["confidence"] == "fact" and f.get("evidence") else "推断"
+                basis = f.get("evidence") or f.get("basis") or ""
+                facts.append(f"{f['label']}（{confidence}）{f['value'][:80]} {basis[:70]}")
+            sources = p.get("source_group_ids") or [p["group_id"]]
+            tags = list(dict.fromkeys(p["tags"] + p["user_tags"]))
+            text = "\n".join([p["one_liner"], *facts, *tags, p["user_note"], p["biography_md"],
+                              *(d["summary"] for d in p.get("group_differences", []))])
+            hits.append({
+                "id": p["id"], "cross_group": len(sources) > 1, "group_ids": sources,
+                "group_id": sources[0], "group_name": "、".join(cfg.get_group(g).name for g in sources),
+                "sender_id": p["sender_id"], "display_name": p["display_name"], "tags": tags,
+                "one_liner": p["one_liner"], "snippet": _make_snippet(text, keywords, 200),
+                "facts": facts, "user_note": p["user_note"][:120], "updated_at": p["updated_at"],
+            })
+        return hits
+
     def search(
         self,
         query: str,
@@ -57,6 +97,7 @@ class SearchService:
                 "messages": [],
                 "summaries": [],
                 "qa_sessions": [],
+                "syntheses": [], "profiles": [],
             }
 
         cfg = self.cfg_mgr.config
@@ -158,4 +199,6 @@ class SearchService:
             "summaries": summaries_out,
             "qa_sessions": qa_out,
             "syntheses": syntheses_out,
+            "profiles": self.search_profiles(keywords, target_gids, lim, respect_sender_whitelist)
+            if scope_norm in ("all", "profiles") else [],
         }
