@@ -6,11 +6,11 @@ import ProfileCrossGroupPanel from "@/components/profiles/ProfileCrossGroupPanel
 import { invalidateMiniIndex } from "@/core/profileMini";
 import ChatAvatar from "@/components/ChatAvatar.vue";
 import ProfileBehaviorPanel from "@/components/profiles/ProfileBehaviorPanel.vue";
+import ProfileBiographyPanel from "@/components/profiles/ProfileBiographyPanel.vue";
 import ProfileMemberSidebar from "@/components/profiles/ProfileMemberSidebar.vue";
 import ProfilePreflightModal from "@/components/profiles/ProfilePreflightModal.vue";
 import ProfileStructuredCard from "@/components/profiles/ProfileStructuredCard.vue";
 import { api, apiJson } from "@/core/api";
-import { renderMarkdown } from "@/core/markdown";
 import { computeMemberRosterView, getConfidenceMeta, parseCustomTagsInput } from "@/core/profiles";
 import { loadDashboard, showToast, store } from "@/core/store";
 import { formatTime } from "@/core/time";
@@ -46,6 +46,7 @@ const filterMode = ref("all");
 const sortBy = ref("effective");
 const keyword = ref("");
 const listCollapsed = ref(false);
+const batchMode = ref(false);
 const fontLarge = ref(false);
 
 const rosterLoading = ref(false);
@@ -106,11 +107,6 @@ const activeMemberMeta = computed(
     rawMembers.value.find((m) => m.sender_id === activeSenderId.value) ||
     null
 );
-
-const renderedBioHtml = computed(() => {
-  const md = activeProfile.value?.biography_md || "";
-  return md ? renderMarkdown(md) : "";
-});
 
 const taskPercent = computed(() => {
   const t = activeTask.value;
@@ -292,7 +288,8 @@ function triggerSingleGenerate(mode = "incremental", force = false) {
 function triggerBatchSelected() {
   const ids = [...selectedIds.value];
   if (!ids.length) {
-    showToast("请先在左侧勾选要分析的群友", "info");
+    batchMode.value = true;
+    showToast("已开启批量选择模式，请在左侧勾选要分析的群友", "info");
     return;
   }
   openPreflight({ senderIds: ids, topN: 0, initialMode: "incremental", initialForce: false });
@@ -537,6 +534,7 @@ defineExpose({
   filterMode,
   sortBy,
   keyword,
+  batchMode,
   minEffectiveMsgs,
   minChars,
   workspace,
@@ -659,6 +657,7 @@ defineExpose({
         v-model:filter-mode="filterMode"
         v-model:sort-by="sortBy"
         v-model:keyword="keyword"
+        v-model:batch-mode="batchMode"
         :loading="rosterLoading"
         :items="members"
         :summary="summary"
@@ -668,6 +667,7 @@ defineExpose({
         @toggle-check="toggleCheck"
         @select-all-qualified="selectAllQualified"
         @clear-checks="clearChecks"
+        @batch-generate="triggerBatchSelected"
       />
 
       <!-- 右侧详情工作区 -->
@@ -844,23 +844,11 @@ defineExpose({
             <!-- 2) 中部：结构化档案卡片 + 一句话速写 + 特征标签 -->
             <ProfileStructuredCard :profile="activeProfile" />
 
-            <!-- 3) 下部：深度长文人物志（Markdown） -->
-            <section class="card prof-bio-section">
-              <div class="prof-section-head">
-                <div>
-                  <h3>📖 深度人物志</h3>
-                  <span class="small muted">结合具体情境与本人原话展开的人物小传</span>
-                </div>
-                <button type="button" class="btn btn-ghost btn-sm" @click="fontLarge = !fontLarge">
-                  {{ fontLarge ? "标准字号" : "大字号" }}
-                </button>
-              </div>
-              <article
-                class="digest-article prof-bio-article"
-                :class="{ 'font-lg': fontLarge }"
-                v-html="renderedBioHtml"
-              />
-            </section>
+            <!-- 3) 下部：深度长文人物志（Markdown 杂志特写阅读区） -->
+            <ProfileBiographyPanel
+              v-model:font-large="fontLarge"
+              :markdown="activeProfile.biography_md"
+            />
 
             <!-- 4) 底部折叠区：证据链原话与信息变更记录 -->
             <section class="card prof-evidence-section">

@@ -7,30 +7,60 @@ const PAGE_SIZE = 40;
 const props = defineProps({
   loading: Boolean,
   items: { type: Array, default: () => [] },
-  summary: { type: Object, default: () => ({ total_members: 0, qualified_members: 0, profiled_members: 0 }) },
+  summary: {
+    type: Object,
+    default: () => ({
+      total_members: 0,
+      qualified_members: 0,
+      profiled_members: 0,
+      unprofiled_qualified_members: 0,
+      has_new_members: 0,
+    }),
+  },
   activeSenderId: { type: String, default: "" },
   selectedIds: { type: Object, required: true }, // Set
   filterMode: { type: String, default: "all" },
   sortBy: { type: String, default: "effective" },
   keyword: { type: String, default: "" },
+  batchMode: { type: Boolean, default: false },
 });
 
 const emit = defineEmits([
   "update:filterMode",
   "update:sortBy",
   "update:keyword",
+  "update:batchMode",
   "select",
   "toggle-check",
   "select-all-qualified",
   "clear-checks",
+  "batch-generate",
 ]);
 
-const FILTER_TABS = [
-  { key: "all", label: "全部" },
-  { key: "profiled", label: "已建档" },
-  { key: "qualified_unprofiled", label: "达标待建" },
-  { key: "has_new", label: "有新发言" },
-];
+const filterTabs = computed(() => {
+  const s = props.summary || {};
+  const total = Number(s.total_members || 0);
+  const profiled = Number(s.profiled_members || 0);
+  const unprofiledQualified =
+    s.unprofiled_qualified_members !== undefined
+      ? Number(s.unprofiled_qualified_members || 0)
+      : Math.max(0, Number(s.qualified_members || 0) - profiled);
+  const hasNew = Number(s.has_new_members || 0);
+  return [
+    { key: "all", label: "全部", count: total },
+    { key: "profiled", label: "已建档", count: profiled },
+    { key: "qualified_unprofiled", label: "待建", count: unprofiledQualified },
+    { key: "has_new", label: "有更新", count: hasNew },
+  ];
+});
+
+function toggleBatchMode() {
+  const next = !props.batchMode;
+  emit("update:batchMode", next);
+  if (!next && props.selectedIds?.size > 0) {
+    emit("clear-checks");
+  }
+}
 
 const listEl = ref(null);
 const visibleCount = ref(PAGE_SIZE);
@@ -156,61 +186,79 @@ onBeforeUnmount(() => {
 <template>
   <aside class="prof-sidebar">
     <div class="card prof-filter-box">
-      <div class="prof-summary-strip small muted">
-        <span>共 <strong>{{ summary.total_members || 0 }}</strong> 人</span>
-        <span>达标 <strong>{{ summary.qualified_members || 0 }}</strong></span>
-        <span>已建档 <strong>{{ summary.profiled_members || 0 }}</strong></span>
-      </div>
-
-      <div class="syn-mode-tabs">
+      <div class="prof-filter-pills" role="tablist" aria-label="成员状态筛选">
         <button
-          v-for="tab in FILTER_TABS"
+          v-for="tab in filterTabs"
           :key="tab.key"
           type="button"
-          class="syn-chip"
+          class="prof-filter-pill"
           :class="{ active: filterMode === tab.key }"
           @click="emit('update:filterMode', tab.key)"
         >
-          {{ tab.label }}
+          <span>{{ tab.label }}</span>
+          <span class="prof-pill-count">{{ tab.count }}</span>
         </button>
       </div>
 
-      <input
-        :value="keyword"
-        type="text"
-        placeholder="搜索昵称 / QQ / 标签 / 备注..."
-        aria-label="搜索群成员"
-        @input="emit('update:keyword', $event.target.value)"
-      />
-
-      <div class="prof-sidebar-tools">
+      <div class="prof-search-sort-row">
+        <input
+          :value="keyword"
+          type="text"
+          class="prof-search-input"
+          placeholder="搜索昵称 / QQ / 标签..."
+          aria-label="搜索群成员"
+          @input="emit('update:keyword', $event.target.value)"
+        />
         <select
           :value="sortBy"
           aria-label="排序方式"
           class="prof-sort-select"
           @change="emit('update:sortBy', $event.target.value)"
         >
-          <option value="effective">按已建档与有效发言</option>
-          <option value="new_msgs">按新增未分析发言</option>
-          <option value="recent">按最近活跃时间</option>
-          <option value="updated">按画像最近更新</option>
+          <option value="effective">默认排序</option>
+          <option value="new_msgs">新增优先</option>
+          <option value="recent">最近活跃</option>
+          <option value="updated">最近更新</option>
         </select>
         <button
-          v-if="selectedIds.size > 0"
           type="button"
-          class="btn btn-ghost btn-sm"
-          @click="emit('clear-checks')"
+          class="prof-batch-toggle"
+          :class="{ active: batchMode }"
+          :aria-pressed="batchMode"
+          :title="batchMode ? '退出批量选择模式' : '开启批量选择与批量生成'"
+          @click="toggleBatchMode"
         >
-          清空勾选 ({{ selectedIds.size }})
+          {{ batchMode ? "完成" : "批量" }}
         </button>
+      </div>
+
+      <div v-if="batchMode" class="prof-batch-bar">
+        <div class="prof-batch-bar-left">
+          <button
+            v-if="selectedIds.size > 0"
+            type="button"
+            class="btn btn-ghost btn-sm"
+            @click="emit('clear-checks')"
+          >
+            清空 ({{ selectedIds.size }})
+          </button>
+          <button
+            v-else
+            type="button"
+            class="btn btn-ghost btn-sm"
+            title="勾选当前列表所有达标成员"
+            @click="emit('select-all-qualified')"
+          >
+            勾选达标
+          </button>
+        </div>
         <button
-          v-else
           type="button"
-          class="btn btn-ghost btn-sm"
-          title="勾选当前列表所有达标成员"
-          @click="emit('select-all-qualified')"
+          class="btn btn-primary btn-sm"
+          :disabled="selectedIds.size === 0"
+          @click="emit('batch-generate')"
         >
-          勾选达标
+          批量生成<template v-if="selectedIds.size > 0"> ({{ selectedIds.size }})</template>
         </button>
       </div>
     </div>
@@ -223,64 +271,73 @@ onBeforeUnmount(() => {
       <p class="muted small">当前筛选条件下暂无群友</p>
     </div>
 
-    <div v-else ref="listEl" class="prof-member-list" @scroll.passive="onListScroll">
-      <div
-        v-for="m in visibleItems"
-        :key="m.sender_id"
-        :ref="(el) => bindRowEl(m.sender_id, el)"
-        :data-sender-id="m.sender_id"
-        class="prof-member-item"
-        :class="{ active: m.sender_id === activeSenderId }"
-        @click="emit('select', m.sender_id)"
-      >
-        <label class="prof-check-wrap" @click.stop>
-          <input
-            type="checkbox"
-            :checked="selectedIds.has(m.sender_id)"
-            :aria-label="`勾选 ${m.display_name}`"
-            @change="emit('toggle-check', m.sender_id)"
+    <div v-else class="card prof-list-card">
+      <div ref="listEl" class="prof-member-list" @scroll.passive="onListScroll">
+        <div
+          v-for="m in visibleItems"
+          :key="m.sender_id"
+          :ref="(el) => bindRowEl(m.sender_id, el)"
+          :data-sender-id="m.sender_id"
+          class="prof-member-item"
+          :class="{ active: m.sender_id === activeSenderId, 'is-checked': batchMode && selectedIds.has(m.sender_id) }"
+          @click="emit('select', m.sender_id)"
+        >
+          <label v-if="batchMode" class="prof-check-wrap" @click.stop>
+            <input
+              type="checkbox"
+              :checked="selectedIds.has(m.sender_id)"
+              :aria-label="`勾选 ${m.display_name}`"
+              @change="emit('toggle-check', m.sender_id)"
+            />
+          </label>
+
+          <ChatAvatar
+            class="prof-list-avatar"
+            :identifier="m.sender_id"
+            :name="m.display_name"
+            :defer="shouldDeferAvatar(m.sender_id)"
           />
-        </label>
 
-        <ChatAvatar
-          class="prof-list-avatar"
-          :identifier="m.sender_id"
-          :name="m.display_name"
-          :defer="shouldDeferAvatar(m.sender_id)"
-        />
+          <div class="prof-member-info">
+            <div class="prof-member-top">
+              <span class="prof-member-name" :title="`${m.display_name} (${m.sender_id})`">
+                <span v-if="m.pinned" class="prof-pin-mark">📌</span>{{ m.display_name }}
+              </span>
+              <span
+                v-if="m.has_profile && m.new_effective_since_profile > 0"
+                class="prof-badge prof-badge-new"
+                :title="`已有画像，新增 ${m.new_effective_since_profile} 条未分析有效发言`"
+              >
+                +{{ m.new_effective_since_profile }} 新
+              </span>
+              <span v-else-if="m.has_profile" class="prof-status-done" title="已建档">
+                <span class="prof-status-dot" aria-hidden="true" />已建档
+              </span>
+              <span v-else-if="m.qualified" class="prof-badge prof-badge-ready">待建</span>
+              <span v-else class="prof-badge prof-badge-low">语料少</span>
+            </div>
 
-        <div class="prof-member-info">
-          <div class="prof-member-top">
-            <span class="prof-member-name" :title="`${m.display_name} (${m.sender_id})`">
-              <span v-if="m.pinned">📌 </span>{{ m.display_name }}
-            </span>
-            <span v-if="m.has_profile" class="prof-badge prof-badge-done">v{{ m.profile_version }}</span>
-            <span v-else-if="m.qualified" class="prof-badge prof-badge-ready">达标</span>
-            <span v-else class="prof-badge prof-badge-low">语料少</span>
-          </div>
+            <div class="prof-member-meta">
+              <span>{{ m.effective_msgs }} 条有效</span>
+              <span class="prof-meta-sep">·</span>
+              <span>{{ m.total_chars }} 字</span>
+            </div>
 
-          <div class="prof-member-meta small muted">
-            <span>有效 {{ m.effective_msgs }} 条</span>
-            <span>· {{ m.total_chars }} 字</span>
-            <span v-if="m.has_profile && m.new_effective_since_profile > 0" class="prof-new-dot">
-              +{{ m.new_effective_since_profile }} 新
-            </span>
-          </div>
-
-          <div v-if="m.one_liner" class="prof-member-oneliner small muted">
-            {{ m.one_liner }}
+            <div v-if="m.one_liner" class="prof-member-oneliner" :title="m.one_liner">
+              {{ m.one_liner }}
+            </div>
           </div>
         </div>
-      </div>
 
-      <button
-        v-if="remainingCount > 0"
-        type="button"
-        class="btn btn-ghost btn-sm prof-load-more-btn"
-        @click="loadMore"
-      >
-        加载更多（还有 {{ remainingCount }} 人 / 共 {{ items.length }} 人）
-      </button>
+        <button
+          v-if="remainingCount > 0"
+          type="button"
+          class="btn btn-ghost btn-sm prof-load-more-btn"
+          @click="loadMore"
+        >
+          加载更多（还有 {{ remainingCount }} 人 / 共 {{ items.length }} 人）
+        </button>
+      </div>
     </div>
   </aside>
 </template>

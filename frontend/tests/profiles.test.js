@@ -450,3 +450,169 @@ test("群友画像优化：368人本地筛选排序0网络请求、快速切换�
   assert.equal(vm.workspaceMatchesActive.value, true);
   assert.equal(vm.workspaceLoading.value, false);
 });
+
+test("群友画像三块 UI 精修：侧栏浏览/批量模式、结构化 Infobox/折叠证据与杂志风人物志大纲", async (t) => {
+  const get = await load(t);
+  const {
+    computeMemberRosterView,
+    parseFieldEvidenceItems,
+    renderBiographyWithOutline,
+  } = await get("core/profiles.js");
+  const { renderMarkdown } = await get("core/markdown.js");
+
+  // 1) 左侧成员列表：胶囊内嵌计数 + 默认隐藏复选框 + 批量模式展示操作栏 + 弱化版本号突出语义状态
+  const roster = computeMemberRosterView([
+    {
+      sender_id: "u1",
+      display_name: "老王",
+      live_raw_available: true,
+      effective_msgs: 80,
+      total_chars: 3200,
+      has_profile: true,
+      profile_version: 3,
+      new_effective_since_profile: 5,
+      one_liner: "后端架构师",
+    },
+    {
+      sender_id: "u2",
+      display_name: "小李",
+      live_raw_available: true,
+      effective_msgs: 45,
+      total_chars: 1800,
+      has_profile: true,
+      profile_version: 2,
+      new_effective_since_profile: 0,
+    },
+    {
+      sender_id: "u3",
+      display_name: "阿泽",
+      live_raw_available: true,
+      effective_msgs: 30,
+      total_chars: 900,
+      has_profile: false,
+      profile_version: 0,
+      new_effective_since_profile: 0,
+    },
+  ]);
+  assert.equal(roster.summary.total_members, 3);
+  assert.equal(roster.summary.profiled_members, 2);
+  assert.equal(roster.summary.unprofiled_qualified_members, 1);
+  assert.equal(roster.summary.has_new_members, 1);
+
+  const { default: SidebarSfc } = await get("components/profiles/ProfileMemberSidebar.vue");
+  const browseHtml = await renderToString(
+    createSSRApp(SidebarSfc, {
+      loading: false,
+      items: roster.items,
+      summary: roster.summary,
+      activeSenderId: "u1",
+      selectedIds: new Set(),
+      filterMode: "all",
+      sortBy: "effective",
+      keyword: "",
+      batchMode: false,
+    })
+  );
+  assert.doesNotMatch(browseHtml, /prof-summary-strip/);
+  assert.match(browseHtml, /prof-filter-pill/);
+  assert.match(browseHtml, /\+5 新/);
+  assert.match(browseHtml, /prof-status-done/);
+  assert.doesNotMatch(browseHtml, />v3</);
+  assert.doesNotMatch(browseHtml, />v2</);
+  assert.doesNotMatch(browseHtml, /type="checkbox"/);
+  assert.doesNotMatch(browseHtml, /prof-batch-bar/);
+
+  const batchHtml = await renderToString(
+    createSSRApp(SidebarSfc, {
+      loading: false,
+      items: roster.items,
+      summary: roster.summary,
+      activeSenderId: "u1",
+      selectedIds: new Set(["u1"]),
+      filterMode: "all",
+      sortBy: "effective",
+      keyword: "",
+      batchMode: true,
+    })
+  );
+  assert.match(batchHtml, /type="checkbox"/);
+  assert.match(batchHtml, /prof-batch-bar/);
+  assert.match(batchHtml, /批量生成/);
+
+  // 2) 结构化档案卡片：基础信息横向 Infobox + 证据默认折叠 + 暂无依据统一收纳为底部小字
+  const parsedEv = parseFieldEvidenceItems({
+    evidence: "2026-12-10 「我刚搬来杭州」；2026-12-12 「住西湖边」",
+    basis: "多处地点细节吻合",
+  });
+  assert.equal(parsedEv.length, 3);
+  assert.equal(parsedEv[0].date, "2026-12-10");
+  assert.equal(parsedEv[1].date, "2026-12-12");
+  assert.equal(parsedEv[2].kind, "basis");
+
+  const sampleProfile = {
+    id: 1,
+    sender_id: "u1",
+    updated_at: 1700000000,
+    one_liner: "杭州后端架构师，克制务实",
+    tags: ["后端架构", "长期主义"],
+    user_tags: ["靠谱"],
+    card: {
+      basic_info: {
+        age_range: { value: "", confidence: "unknown", evidence: "", basis: "" },
+        gender_clue: { value: "", confidence: "unknown", evidence: "", basis: "" },
+        city: {
+          value: "杭州",
+          confidence: "fact",
+          evidence: "2026-12-10 「我刚搬来杭州」；2026-12-12 「西湖边骑行」",
+          basis: "",
+        },
+        family_life: { value: "", confidence: "unknown", evidence: "", basis: "" },
+      },
+      career: {
+        industry: { value: "互联网软件", confidence: "fact", evidence: "2026-12-10 「做后端架构」", basis: "" },
+        role: { value: "后端架构师", confidence: "fact", evidence: "", basis: "多次实战复盘" },
+        level: { value: "", confidence: "unknown", evidence: "", basis: "" },
+        trajectory: { value: "", confidence: "unknown", evidence: "", basis: "" },
+      },
+      finance: {},
+      personality: {
+        traits: { value: "冷静克制", confidence: "inferred", evidence: "", basis: "发言逻辑清晰" },
+      },
+      expertise: {},
+    },
+  };
+
+  const { default: CardSfc } = await get("components/profiles/ProfileStructuredCard.vue");
+  const cardHtml = await renderToString(createSSRApp(CardSfc, { profile: sampleProfile }));
+  assert.match(cardHtml, /class="[^"]*\bprof-infobox\b[^"]*"/);
+  assert.match(cardHtml, /class="prof-dim-grid"/);
+  assert.equal((cardHtml.match(/\bprof-dim-card\b/g) || []).length, 4);
+  assert.match(cardHtml, /展开全部依据 ▾/);
+  assert.match(cardHtml, /📎 2 条依据 ▾/);
+  assert.doesNotMatch(cardHtml, /class="prof-field-evidence"/);
+  assert.match(cardHtml, /未提及：年龄段、性别线索、家庭与生活状态/);
+  assert.match(cardHtml, /未提及：职级 \/ 资历、经历轨迹/);
+
+  // 3) 深度人物志：杂志排版 + 章节编号与目录大纲 + 原话引用块兼容
+  const bioMd = [
+    "## 人物速写与整体印象",
+    "老王是一位**冷静务实**的后端架构师。",
+    "> 「我刚从上海搬来杭州做后端」 —— 2026-12-10",
+    "## 职业背景与现实轨迹",
+    "长期关注分布式系统与数据库调优。",
+  ].join("\n\n");
+  const bioParsed = renderBiographyWithOutline(bioMd, renderMarkdown);
+  assert.equal(bioParsed.toc.length, 2);
+  assert.equal(bioParsed.toc[0].num, "01");
+  assert.equal(bioParsed.toc[0].title, "人物速写与整体印象");
+  assert.match(bioParsed.html, /id="prof-bio-sec-1"/);
+  assert.match(bioParsed.html, /<blockquote>/);
+  assert.match(bioParsed.html, /quote-author/);
+
+  const { default: BioSfc } = await get("components/profiles/ProfileBiographyPanel.vue");
+  const bioHtml = await renderToString(createSSRApp(BioSfc, { markdown: bioMd }));
+  assert.match(bioHtml, /class="[^"]*\bprof-bio-shell\b[^"]*\bhas-toc\b|class="[^"]*\bhas-toc\b[^"]*\bprof-bio-shell\b/);
+  assert.match(bioHtml, /prof-bio-toc/);
+  assert.match(bioHtml, /人物速写与整体印象/);
+  assert.match(bioHtml, /大字号/);
+});

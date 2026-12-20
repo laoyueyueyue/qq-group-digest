@@ -86,6 +86,52 @@ export function normalizeFieldEntry(card, dimKey, fieldKey) {
   };
 }
 
+export function parseFieldEvidenceItems(entry) {
+  const items = [];
+  const rawEvidence = String(entry?.evidence || "").trim();
+  const rawBasis = String(entry?.basis || "").trim();
+
+  if (rawEvidence) {
+    const parts = rawEvidence
+      .split(/\n+|(?:\s*[;；]\s*(?=\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|[「“"]))/g)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const list = parts.length ? parts : [rawEvidence];
+    for (const part of list) {
+      const m = part.match(/^(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{2})?)\s*[：:·-]?\s*(.+)$/);
+      if (m) {
+        items.push({ kind: "evidence", date: m[1].trim(), text: m[2].trim() });
+      } else {
+        items.push({ kind: "evidence", date: "", text: part });
+      }
+    }
+  }
+
+  if (rawBasis && rawBasis !== rawEvidence) {
+    items.push({ kind: "basis", date: "", text: rawBasis });
+  }
+
+  return items;
+}
+
+export function renderBiographyWithOutline(md, renderMarkdownFn) {
+  const rawHtml = md ? renderMarkdownFn(md) : "";
+  if (!rawHtml) return { html: "", toc: [] };
+
+  const toc = [];
+  let idx = 0;
+  const html = rawHtml.replace(/<h2>([\s\S]*?)<\/h2>/g, (_, inner) => {
+    idx += 1;
+    const id = `prof-bio-sec-${idx}`;
+    const num = String(idx).padStart(2, "0");
+    const plainTitle = inner.replace(/<[^>]+>/g, "").trim();
+    toc.push({ id, num, title: plainTitle || `第 ${idx} 节` });
+    return `<h2 id="${id}" class="prof-bio-h2"><span class="prof-bio-h2-num">${num}</span><span class="prof-bio-h2-text">${inner}</span></h2>`;
+  });
+
+  return { html, toc };
+}
+
 export function buildHourlyChart(hourlyDistribution, options = {}) {
   const raw = Array.isArray(hourlyDistribution) ? hourlyDistribution : [];
   const values = Array.from({ length: 24 }, (_, i) => Math.max(0, Number(raw[i] || 0)));
@@ -158,6 +204,8 @@ export function computeMemberRosterView(
 
   let qualifiedTotal = 0;
   let profiledTotal = 0;
+  let unprofiledQualifiedTotal = 0;
+  let hasNewTotal = 0;
   const items = [];
 
   for (const raw of list) {
@@ -166,9 +214,12 @@ export function computeMemberRosterView(
     const totalChars = Number(raw.total_chars || 0);
     const qualified = liveAvail && (effMsgs >= minEff || totalChars >= minCh);
     const hasProfile = Boolean(raw.has_profile);
+    const hasNew = hasProfile && Number(raw.new_effective_since_profile || 0) > 0;
 
     if (qualified) qualifiedTotal += 1;
     if (hasProfile) profiledTotal += 1;
+    if (qualified && !hasProfile) unprofiledQualifiedTotal += 1;
+    if (hasNew) hasNewTotal += 1;
 
     const item = raw.qualified === qualified ? raw : { ...raw, qualified };
 
@@ -239,6 +290,8 @@ export function computeMemberRosterView(
       total_members: list.length,
       qualified_members: qualifiedTotal,
       profiled_members: profiledTotal,
+      unprofiled_qualified_members: unprofiledQualifiedTotal,
+      has_new_members: hasNewTotal,
     },
   };
 }

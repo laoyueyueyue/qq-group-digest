@@ -1,12 +1,12 @@
 <script setup>
 import { computed, onMounted, ref, watch } from "vue";
 import { api, apiJson } from "@/core/api";
-import { renderMarkdown } from "@/core/markdown";
 import { invalidateMiniIndex } from "@/core/profileMini";
 import { parseCustomTagsInput } from "@/core/profiles";
 import { openProfileInTab, showToast, store } from "@/core/store";
 import { useProfileTask } from "@/core/useProfileTask";
 import { formatTime } from "@/core/time";
+import ProfileBiographyPanel from "./ProfileBiographyPanel.vue";
 import ProfileStructuredCard from "./ProfileStructuredCard.vue";
 
 const props = defineProps({ senderId: String });
@@ -139,10 +139,11 @@ onMounted(() => load(props.senderId));
             </div>
           </section>
           <ProfileStructuredCard :profile="profile" />
-          <section class="card">
-            <h3>跨群人物志</h3>
-            <article class="digest-article prof-bio-article" v-html="renderMarkdown(profile.biography_md)" />
-          </section>
+          <ProfileBiographyPanel
+            title="📖 跨群人物志"
+            subtitle="综合多群发言与身份差异整理的人物小传"
+            :markdown="profile.biography_md"
+          />
           <details class="card">
             <summary>原话证据与变更记录（{{ profile.evidences.length + profile.change_log.length }}）</summary>
             <p v-for="(ev,i) in profile.evidences" :key="'e'+i">{{ ev.date }} · {{ ev.dimension }} 「{{ ev.quote }}」 {{ ev.note }}</p>
