@@ -226,6 +226,21 @@ class ProfileRepository:
             ).fetchall()
             return [_decode(r, full=True) for r in rows]
 
+    def list_summary_by_group(self, group_id: str) -> List[Dict[str, Any]]:
+        """轻量读取某群画像摘要（跳过 biography_md / card_json / evidences_json / change_log_json）。"""
+        with self.conn_mgr.read() as conn:
+            rows = conn.execute(
+                f"SELECT {_LIST_COLS}, behavior_stats_json FROM member_profiles "
+                "WHERE group_id = ? ORDER BY pinned DESC, updated_at DESC, id DESC",
+                (str(group_id).strip(),),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            item = _decode(r, full=False)
+            item["behavior_stats"] = _loads_json(item.pop("behavior_stats_json", "{}"), {})
+            out.append(item)
+        return out
+
     def list_profiles(
         self,
         *,

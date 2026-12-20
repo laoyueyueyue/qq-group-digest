@@ -39,7 +39,7 @@ class ProfileUpdateRequest(BaseModel):
 
 
 @router.get("/groups/{group_id}/members")
-async def list_group_profile_members(
+def list_group_profile_members(
     group_id: str,
     container: Container,
     min_effective_msgs: int = Query(default=DEFAULT_MIN_EFFECTIVE_MSGS, ge=1, le=5000),
@@ -62,7 +62,7 @@ async def list_group_profile_members(
 
 
 @router.get("/groups/{group_id}/members/{sender_id}/stats")
-async def get_member_objective_stats(
+def get_member_objective_stats(
     group_id: str,
     sender_id: str,
     container: Container,
@@ -74,13 +74,13 @@ async def get_member_objective_stats(
 
 
 @router.get("/groups/{group_id}/running-task")
-async def get_running_profile_task(group_id: str, container: Container):
+def get_running_profile_task(group_id: str, container: Container):
     running = container.task_manager.find_running("member_profile", group_id)
     return {"running": dict(running) if running else None}
 
 
 @router.get("/by-member")
-async def get_profile_by_member(
+def get_profile_by_member(
     group_id: str,
     sender_id: str,
     container: Container,
@@ -92,7 +92,7 @@ async def get_profile_by_member(
 
 
 @router.post("/preflight")
-async def preflight_member_profiles(req: ProfilePreflightRequest, container: Container):
+def preflight_member_profiles(req: ProfilePreflightRequest, container: Container):
     try:
         return container.profile_service.preflight(**req.model_dump())
     except ValueError as exc:
@@ -122,7 +122,7 @@ async def generate_member_profiles(
 
 
 @router.get("")
-async def list_member_profiles(
+def list_member_profiles(
     container: Container,
     group_id: str = "",
     keyword: str = "",
@@ -241,7 +241,7 @@ def delete_cross_profile(cross_id: int, container: Container):
 
 
 @router.get("/{profile_id}")
-async def get_member_profile_detail(profile_id: int, container: Container):
+def get_member_profile_detail(profile_id: int, container: Container):
     item = container.db.profiles.get(profile_id)
     if not item:
         raise HTTPException(status_code=404, detail="群友画像不存在")
@@ -255,7 +255,7 @@ async def get_member_profile_detail(profile_id: int, container: Container):
 
 
 @router.patch("/{profile_id}")
-async def update_member_profile_annotations(
+def update_member_profile_annotations(
     profile_id: int,
     req: ProfileUpdateRequest,
     container: Container,
@@ -272,7 +272,7 @@ async def update_member_profile_annotations(
 
 
 @router.get("/{profile_id}/download")
-async def download_member_profile_markdown(profile_id: int, container: Container):
+def download_member_profile_markdown(profile_id: int, container: Container):
     item = container.db.profiles.get(profile_id)
     if not item:
         raise HTTPException(status_code=404, detail="群友画像不存在")
@@ -319,7 +319,7 @@ async def download_member_profile_markdown(profile_id: int, container: Container
 
 
 @router.delete("/{profile_id}")
-async def delete_member_profile(profile_id: int, container: Container):
+def delete_member_profile(profile_id: int, container: Container):
     ok = container.profile_service.delete_profile(profile_id)
     if not ok:
         raise HTTPException(status_code=404, detail="群友画像不存在")

@@ -11,7 +11,7 @@ import ProfilePreflightModal from "@/components/profiles/ProfilePreflightModal.v
 import ProfileStructuredCard from "@/components/profiles/ProfileStructuredCard.vue";
 import { api, apiJson } from "@/core/api";
 import { renderMarkdown } from "@/core/markdown";
-import { getConfidenceMeta, parseCustomTagsInput } from "@/core/profiles";
+import { computeMemberRosterView, getConfidenceMeta, parseCustomTagsInput } from "@/core/profiles";
 import { loadDashboard, showToast, store } from "@/core/store";
 import { formatTime } from "@/core/time";
 import { copyToClipboard } from "@/core/utils";
@@ -24,7 +24,7 @@ const comparison = ref([]);
 const modes = [
   ["member", "成员画像"], ["cross", "跨群总档案"], ["compare", "群友对比"], ["graph", "互动关系图谱"],
 ];
-const checkedProfiles = computed(() => members.value
+const checkedProfiles = computed(() => rawMembers.value
   .filter(m => selectedIds.value.has(m.sender_id) && m.profile_id).map(m => m.profile_id));
 function compareChecked() {
   comparison.value = checkedProfiles.value;
@@ -49,12 +49,23 @@ const listCollapsed = ref(false);
 const fontLarge = ref(false);
 
 const rosterLoading = ref(false);
-const members = ref([]);
-const summary = ref({ total_members: 0, qualified_members: 0, profiled_members: 0 });
+const rawMembers = ref([]);
+const rosterView = computed(() =>
+  computeMemberRosterView(rawMembers.value, {
+    minEffectiveMsgs: minEffectiveMsgs.value,
+    minChars: minChars.value,
+    filterMode: filterMode.value,
+    sortBy: sortBy.value,
+    keyword: keyword.value,
+  })
+);
+const members = computed(() => rosterView.value.items);
+const summary = computed(() => rosterView.value.summary);
 const selectedIds = ref(new Set());
 
 const activeSenderId = ref("");
 const workspaceLoading = ref(false);
+const workspaceError = ref("");
 const workspace = ref(null); // { group_id, group_name, sender_id, display_name, stats, profile }
 
 // 手动备注与自定义标签表单
@@ -75,14 +86,25 @@ const preflightPayload = ref({
 // 运行中任务轮询
 const activeTask = ref(null);
 let pollTimer = null;
-let kwTimer = null;
 let workspaceReqSeq = 0;
 let rosterSeq = 0;
+let workspaceAbort = null;
+let rosterAbort = null;
+let suppressNextGroupWatch = false;
 
 const activeProfile = computed(() => workspace.value?.profile || null);
 const activeStats = computed(() => workspace.value?.stats || null);
-const activeMemberMeta = computed(() =>
-  members.value.find((m) => m.sender_id === activeSenderId.value) || null
+const workspaceMatchesActive = computed(
+  () =>
+    Boolean(workspace.value) &&
+    String(workspace.value.group_id ?? "") === String(activeGroupId.value ?? "") &&
+    String(workspace.value.sender_id ?? "") === String(activeSenderId.value ?? "")
+);
+const activeMemberMeta = computed(
+  () =>
+    members.value.find((m) => m.sender_id === activeSenderId.value) ||
+    rawMembers.value.find((m) => m.sender_id === activeSenderId.value) ||
+    null
 );
 
 const renderedBioHtml = computed(() => {
@@ -122,68 +144,129 @@ function clearChecks() {
   selectedIds.value = new Set();
 }
 
-async function loadRoster(selectSender = null) {
+function patchRawMember(senderId, patch) {
+  const sid = String(senderId ?? "").trim();
+  const idx = rawMembers.value.findIndex((m) => m.sender_id === sid);
+  if (idx < 0) return;
+  const next = rawMembers.value.slice();
+  next[idx] = { ...next[idx], ...patch };
+  rawMembers.value = next;
+}
+
+async function loadRoster(selectSender = null, { forceRefreshActive = false } = {}) {
+  rosterAbort?.abort();
+  rosterAbort = null;
   if (!activeGroupId.value) {
-    members.value = [];
+    rawMembers.value = [];
     workspace.value = null;
+    workspaceError.value = "";
+    rosterLoading.value = false;
     return;
   }
   const seq = ++rosterSeq;
-  rosterLoading.value = true;
+  const controller = new AbortController();
+  rosterAbort = controller;
+  const showSkeleton = rawMembers.value.length === 0;
+  if (showSkeleton) rosterLoading.value = true;
+
+  let nextSenderToOpen = null;
+  let shouldOpen = false;
   try {
     const qs = new URLSearchParams({
       min_effective_msgs: String(Math.max(1, Number(minEffectiveMsgs.value) || 20)),
       min_chars: String(Math.max(1, Number(minChars.value) || 300)),
-      filter_mode: filterMode.value,
-      sort_by: sortBy.value,
+      filter_mode: "all",
+      sort_by: "effective",
     });
-    if (keyword.value.trim()) qs.set("keyword", keyword.value.trim());
     const data = await api(
-      `/api/profiles/groups/${encodeURIComponent(activeGroupId.value)}/members?${qs.toString()}`
+      `/api/profiles/groups/${encodeURIComponent(activeGroupId.value)}/members?${qs.toString()}`,
+      { signal: controller.signal }
     );
     if (seq !== rosterSeq) return;
-    members.value = data.items || [];
-    summary.value = data.summary || { total_members: 0, qualified_members: 0, profiled_members: 0 };
+    rawMembers.value = data.items || [];
+    rosterLoading.value = false;
 
-    if (selectSender) {
-      await openMember(selectSender);
+    const targetSelect = selectSender ? String(selectSender).trim() : "";
+    if (targetSelect) {
+      nextSenderToOpen = targetSelect;
+      shouldOpen = true;
     } else if (
       activeSenderId.value &&
-      members.value.some((m) => m.sender_id === activeSenderId.value)
+      rawMembers.value.some((m) => m.sender_id === activeSenderId.value)
     ) {
-      await openMember(activeSenderId.value);
+      if (forceRefreshActive || !workspaceMatchesActive.value) {
+        nextSenderToOpen = activeSenderId.value;
+        shouldOpen = true;
+      }
     } else if (members.value.length) {
-      await openMember(members.value[0].sender_id);
+      nextSenderToOpen = members.value[0].sender_id;
+      shouldOpen = true;
+    } else if (rawMembers.value.length) {
+      nextSenderToOpen = rawMembers.value[0].sender_id;
+      shouldOpen = true;
     } else {
+      workspaceAbort?.abort();
+      workspaceAbort = null;
+      workspaceReqSeq++;
       activeSenderId.value = "";
       workspace.value = null;
+      workspaceError.value = "";
+      workspaceLoading.value = false;
     }
   } catch (err) {
+    if (err?.name === "AbortError" || seq !== rosterSeq) return;
     showToast(`加载群成员列表失败: ${err.message}`, "error");
   } finally {
-    if (seq === rosterSeq) rosterLoading.value = false;
+    if (seq === rosterSeq) {
+      rosterLoading.value = false;
+      if (rosterAbort === controller) rosterAbort = null;
+    }
+  }
+
+  if (shouldOpen && nextSenderToOpen && seq === rosterSeq) {
+    await openMember(nextSenderToOpen);
   }
 }
 
 async function openMember(senderId) {
-  if (!activeGroupId.value || !senderId) return;
+  const sid = String(senderId ?? "").trim();
+  if (!activeGroupId.value || !sid) return;
+
+  workspaceAbort?.abort();
+  const controller = new AbortController();
+  workspaceAbort = controller;
+
   const reqSeq = ++workspaceReqSeq;
-  activeSenderId.value = senderId;
+  const isSwitching =
+    workspace.value?.sender_id !== sid || workspace.value?.group_id !== activeGroupId.value;
+  activeSenderId.value = sid;
+  workspaceError.value = "";
   workspaceLoading.value = true;
+  if (isSwitching) {
+    evidenceOpen.value = false;
+  }
+
   try {
     const qs = new URLSearchParams({
       group_id: activeGroupId.value,
-      sender_id: senderId,
+      sender_id: sid,
     });
-    const data = await api(`/api/profiles/by-member?${qs.toString()}`);
+    const data = await api(`/api/profiles/by-member?${qs.toString()}`, {
+      signal: controller.signal,
+    });
     if (reqSeq !== workspaceReqSeq) return;
     workspace.value = data;
+    workspaceError.value = "";
     syncNoteForm(data.profile);
   } catch (err) {
-    if (reqSeq !== workspaceReqSeq) return;
-    showToast(`读取群友信息失败: ${err.message}`, "error");
+    if (err?.name === "AbortError" || reqSeq !== workspaceReqSeq) return;
+    workspaceError.value = err?.message || "加载群友档案失败";
+    showToast(`读取群友信息失败: ${workspaceError.value}`, "error");
   } finally {
-    if (reqSeq === workspaceReqSeq) workspaceLoading.value = false;
+    if (reqSeq === workspaceReqSeq) {
+      workspaceLoading.value = false;
+      if (workspaceAbort === controller) workspaceAbort = null;
+    }
   }
 }
 
@@ -233,11 +316,11 @@ async function saveUserAnnotations() {
     workspace.value = { ...workspace.value, profile: updated };
     invalidateMiniIndex();
     syncNoteForm(updated);
-    const hit = members.value.find((m) => m.sender_id === updated.sender_id);
-    if (hit) {
-      hit.user_note = updated.user_note;
-      hit.user_tags = updated.user_tags;
-    }
+    patchRawMember(updated.sender_id, {
+      user_note: updated.user_note,
+      user_tags: updated.user_tags,
+      profile_updated_at: updated.updated_at || Math.floor(Date.now() / 1000),
+    });
     showToast("已保存手动备注与自定义标签（增量更新永不覆盖）", "success");
   } catch (err) {
     showToast(`保存失败: ${err.message}`, "error");
@@ -254,8 +337,11 @@ async function togglePin() {
       pinned: !prof.pinned,
     });
     workspace.value = { ...workspace.value, profile: updated };
+    patchRawMember(updated.sender_id, {
+      pinned: Boolean(updated.pinned),
+      profile_updated_at: updated.updated_at || Math.floor(Date.now() / 1000),
+    });
     showToast(updated.pinned ? "已置顶该群友画像" : "已取消置顶", "success");
-    await loadRoster(updated.sender_id);
   } catch (err) {
     showToast(`操作失败: ${err.message}`, "error");
   }
@@ -284,7 +370,7 @@ async function removeCurrentProfile() {
     invalidateMiniIndex();
     comparison.value = comparison.value.filter(id => id !== prof.id);
     showToast("已删除该群友画像", "success");
-    await loadRoster(prof.sender_id);
+    await loadRoster(prof.sender_id, { forceRefreshActive: true });
   } catch (err) {
     showToast(`删除失败: ${err.message}`, "error");
   }
@@ -311,17 +397,17 @@ function startPolling(taskId) {
         showToast(t.message || "群友画像已生成并归档", "success");
         activeTask.value = null;
         clearChecks();
-        await loadRoster(activeSenderId.value || null);
+        await loadRoster(activeSenderId.value || null, { forceRefreshActive: true });
       } else if (t.status === "cancelled") {
         stopPolling();
         showToast(t.message || "已停止画像生成，已完成成员的结果已保留", "info");
         activeTask.value = null;
-        await loadRoster(activeSenderId.value || null);
+        await loadRoster(activeSenderId.value || null, { forceRefreshActive: true });
       } else if (t.status === "failed") {
         stopPolling();
         showToast(`群友画像生成失败: ${t.error || t.message}`, "error");
         activeTask.value = null;
-        await loadRoster(activeSenderId.value || null);
+        await loadRoster(activeSenderId.value || null, { forceRefreshActive: true });
       }
     } catch (_) {
       stopPolling();
@@ -372,31 +458,47 @@ async function applyPendingOpen() {
   store.pendingOpenProfile = null;
   mode.value = pending.crossGroup ? "cross" : "member";
   crossSenderId.value = pending.crossGroup ? pending.senderId : "";
-  if (pending.groupId && pending.groupId !== activeGroupId.value) {
+  const groupChanged = Boolean(pending.groupId && pending.groupId !== activeGroupId.value);
+  if (groupChanged) {
+    suppressNextGroupWatch = true;
+    clearChecks();
+    comparison.value = [];
+    rawMembers.value = [];
+    workspaceAbort?.abort();
+    workspaceAbort = null;
+    workspaceReqSeq++;
+    activeSenderId.value = "";
+    workspace.value = null;
+    workspaceError.value = "";
     activeGroupId.value = pending.groupId;
   }
   filterMode.value = "all";
   keyword.value = "";
   await nextTick();
-  await loadRoster(pending.senderId || null);
+  if (groupChanged || !rawMembers.value.length) {
+    await loadRoster(pending.senderId || null, { forceRefreshActive: true });
+  } else if (pending.senderId) {
+    await openMember(pending.senderId);
+  }
   await checkRunningTask();
 }
 
 watch(activeGroupId, async () => {
+  if (suppressNextGroupWatch) {
+    suppressNextGroupWatch = false;
+    return;
+  }
   clearChecks();
   comparison.value = [];
+  rawMembers.value = [];
+  workspaceAbort?.abort();
+  workspaceAbort = null;
   workspaceReqSeq++;
   activeSenderId.value = "";
   workspace.value = null;
+  workspaceError.value = "";
   await loadRoster();
   await checkRunningTask();
-});
-
-watch([filterMode, sortBy, minEffectiveMsgs, minChars], () => loadRoster(activeSenderId.value || null));
-
-watch(keyword, () => {
-  clearTimeout(kwTimer);
-  kwTimer = setTimeout(() => loadRoster(activeSenderId.value || null), 220);
 });
 
 watch(
@@ -422,19 +524,32 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   stopPolling();
-  clearTimeout(kwTimer);
+  rosterAbort?.abort();
+  workspaceAbort?.abort();
 });
 
 defineExpose({
   activeGroupId,
   activeSenderId,
+  rawMembers,
+  members,
+  summary,
+  filterMode,
+  sortBy,
+  keyword,
+  minEffectiveMsgs,
+  minChars,
   workspace,
+  workspaceLoading,
+  workspaceError,
+  workspaceMatchesActive,
   noteDraft,
   userTagsDraft,
   saveUserAnnotations,
   togglePin,
   openPreflight,
   loadRoster,
+  openMember,
 });
 </script>
 
@@ -563,8 +678,44 @@ defineExpose({
           <p class="muted small">支持单人分析、勾选批量分析、一键分析本群活跃 Top N，以及无视门槛强制分析任意成员。</p>
         </div>
 
-        <div v-else-if="workspaceLoading && !workspace" class="card empty-state" style="padding: 48px 20px">
-          正在加载群友数据...
+        <div v-else-if="!workspaceMatchesActive && workspaceError" class="card prof-switch-state">
+          <div class="prof-header-left">
+            <ChatAvatar
+              class="prof-hero-avatar"
+              :identifier="activeSenderId"
+              :name="activeMemberMeta?.display_name || activeSenderId"
+            />
+            <div style="min-width: 0">
+              <div class="kb-line">
+                <h2 class="prof-hero-name">{{ activeMemberMeta?.display_name || activeSenderId }}</h2>
+                <span class="pill pill-muted pill-compact">{{ activeSenderId }}</span>
+              </div>
+              <p class="small prof-switch-error">读取档案失败：{{ workspaceError }}</p>
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" @click="openMember(activeSenderId)">
+            🔄 重试加载
+          </button>
+        </div>
+
+        <div v-else-if="!workspaceMatchesActive" class="card prof-switch-state" role="status" aria-live="polite">
+          <div class="prof-header-left">
+            <ChatAvatar
+              class="prof-hero-avatar"
+              :identifier="activeSenderId"
+              :name="activeMemberMeta?.display_name || activeSenderId"
+            />
+            <div style="min-width: 0">
+              <div class="kb-line">
+                <h2 class="prof-hero-name">{{ activeMemberMeta?.display_name || activeSenderId }}</h2>
+                <span class="pill pill-muted pill-compact">{{ activeSenderId }}</span>
+                <span class="pill pill-info pill-compact">切换中...</span>
+              </div>
+              <div class="small muted" style="margin-top: 4px">
+                正在加载「{{ activeMemberMeta?.display_name || activeSenderId }}」的行为统计与群友档案...
+              </div>
+            </div>
+          </div>
         </div>
 
         <template v-else-if="workspace">

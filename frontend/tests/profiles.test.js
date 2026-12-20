@@ -278,3 +278,175 @@ test("二期 · 四模式、来源检索、专用模型与跨群跳转", async (
   assert.equal(store.pendingOpenProfile.crossGroup, true);
   assert.equal(store.activeTab, "profiles");
 });
+
+test("群友画像优化：368人本地筛选排序0网络请求、快速切换防竞态覆盖与侧栏增量渲染", async (t) => {
+  const get = await load(t);
+  const { computeMemberRosterView } = await get("core/profiles.js");
+
+  // 1) 构造 368 人数据集：226 达标、10 已建档、其中 1 人有新发言与历史曾用名
+  const sample368 = Array.from({ length: 368 }, (_, i) => ({
+    sender_id: String(100000000 + i),
+    display_name: i === 0 ? "精分酱拜托了" : i === 1 ? "旧串子" : `群友_${i}`,
+    aliases: i === 1 ? ["旧串子", "老马甲"] : [i === 0 ? "精分酱拜托了" : `群友_${i}`],
+    live_raw_available: true,
+    effective_msgs: i < 226 ? 25 + (368 - i) : 5,
+    total_chars: i < 226 ? 800 : 80,
+    has_profile: i < 10,
+    profile_id: i < 10 ? i + 1 : null,
+    profile_version: i < 10 ? 1 : 0,
+    one_liner: i === 1 ? "高频复盘达人" : "",
+    tags: i === 1 ? ["资深"] : [],
+    user_tags: [],
+    user_note: "",
+    pinned: false,
+    profile_updated_at: i < 10 ? 1000 + i : 0,
+    last_msg_ts: 2000 + i,
+    new_effective_since_profile: i === 0 ? 7 : 0,
+  }));
+
+  const allView = computeMemberRosterView(sample368, { filterMode: "all", sortBy: "effective" });
+  assert.equal(allView.summary.total_members, 368);
+  assert.equal(allView.summary.qualified_members, 226);
+  assert.equal(allView.summary.profiled_members, 10);
+  assert.equal(allView.items.length, 368);
+
+  const profiledView = computeMemberRosterView(sample368, { filterMode: "profiled" });
+  assert.equal(profiledView.items.length, 10);
+
+  const readyUnprofiled = computeMemberRosterView(sample368, { filterMode: "qualified_unprofiled" });
+  assert.equal(readyUnprofiled.items.length, 216);
+
+  const hasNew = computeMemberRosterView(sample368, { filterMode: "has_new" });
+  assert.deepEqual(hasNew.items.map((x) => x.sender_id), ["100000000"]);
+
+  const byAlias = computeMemberRosterView(sample368, { keyword: "老马甲" });
+  assert.deepEqual(byAlias.items.map((x) => x.display_name), ["旧串子"]);
+
+  // 2) 验证侧栏初次仅渲染 40 条并展示「加载更多」按钮，避免 368 个头像并发打满连接池
+  const { default: SidebarSfc } = await get("components/profiles/ProfileMemberSidebar.vue");
+  const sidebarHtml = await renderToString(
+    createSSRApp(SidebarSfc, {
+      loading: false,
+      items: allView.items,
+      summary: allView.summary,
+      activeSenderId: "100000000",
+      selectedIds: new Set(),
+      filterMode: "all",
+      sortBy: "effective",
+      keyword: "",
+    })
+  );
+  const renderedCards = (sidebarHtml.match(/data-sender-id="/g) || []).length;
+  assert.equal(renderedCards, 40);
+  assert.match(sidebarHtml, /加载更多（还有 328 人 \/ 共 368 人）/);
+
+  // 3) 验证 ProfilesView 本地切 Tab/搜索不重拉 /members，且快速切成员 Abort 前序慢请求、后点必覆盖先点
+  let rosterFetches = 0;
+  const abortedSenders = [];
+  const resolvers = new Map();
+
+  t.mock.method(globalThis, "fetch", (url, options = {}) => {
+    const u = String(url);
+    if (u.includes("/api/profiles/groups/") && u.includes("/members")) {
+      rosterFetches += 1;
+      return Promise.resolve(
+        Response.json({
+          group_id: "80001",
+          group_name: "测试群",
+          summary: allView.summary,
+          items: sample368.slice(0, 5),
+        })
+      );
+    }
+    if (u.startsWith("/api/profiles/by-member")) {
+      const sid = new URL("http://local" + u).searchParams.get("sender_id");
+      const signal = options.signal;
+      return new Promise((resolve, reject) => {
+        if (signal) {
+          signal.addEventListener("abort", () => {
+            abortedSenders.push(sid);
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        }
+        resolvers.set(sid, () =>
+          resolve(
+            Response.json({
+              group_id: "80001",
+              group_name: "测试群",
+              sender_id: sid,
+              display_name: sid === "100000000" ? "精分酱拜托了" : "旧串子",
+              stats: { sender_id: sid, total_msgs: 25, effective_msgs: 25, hourly_distribution: Array(24).fill(0) },
+              profile: null,
+            })
+          )
+        );
+      });
+    }
+    return Promise.resolve(Response.json({}));
+  });
+
+  const scriptServer = await createServer({
+    root,
+    configFile: false,
+    resolve: { alias: { "@": fileURLToPath(new URL("../src", import.meta.url)) } },
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    plugins: [
+      {
+        name: "sfc-script-only-profiles-switch",
+        transform(source, id) {
+          if (id.endsWith(".vue")) {
+            return compileScript(parse(source).descriptor, { id }).content;
+          }
+        },
+      },
+    ],
+  });
+  const scope = effectScope();
+  t.after(async () => {
+    scope.stop();
+    await scriptServer.close();
+  });
+
+  const { default: ProfilesViewComp } = await scriptServer.ssrLoadModule("/src/views/ProfilesView.vue");
+  const vm = scope.run(() => ProfilesViewComp.setup({}, { expose() {} }));
+  vm.activeGroupId.value = "80001";
+
+  // watch(activeGroupId) 自动触发单次 loadRoster，解析首个成员
+  await new Promise((r) => setTimeout(r, 20));
+  resolvers.get("100000000")?.();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(rosterFetches, 1);
+  assert.equal(vm.workspace.value.sender_id, "100000000");
+  assert.equal(vm.workspaceMatchesActive.value, true);
+
+  // 切换 Tab、排序、搜索词、门槛 -> 均不触发新的 /members 请求
+  vm.filterMode.value = "profiled";
+  vm.filterMode.value = "all";
+  vm.sortBy.value = "recent";
+  vm.keyword.value = "旧串子";
+  vm.minEffectiveMsgs.value = 30;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(rosterFetches, 1);
+  assert.equal(vm.members.value.length, 1);
+  assert.equal(vm.members.value[0].display_name, "旧串子");
+
+  // 快速连续点击：先点 100000002（慢请求），再立刻点 100000001（旧串子）
+  const slowP = vm.openMember("100000002");
+  assert.equal(vm.activeSenderId.value, "100000002");
+  assert.equal(vm.workspaceMatchesActive.value, false); // 切换中不再错误展示旧成员
+
+  const fastP = vm.openMember("100000001");
+  assert.equal(vm.activeSenderId.value, "100000001");
+  assert.ok(abortedSenders.includes("100000002")); // 前序请求已被 AbortController 取消
+
+  resolvers.get("100000001")?.();
+  await Promise.allSettled([slowP, fastP]);
+  assert.equal(vm.workspace.value.sender_id, "100000001");
+  assert.equal(vm.workspace.value.display_name, "旧串子");
+  assert.equal(vm.workspaceMatchesActive.value, true);
+  assert.equal(vm.workspaceLoading.value, false);
+});

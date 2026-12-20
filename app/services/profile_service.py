@@ -4,12 +4,14 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
+import threading
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.archive import delete_archive_file, write_profile_markdown
-from app.cleaner import SHORT_CHATTER_RE, clean_messages, is_pure_noise, split_into_chunks
+from app.cleaner import NOISE_EXACT, ONLY_STICKERS_RE, SHORT_CHATTER_RE, clean_messages, is_pure_noise, split_into_chunks
 from app.config import ConfigManager, WhitelistGroup
 from app.database import Database
 from app.llm import LLMClient
@@ -44,6 +46,28 @@ def _canonical_sender(msg: Dict[str, Any]) -> Tuple[str, str]:
     sid = str(msg.get("sender_id") or "").strip()
     sname = str(msg.get("sender_name") or "群友").strip() or "群友"
     return (sid or sname), sname
+
+
+def _is_effective_raw(
+    content_raw: Any,
+    msg_type: Any,
+    reply_preview: Any,
+    extracted_links: Any,
+) -> Tuple[bool, int]:
+    """与 _is_effective_msg 完全等价的无 dict 分配快速判定，返回 (是否有效, 清洗后字数)。"""
+    content = content_raw.strip() if isinstance(content_raw, str) else str(content_raw or "").strip()
+    if not content:
+        return False, 0
+    has_bracket = "[" in content
+    if has_bracket and msg_type in ("sticker", "face") and ONLY_STICKERS_RE.match(content):
+        return False, 0
+    if len(content) <= 6 and content in NOISE_EXACT and not reply_preview and not extracted_links:
+        return False, 0
+    if has_bracket and not reply_preview and ONLY_STICKERS_RE.match(content):
+        return False, 0
+    if SHORT_CHATTER_RE.fullmatch(content):
+        return False, 0
+    return True, len(content)
 
 
 def _is_effective_msg(msg: Dict[str, Any]) -> bool:
@@ -335,6 +359,11 @@ class ProfileService:
         self.llm_client = llm_client
         self.task_manager = task_manager
         self.paths = paths
+        self._agg_cache_lock = threading.Lock()
+        self._group_agg_cache: Dict[
+            Tuple[str, Tuple[str, ...]],
+            Tuple[Tuple[int, int, int, int], Dict[str, Dict[str, Any]]],
+        ] = {}
 
     def _require_group(self, group_id: str) -> WhitelistGroup:
         group = self.cfg_mgr.config.get_group(group_id)
@@ -351,12 +380,30 @@ class ProfileService:
         after_id: int = 0,
     ) -> List[Dict[str, Any]]:
         """精确拉取目标成员的发言（支持复合水位线 (timestamp, id) > (after_ts, after_id)）。"""
-        identity_sql, identity_params = MessageRepository._sender_filter_clause([sender_id])
+        sid_clean = str(sender_id or "").strip()
+        has_wm = after_ts > 0 or after_id > 0
+        wm_sql = " AND (timestamp > ? OR (timestamp = ? AND id > ?))" if has_wm else ""
+        wm_params: List[Any] = [int(after_ts), int(after_ts), int(after_id)] if has_wm else []
+
+        # 纯数字 QQ 号走 UNION ALL 拆分，使两个分支均命中 idx_messages_sender(group_id, sender_id, timestamp, id)
+        if sid_clean.isdigit():
+            sql = (
+                f"SELECT * FROM messages WHERE group_id = ? AND sender_id = ?{wm_sql} "
+                f"UNION ALL "
+                f"SELECT * FROM messages WHERE group_id = ? AND sender_id = '' AND sender_name = ?{wm_sql} "
+                f"ORDER BY timestamp ASC, id ASC"
+            )
+            params: List[Any] = [group.group_id, sid_clean, *wm_params, group.group_id, sid_clean, *wm_params]
+            with self.db.conn_mgr.read() as conn:
+                rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+        identity_sql, identity_params = MessageRepository._sender_filter_clause([sid_clean])
         clauses = ["group_id = ?", identity_sql]
-        params: List[Any] = [group.group_id, *identity_params]
-        if after_ts > 0 or after_id > 0:
+        params = [group.group_id, *identity_params]
+        if has_wm:
             clauses.append("(timestamp > ? OR (timestamp = ? AND id > ?))")
-            params.extend([int(after_ts), int(after_ts), int(after_id)])
+            params.extend(wm_params)
         where = " AND ".join(clauses)
         with self.db.conn_mgr.read() as conn:
             rows = conn.execute(
@@ -364,6 +411,119 @@ class ProfileService:
                 params,
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def _get_group_message_agg(self, group: WhitelistGroup) -> Dict[str, Dict[str, Any]]:
+        """获取群内非屏蔽消息的按成员单趟聚合结果，并按消息表覆盖索引指纹做内存缓存。"""
+        blocked_key = tuple(str(x).strip() for x in (group.blocked_senders or []) if str(x).strip())
+        cache_key = (group.group_id, blocked_key)
+
+        with self.db.conn_mgr.read() as conn:
+            fp_row = conn.execute(
+                "SELECT COUNT(*), COALESCE(MIN(id), 0), COALESCE(MAX(id), 0), COALESCE(MAX(timestamp), 0) "
+                "FROM messages WHERE group_id = ?",
+                (group.group_id,),
+            ).fetchone()
+            fingerprint = (int(fp_row[0]), int(fp_row[1]), int(fp_row[2]), int(fp_row[3]))
+
+            with self._agg_cache_lock:
+                cached = self._group_agg_cache.get(cache_key)
+                if cached is not None and cached[0] == fingerprint:
+                    return cached[1]
+
+            if fingerprint[0] == 0:
+                agg: Dict[str, Dict[str, Any]] = {}
+            else:
+                blocked_sql, blocked_params = MessageRepository._sender_filter_clause(group.blocked_senders)
+                where = "group_id = ?" + (f" AND NOT {blocked_sql}" if blocked_sql else "")
+                cur = conn.execute(
+                    f"""
+                    SELECT id, sender_id, sender_name, content, msg_type, reply_preview, extracted_links, timestamp
+                    FROM messages
+                    WHERE {where}
+                    """,
+                    [group.group_id, *blocked_params],
+                )
+                agg = {}
+                while True:
+                    batch = cur.fetchmany(4096)
+                    if not batch:
+                        break
+                    for r in batch:
+                        mid = int(r[0] or 0)
+                        sid_raw = (r[1] or "").strip() if isinstance(r[1], str) else str(r[1] or "").strip()
+                        sname_raw = (r[2] or "").strip() if isinstance(r[2], str) else str(r[2] or "").strip()
+                        sname = sname_raw or "群友"
+                        sid = sid_raw or sname
+                        ts = int(r[7] or 0)
+                        eff, ch_len = _is_effective_raw(r[3], r[4], r[5], r[6])
+
+                        entry = agg.get(sid)
+                        if entry is None:
+                            agg[sid] = {
+                                "sender_id": sid,
+                                "display_name": sname,
+                                "alias_names": {sname},
+                                "total_msgs": 1,
+                                "effective_msgs": 1 if eff else 0,
+                                "total_chars": ch_len,
+                                "first_msg_ts": ts,
+                                "last_msg_ts": ts,
+                                "last_msg_id": mid,
+                            }
+                            continue
+
+                        entry["alias_names"].add(sname)
+                        last_ts = entry["last_msg_ts"]
+                        if ts > last_ts or (ts == last_ts and mid >= entry["last_msg_id"]):
+                            entry["display_name"] = sname
+                            entry["last_msg_ts"] = ts
+                            entry["last_msg_id"] = mid
+                        if ts > 0 and (entry["first_msg_ts"] == 0 or ts < entry["first_msg_ts"]):
+                            entry["first_msg_ts"] = ts
+                        entry["total_msgs"] += 1
+                        if eff:
+                            entry["effective_msgs"] += 1
+                            entry["total_chars"] += ch_len
+
+                for entry in agg.values():
+                    entry["alias_names"] = frozenset(entry["alias_names"])
+
+        with self._agg_cache_lock:
+            if len(self._group_agg_cache) >= 32 and cache_key not in self._group_agg_cache:
+                self._group_agg_cache.pop(next(iter(self._group_agg_cache)))
+            self._group_agg_cache[cache_key] = (fingerprint, agg)
+        return agg
+
+    @staticmethod
+    def _count_member_new_since(
+        conn: Any,
+        group_id: str,
+        sid: str,
+        wm_ts: int,
+        wm_id: int,
+    ) -> Tuple[int, int]:
+        """利用 idx_messages_sender 索引只扫描水位线之后的增量消息，统计新增总数与有效数。"""
+        rows = conn.execute(
+            """
+            SELECT content, msg_type, reply_preview, extracted_links
+            FROM messages
+            WHERE group_id = ? AND sender_id = ?
+              AND (timestamp > ? OR (timestamp = ? AND id > ?))
+            UNION ALL
+            SELECT content, msg_type, reply_preview, extracted_links
+            FROM messages
+            WHERE group_id = ? AND sender_id = '' AND sender_name = ?
+              AND (timestamp > ? OR (timestamp = ? AND id > ?))
+            """,
+            (group_id, sid, wm_ts, wm_ts, wm_id, group_id, sid, wm_ts, wm_ts, wm_id),
+        ).fetchall()
+        new_total = len(rows)
+        new_eff = 0
+        for r in rows:
+            eff, _ = _is_effective_raw(r[0], r[1], r[2], r[3])
+            if eff:
+                new_eff += 1
+        return new_total, new_eff
 
     # ---------- 0 Token 群成员列表与门槛状态 ----------
 
@@ -382,82 +542,42 @@ class ProfileService:
         min_ch = max(1, int(min_chars))
         featured_set = set(group.featured_senders or [])
 
-        # 已建档画像映射
+        # 已建档画像轻量摘要映射（跳过 biography_md / card_json 等大字段）
         profiles_by_sid: Dict[str, Dict[str, Any]] = {
-            p["sender_id"]: p for p in self.db.profiles.list_by_group(group.group_id)
+            p["sender_id"]: p for p in self.db.profiles.list_summary_by_group(group.group_id)
         }
 
-        # 读取本群全部非屏蔽原始消息做单趟轻量聚合（0 Token）
-        blocked_sql, blocked_params = MessageRepository._sender_filter_clause(group.blocked_senders)
-        where = "group_id = ?" + (f" AND NOT {blocked_sql}" if blocked_sql else "")
-        with self.db.conn_mgr.read() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT id, sender_id, sender_name, content, msg_type, reply_preview, extracted_links, timestamp
-                FROM messages
-                WHERE {where}
-                ORDER BY timestamp ASC, id ASC
-                """,
-                [group.group_id, *blocked_params],
-            ).fetchall()
+        # 读取本群非屏蔽消息的缓存聚合结果（0 Token）
+        agg = self._get_group_message_agg(group)
 
-        agg: Dict[str, Dict[str, Any]] = {}
-        for r in rows:
-            m = dict(r)
-            sid, sname = _canonical_sender(m)
-            ts = int(m["timestamp"] or 0)
-            mid = int(m["id"] or 0)
-            content = str(m.get("content") or "").strip()
-            eff = _is_effective_msg(m)
-            ch_len = len(content) if eff else 0
+        # 仅为「已建档且最新消息超过水位线」的成员用索引精确统计新增发言数
+        dirty_profiled: List[Tuple[str, int, int]] = []
+        for sid, prof in profiles_by_sid.items():
+            live = agg.get(sid)
+            if not live:
+                continue
+            wm_ts = int(prof.get("last_analyzed_msg_ts") or 0)
+            wm_id = int(prof.get("last_analyzed_msg_id") or 0)
+            if live["last_msg_ts"] > wm_ts or (live["last_msg_ts"] == wm_ts and live["last_msg_id"] > wm_id):
+                dirty_profiled.append((sid, wm_ts, wm_id))
 
-            entry = agg.get(sid)
-            if entry is None:
-                entry = {
-                    "sender_id": sid,
-                    "display_name": sname,
-                    "alias_names": set(),
-                    "total_msgs": 0,
-                    "effective_msgs": 0,
-                    "total_chars": 0,
-                    "first_msg_ts": ts,
-                    "last_msg_ts": ts,
-                    "new_msgs_since_profile": 0,
-                    "new_effective_since_profile": 0,
-                }
-                agg[sid] = entry
-            entry["alias_names"].add(sname)
-            if ts >= entry["last_msg_ts"]:
-                entry["display_name"] = sname
-                entry["last_msg_ts"] = ts
-            if ts > 0 and (entry["first_msg_ts"] == 0 or ts < entry["first_msg_ts"]):
-                entry["first_msg_ts"] = ts
-            entry["total_msgs"] += 1
-            if eff:
-                entry["effective_msgs"] += 1
-                entry["total_chars"] += ch_len
-
-            prof = profiles_by_sid.get(sid)
-            if prof:
-                wm_ts = int(prof.get("last_analyzed_msg_ts") or 0)
-                wm_id = int(prof.get("last_analyzed_msg_id") or 0)
-                if ts > wm_ts or (ts == wm_ts and mid > wm_id):
-                    entry["new_msgs_since_profile"] += 1
-                    if eff:
-                        entry["new_effective_since_profile"] += 1
+        new_counts_by_sid: Dict[str, Tuple[int, int]] = {}
+        if dirty_profiled:
+            with self.db.conn_mgr.read() as conn:
+                for sid, wm_ts, wm_id in dirty_profiled:
+                    new_counts_by_sid[sid] = self._count_member_new_since(conn, group.group_id, sid, wm_ts, wm_id)
 
         # 合并「原始消息已过期清理但仍有画像」的成员
         all_sids = set(agg.keys()) | set(profiles_by_sid.keys())
         kw = (keyword or "").strip().lower()
         items: List[Dict[str, Any]] = []
+        visible_total = 0
         qualified_total = 0
         profiled_total = 0
 
         for sid in all_sids:
             live = agg.get(sid)
             prof = profiles_by_sid.get(sid)
-            if prof:
-                profiled_total += 1
             bstats = (prof.get("behavior_stats") or {}) if prof else {}
             display_name = (
                 live["display_name"]
@@ -467,6 +587,10 @@ class ProfileService:
             if _is_sender_blocked(group, sid, display_name):
                 continue
 
+            visible_total += 1
+            if prof:
+                profiled_total += 1
+
             total_msgs = live["total_msgs"] if live else int(bstats.get("total_msgs") or 0)
             eff_msgs = live["effective_msgs"] if live else int(bstats.get("effective_msgs") or (prof.get("analyzed_msg_count") if prof else 0))
             total_chars = live["total_chars"] if live else int(bstats.get("total_chars") or (prof.get("analyzed_char_count") if prof else 0))
@@ -475,16 +599,16 @@ class ProfileService:
             if qualified:
                 qualified_total += 1
 
-            aliases_count = (
-                len(live["alias_names"] | {a.get("name") for a in (prof.get("aliases") or []) if a.get("name")})
-                if live and prof
-                else (len(live["alias_names"]) if live else len(prof.get("aliases") or []))
-            )
+            prof_alias_names = {a.get("name") for a in (prof.get("aliases") or []) if a.get("name")} if prof else set()
+            live_alias_names = set(live["alias_names"]) if live else set()
+            merged_alias_names = sorted(live_alias_names | prof_alias_names)
+            new_msgs, new_eff = new_counts_by_sid.get(sid, (0, 0))
 
             item = {
                 "sender_id": sid,
                 "display_name": display_name,
-                "aliases_count": aliases_count,
+                "aliases": merged_alias_names,
+                "aliases_count": len(merged_alias_names),
                 "live_raw_available": bool(live),
                 "total_msgs": total_msgs,
                 "effective_msgs": eff_msgs,
@@ -503,8 +627,8 @@ class ProfileService:
                 "user_note": (prof.get("user_note") or "") if prof else "",
                 "pinned": bool(prof.get("pinned")) if prof else False,
                 "profile_updated_at": int(prof.get("updated_at") or 0) if prof else 0,
-                "new_msgs_since_profile": live["new_msgs_since_profile"] if live else 0,
-                "new_effective_since_profile": live["new_effective_since_profile"] if live else 0,
+                "new_msgs_since_profile": new_msgs,
+                "new_effective_since_profile": new_eff,
             }
 
             if kw:
@@ -516,7 +640,7 @@ class ProfileService:
                         " ".join(item["tags"]),
                         " ".join(item["user_tags"]),
                         item["user_note"],
-                        " ".join(a.get("name", "") for a in (prof.get("aliases") or [])) if prof else "",
+                        " ".join(merged_alias_names),
                     ]
                 ).lower()
                 if kw not in haystack:
@@ -545,7 +669,7 @@ class ProfileService:
             "group_name": group.name,
             "thresholds": {"min_effective_msgs": min_eff, "min_chars": min_ch},
             "summary": {
-                "total_members": len(all_sids),
+                "total_members": visible_total,
                 "qualified_members": qualified_total,
                 "profiled_members": profiled_total,
             },
@@ -624,10 +748,15 @@ class ProfileService:
                 hourly[dt.hour] += 1
                 active_day_set.add(dt.strftime("%Y-%m-%d"))
 
-            eff = _is_effective_msg(m)
+            eff, ch_len = _is_effective_raw(
+                m.get("content"),
+                m.get("msg_type"),
+                m.get("reply_preview"),
+                m.get("extracted_links"),
+            )
             if eff:
                 effective_msgs += 1
-                total_chars += len(str(m.get("content") or "").strip())
+                total_chars += ch_len
 
             if prof and (ts > wm_ts or (ts == wm_ts and mid_row > wm_id)):
                 new_msgs += 1
@@ -685,20 +814,45 @@ class ProfileService:
                         p_sid, p_name = _canonical_sender(dict(pr))
                         _touch_peer(p_sid, p_name, out_inc=rt_counts.get(str(pr["message_id"]), 1))
 
-            # 2) 谁回复了本人
+            # 2) 谁回复了本人（显式命中 idx_messages_group_reply，避免 SQLite 无 ANALYZE 统计时退化为按群全扫）
             if own_msg_ids:
+                use_reply_idx = True
                 for i in range(0, len(own_msg_ids), 200):
                     batch = own_msg_ids[i : i + 200]
                     placeholders = ",".join("?" for _ in batch)
-                    c_rows = conn.execute(
-                        f"""
-                        SELECT sender_id, sender_name, COUNT(*) AS cnt
-                        FROM messages
-                        WHERE group_id = ? AND reply_to_id IN ({placeholders}){not_blocked}
-                        GROUP BY sender_id, sender_name
-                        """,
-                        [group.group_id, *batch, *blocked_params],
-                    ).fetchall()
+                    params = [group.group_id, *batch, *blocked_params]
+                    if use_reply_idx:
+                        try:
+                            c_rows = conn.execute(
+                                f"""
+                                SELECT sender_id, sender_name, COUNT(*) AS cnt
+                                FROM messages INDEXED BY idx_messages_group_reply
+                                WHERE group_id = ? AND reply_to_id IN ({placeholders}){not_blocked}
+                                GROUP BY sender_id, sender_name
+                                """,
+                                params,
+                            ).fetchall()
+                        except sqlite3.OperationalError:
+                            use_reply_idx = False
+                            c_rows = conn.execute(
+                                f"""
+                                SELECT sender_id, sender_name, COUNT(*) AS cnt
+                                FROM messages
+                                WHERE group_id = ? AND reply_to_id IN ({placeholders}){not_blocked}
+                                GROUP BY sender_id, sender_name
+                                """,
+                                params,
+                            ).fetchall()
+                    else:
+                        c_rows = conn.execute(
+                            f"""
+                            SELECT sender_id, sender_name, COUNT(*) AS cnt
+                            FROM messages
+                            WHERE group_id = ? AND reply_to_id IN ({placeholders}){not_blocked}
+                            GROUP BY sender_id, sender_name
+                            """,
+                            params,
+                        ).fetchall()
                     for cr in c_rows:
                         c_sid, c_name = _canonical_sender(dict(cr))
                         _touch_peer(c_sid, c_name, in_inc=int(cr["cnt"] or 0))

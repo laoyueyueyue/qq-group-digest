@@ -136,3 +136,109 @@ export function parseCustomTagsInput(text) {
     .filter(Boolean);
   return [...new Set(parts)].slice(0, 24);
 }
+
+/**
+ * 前端本地即时筛选、门槛重算与排序（与后端 list_group_members_status 语义完全一致）。
+ * 切换「全部 / 已建档 / 达标待建 / 有新发言」、搜索与排序均 0 网络请求、0 延迟。
+ */
+export function computeMemberRosterView(
+  rawMembers,
+  {
+    minEffectiveMsgs = 20,
+    minChars = 300,
+    filterMode = "all",
+    sortBy = "effective",
+    keyword = "",
+  } = {}
+) {
+  const list = Array.isArray(rawMembers) ? rawMembers : [];
+  const minEff = Math.max(1, Number(minEffectiveMsgs) || 20);
+  const minCh = Math.max(1, Number(minChars) || 300);
+  const kw = String(keyword || "").trim().toLowerCase();
+
+  let qualifiedTotal = 0;
+  let profiledTotal = 0;
+  const items = [];
+
+  for (const raw of list) {
+    const liveAvail = Boolean(raw.live_raw_available);
+    const effMsgs = Number(raw.effective_msgs || 0);
+    const totalChars = Number(raw.total_chars || 0);
+    const qualified = liveAvail && (effMsgs >= minEff || totalChars >= minCh);
+    const hasProfile = Boolean(raw.has_profile);
+
+    if (qualified) qualifiedTotal += 1;
+    if (hasProfile) profiledTotal += 1;
+
+    const item = raw.qualified === qualified ? raw : { ...raw, qualified };
+
+    if (kw) {
+      const haystack = [
+        item.display_name || "",
+        item.sender_id || "",
+        item.one_liner || "",
+        ...(Array.isArray(item.tags) ? item.tags : []),
+        ...(Array.isArray(item.user_tags) ? item.user_tags : []),
+        item.user_note || "",
+        ...(Array.isArray(item.aliases) ? item.aliases : []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(kw)) continue;
+    }
+
+    if (filterMode === "profiled" && !hasProfile) continue;
+    if (filterMode === "qualified_unprofiled" && !(qualified && !hasProfile)) continue;
+    if (filterMode === "has_new" && !(hasProfile && Number(item.new_effective_since_profile || 0) > 0)) continue;
+
+    items.push(item);
+  }
+
+  const cmpName = (a, b) => {
+    const na = String(a.display_name || "");
+    const nb = String(b.display_name || "");
+    return na < nb ? -1 : na > nb ? 1 : 0;
+  };
+
+  items.sort((a, b) => {
+    const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+    if (pinDiff) return pinDiff;
+
+    if (sortBy === "new_msgs") {
+      return (
+        Number(b.new_effective_since_profile || 0) - Number(a.new_effective_since_profile || 0) ||
+        Number(b.effective_msgs || 0) - Number(a.effective_msgs || 0) ||
+        cmpName(a, b)
+      );
+    }
+    if (sortBy === "recent") {
+      return (
+        Number(b.last_msg_ts || 0) - Number(a.last_msg_ts || 0) ||
+        Number(b.effective_msgs || 0) - Number(a.effective_msgs || 0) ||
+        cmpName(a, b)
+      );
+    }
+    if (sortBy === "updated") {
+      return (
+        Number(b.profile_updated_at || 0) - Number(a.profile_updated_at || 0) ||
+        Number(b.effective_msgs || 0) - Number(a.effective_msgs || 0) ||
+        cmpName(a, b)
+      );
+    }
+    return (
+      (b.has_profile ? 1 : 0) - (a.has_profile ? 1 : 0) ||
+      Number(b.effective_msgs || 0) - Number(a.effective_msgs || 0) ||
+      Number(b.total_chars || 0) - Number(a.total_chars || 0) ||
+      cmpName(a, b)
+    );
+  });
+
+  return {
+    items,
+    summary: {
+      total_members: list.length,
+      qualified_members: qualifiedTotal,
+      profiled_members: profiledTotal,
+    },
+  };
+}

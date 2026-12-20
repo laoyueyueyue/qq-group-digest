@@ -525,3 +525,136 @@ def test_api_privacy_zip_monitor_and_maintenance_full_roundtrip(tmp_path: Path, 
             restored_db.close()
     finally:
         c.db.close()
+
+
+def test_roster_368_members_performance_cache_and_indexed_member_lookup(tmp_path: Path):
+    """验证 368 人规模下成员列表聚合性能、缓存自动失效、快速清洗等价性与纯数字 QQ 索引查询。"""
+    from app.services.profile_service import _is_effective_msg, _is_effective_raw
+
+    # 1) 快速清洗与原清洗语义完全一致
+    samples = [
+        {"content": "", "msg_type": "text", "reply_preview": None, "extracted_links": None},
+        {"content": "[表情]", "msg_type": "sticker", "reply_preview": None, "extracted_links": None},
+        {"content": "[动画表情]", "msg_type": "text", "reply_preview": None, "extracted_links": None},
+        {"content": "[图片]", "msg_type": "image", "reply_preview": "老王: 看图", "extracted_links": None},
+        {"content": "🐶[狗头]", "msg_type": "text", "reply_preview": None, "extracted_links": None},
+        {"content": "+1", "msg_type": "text", "reply_preview": None, "extracted_links": None},
+        {"content": "哈哈哈", "msg_type": "text", "reply_preview": None, "extracted_links": None},
+        {"content": "正常技术讨论内容[附注]", "msg_type": "text", "reply_preview": None, "extracted_links": None},
+    ]
+    for sample in samples:
+        expected = _is_effective_msg(sample)
+        actual, ch_len = _is_effective_raw(
+            sample["content"], sample["msg_type"], sample["reply_preview"], sample["extracted_links"]
+        )
+        assert actual is expected
+        assert ch_len == (len(sample["content"].strip()) if expected else 0)
+
+    c = AppContainer.from_root(tmp_path)
+    try:
+        gid = "88888"
+        c.config_manager.save(AppConfig(whitelist_groups=[WhitelistGroup(group_id=gid, name="368人大群")]))
+        now = int(time.time())
+        bulk = []
+        # 368 人：前 226 人各 25 条有效发言（达标），后 142 人各 3 条短发言（未达标）
+        for i in range(368):
+            sid = str(100000000 + i)
+            count = 25 if i < 226 else 3
+            for j in range(count):
+                sname = f"旧名_{i}" if (i == 0 and j == 0) else f"群友_{i}"
+                bulk.append(
+                    {
+                        "group_id": gid,
+                        "message_id": f"m_{i}_{j}",
+                        "sender_id": sid,
+                        "sender_name": sname,
+                        "content": f"成员{i}的第{j}条有效发言内容讨论架构与投资策略",
+                        "timestamp": now - 10000 + j * 10 + i,
+                    }
+                )
+        c.db.save_messages_bulk(bulk)
+
+        # 前 10 人已建档（第 0 人留 5 条未分析新发言）
+        for i in range(10):
+            sid = str(100000000 + i)
+            rows = c.profile_service._fetch_member_rows(c.config_manager.config.get_group(gid), sid)
+            wm_row = rows[-6] if i == 0 else rows[-1]
+            c.db.profiles.upsert_generated(
+                group_id=gid,
+                group_name="368人大群",
+                sender_id=sid,
+                display_name=f"群友_{i}",
+                aliases=[{"name": f"群友_{i}", "first_ts": rows[0]["timestamp"], "last_ts": wm_row["timestamp"], "count": len(rows)}],
+                one_liner=f"简介_{i}",
+                tags=["核心"],
+                card={},
+                biography_md="## 人物志\n测试",
+                evidences=[],
+                change_log=[],
+                behavior_stats={"total_msgs": len(rows), "effective_msgs": len(rows)},
+                last_analyzed_msg_ts=wm_row["timestamp"],
+                last_analyzed_msg_id=wm_row["id"],
+                analyzed_msg_count=len(rows) - (5 if i == 0 else 0),
+                analyzed_char_count=500,
+                first_msg_ts=rows[0]["timestamp"],
+                last_msg_ts=wm_row["timestamp"],
+                model="mock",
+                prompt_tokens=1,
+                completion_tokens=1,
+                total_tokens=2,
+            )
+
+        # 2) 冷加载 & 缓存命中耗时检查
+        t0 = time.perf_counter()
+        cold = c.profile_service.list_group_members_status(gid)
+        cold_ms = (time.perf_counter() - t0) * 1000
+        assert cold["summary"] == {"total_members": 368, "qualified_members": 226, "profiled_members": 10}
+        assert len(cold["items"]) == 368
+        first_item = next(x for x in cold["items"] if x["sender_id"] == "100000000")
+        assert first_item["new_effective_since_profile"] == 5
+        assert set(first_item["aliases"]) == {"旧名_0", "群友_0"}
+
+        t1 = time.perf_counter()
+        warm = c.profile_service.list_group_members_status(gid, filter_mode="has_new")
+        warm_ms = (time.perf_counter() - t1) * 1000
+        assert [x["sender_id"] for x in warm["items"]] == ["100000000"]
+        assert cold_ms < 2000
+        assert warm_ms < 200
+
+        # 3) 插入新消息后聚合缓存自动失效并反映最新计数
+        c.db.save_message(gid, "m_0_extra", "100000000", "群友_0_新名", "新增一条有效技术发言用于验证缓存刷新", now + 500)
+        refreshed = c.profile_service.list_group_members_status(gid)
+        updated_first = next(x for x in refreshed["items"] if x["sender_id"] == "100000000")
+        assert updated_first["display_name"] == "群友_0_新名"
+        assert updated_first["new_effective_since_profile"] == 6
+        assert "群友_0_新名" in updated_first["aliases"]
+
+        # 4) 验证纯数字 QQ 查询命中 idx_messages_sender 索引、反向回复查询命中 idx_messages_group_reply 索引
+        with c.db.conn_mgr.read() as conn:
+            plan = [
+                r[3]
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN "
+                    "SELECT * FROM messages WHERE group_id = ? AND sender_id = ? "
+                    "UNION ALL "
+                    "SELECT * FROM messages WHERE group_id = ? AND sender_id = '' AND sender_name = ? "
+                    "ORDER BY timestamp ASC, id ASC",
+                    (gid, "100000001", gid, "100000001"),
+                ).fetchall()
+            ]
+            reply_plan = [
+                r[3]
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN "
+                    "SELECT sender_id, sender_name, COUNT(*) AS cnt "
+                    "FROM messages INDEXED BY idx_messages_group_reply "
+                    "WHERE group_id = ? AND reply_to_id IN (?, ?) "
+                    "GROUP BY sender_id, sender_name",
+                    (gid, "m_0_0", "m_0_1"),
+                ).fetchall()
+            ]
+        assert any("idx_messages_sender" in line for line in plan)
+        assert not any("SCAN messages" in line for line in plan)
+        assert any("idx_messages_group_reply" in line for line in reply_plan)
+    finally:
+        c.db.close()

@@ -1,7 +1,10 @@
 <script setup>
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ChatAvatar from "@/components/ChatAvatar.vue";
 
-defineProps({
+const PAGE_SIZE = 40;
+
+const props = defineProps({
   loading: Boolean,
   items: { type: Array, default: () => [] },
   summary: { type: Object, default: () => ({ total_members: 0, qualified_members: 0, profiled_members: 0 }) },
@@ -28,6 +31,126 @@ const FILTER_TABS = [
   { key: "qualified_unprofiled", label: "达标待建" },
   { key: "has_new", label: "有新发言" },
 ];
+
+const listEl = ref(null);
+const visibleCount = ref(PAGE_SIZE);
+const avatarUnlocked = ref(new Set());
+const hasIntersectionObserver = typeof window !== "undefined" && "IntersectionObserver" in window;
+
+const visibleItems = computed(() => (props.items || []).slice(0, visibleCount.value));
+const remainingCount = computed(() => Math.max(0, (props.items || []).length - visibleItems.value.length));
+
+let observer = null;
+const observedEls = new Map();
+
+function shouldDeferAvatar(senderId) {
+  if (!hasIntersectionObserver) return false;
+  return !avatarUnlocked.value.has(senderId);
+}
+
+function setupObserver() {
+  if (!hasIntersectionObserver || !listEl.value) return;
+  observer?.disconnect();
+  observer = new IntersectionObserver(
+    (entries) => {
+      let changed = false;
+      const next = new Set(avatarUnlocked.value);
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const sid = entry.target?.dataset?.senderId;
+        if (sid && !next.has(sid)) {
+          next.add(sid);
+          changed = true;
+        }
+        observer?.unobserve(entry.target);
+      }
+      if (changed) avatarUnlocked.value = next;
+    },
+    {
+      root: listEl.value,
+      rootMargin: "120px 0px",
+      threshold: 0.01,
+    }
+  );
+  for (const [sid, el] of observedEls.entries()) {
+    if (el && !avatarUnlocked.value.has(sid)) {
+      observer.observe(el);
+    }
+  }
+}
+
+function bindRowEl(senderId, el) {
+  const prev = observedEls.get(senderId);
+  if (prev === el) return;
+  if (prev && prev !== el) {
+    observer?.unobserve(prev);
+  }
+  if (el) {
+    observedEls.set(senderId, el);
+    if (observer && !avatarUnlocked.value.has(senderId)) {
+      observer.observe(el);
+    }
+  } else {
+    observedEls.delete(senderId);
+  }
+}
+
+function loadMore() {
+  if (remainingCount.value <= 0) return;
+  visibleCount.value = Math.min((props.items || []).length, visibleCount.value + PAGE_SIZE);
+}
+
+function onListScroll(e) {
+  const el = e.target;
+  if (!el || remainingCount.value <= 0) return;
+  if (el.scrollHeight - el.scrollTop - el.clientHeight < 220) {
+    loadMore();
+  }
+}
+
+function ensureActiveVisible() {
+  if (!props.activeSenderId || !props.items?.length) return;
+  const idx = props.items.findIndex((m) => m.sender_id === props.activeSenderId);
+  if (idx >= visibleCount.value) {
+    visibleCount.value = Math.min(props.items.length, idx + 12);
+  }
+}
+
+watch(
+  () => [props.filterMode, props.sortBy, props.keyword],
+  () => {
+    visibleCount.value = PAGE_SIZE;
+    ensureActiveVisible();
+    if (listEl.value) listEl.value.scrollTop = 0;
+  }
+);
+
+watch(
+  () => props.activeSenderId,
+  () => ensureActiveVisible(),
+  { immediate: true }
+);
+
+watch(
+  () => [props.loading, props.items?.length || 0],
+  async ([isLoading, len]) => {
+    if (!isLoading && len > 0) {
+      ensureActiveVisible();
+      await nextTick();
+      setupObserver();
+    }
+  }
+);
+
+onMounted(() => {
+  setupObserver();
+});
+
+onBeforeUnmount(() => {
+  observer?.disconnect();
+  observer = null;
+  observedEls.clear();
+});
 </script>
 
 <template>
@@ -100,10 +223,12 @@ const FILTER_TABS = [
       <p class="muted small">当前筛选条件下暂无群友</p>
     </div>
 
-    <div v-else class="prof-member-list">
+    <div v-else ref="listEl" class="prof-member-list" @scroll.passive="onListScroll">
       <div
-        v-for="m in items"
+        v-for="m in visibleItems"
         :key="m.sender_id"
+        :ref="(el) => bindRowEl(m.sender_id, el)"
+        :data-sender-id="m.sender_id"
         class="prof-member-item"
         :class="{ active: m.sender_id === activeSenderId }"
         @click="emit('select', m.sender_id)"
@@ -117,7 +242,12 @@ const FILTER_TABS = [
           />
         </label>
 
-        <ChatAvatar class="prof-list-avatar" :identifier="m.sender_id" :name="m.display_name" />
+        <ChatAvatar
+          class="prof-list-avatar"
+          :identifier="m.sender_id"
+          :name="m.display_name"
+          :defer="shouldDeferAvatar(m.sender_id)"
+        />
 
         <div class="prof-member-info">
           <div class="prof-member-top">
@@ -142,6 +272,15 @@ const FILTER_TABS = [
           </div>
         </div>
       </div>
+
+      <button
+        v-if="remainingCount > 0"
+        type="button"
+        class="btn btn-ghost btn-sm prof-load-more-btn"
+        @click="loadMore"
+      >
+        加载更多（还有 {{ remainingCount }} 人 / 共 {{ items.length }} 人）
+      </button>
     </div>
   </aside>
 </template>
