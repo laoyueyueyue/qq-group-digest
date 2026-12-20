@@ -133,3 +133,139 @@ def interaction_graph(db, group, min_weight, max_nodes):
                       "total_msgs": members[sid][1], "weight": scores[sid],
                       "profile_id": p.get("id"), "has_profile": bool(p), "one_liner": p.get("one_liner", "")})
     return {"nodes": nodes, "edges": visible_edges, "group_id": gid}
+
+
+def interaction_replies(db, group, member_a: str, member_b: str, *, limit: int = 100, offset: int = 0, order: str = "asc"):
+    """按双向 reply_to_id 查询同群两位成员之间的互相引用回复原话（纯本地只读，0 Token）。"""
+    gid = group.group_id
+    if not group.enabled:
+        raise ValueError("群聊未启用")
+    a_id = str(member_a or "").strip()
+    b_id = str(member_b or "").strip()
+    if not a_id or not b_id or a_id == b_id:
+        raise ValueError("请选择两位不同的群成员")
+    if order not in ("asc", "desc"):
+        raise ValueError("排序方式仅支持 asc 或 desc")
+
+    blocked = set(group.blocked_senders)
+    if a_id in blocked or b_id in blocked:
+        raise ValueError("所选成员已被屏蔽，无法查看互动原话")
+
+    filters, filter_params = [], []
+    for alias in ("a", "b"):
+        sql, values = MessageRepository._sender_filter_clause(group.blocked_senders, alias)
+        if sql:
+            filters.append(f" AND NOT {sql}")
+            filter_params.extend(values)
+    blocked_sql = "".join(filters)
+    order_dir = "ASC" if order == "asc" else "DESC"
+
+    with db.conn_mgr.read() as conn:
+        # 解析两位成员的最新显示名，并校验非数字昵称是否命中屏蔽名单
+        name_rows = conn.execute(
+            """
+            SELECT coalesce(nullif(sender_id, ''), sender_name) AS sid, sender_name, max(timestamp)
+            FROM messages
+            WHERE group_id = ? AND coalesce(nullif(sender_id, ''), sender_name) IN (?, ?)
+            GROUP BY sid
+            """,
+            (gid, a_id, b_id),
+        ).fetchall()
+        names = {row[0]: row[1] for row in name_rows}
+        for sid in (a_id, b_id):
+            dname = names.get(sid, sid)
+            if dname and not dname.isdigit() and dname in blocked:
+                raise ValueError("所选成员已被屏蔽，无法查看互动原话")
+
+        where_sql = f"""
+            FROM messages a
+            JOIN messages b
+              ON a.group_id = b.group_id AND a.reply_to_id = b.message_id
+            WHERE a.group_id = ?
+              AND a.reply_to_id IS NOT NULL AND a.reply_to_id <> ''
+              AND (
+                (coalesce(nullif(a.sender_id, ''), a.sender_name) = ?
+                 AND coalesce(nullif(b.sender_id, ''), b.sender_name) = ?)
+                OR
+                (coalesce(nullif(a.sender_id, ''), a.sender_name) = ?
+                 AND coalesce(nullif(b.sender_id, ''), b.sender_name) = ?)
+              )
+              {blocked_sql}
+        """
+        base_params = [gid, a_id, b_id, b_id, a_id, *filter_params]
+
+        counts = conn.execute(
+            f"""
+            SELECT
+                count(*) AS total,
+                sum(CASE WHEN coalesce(nullif(a.sender_id, ''), a.sender_name) = ? THEN 1 ELSE 0 END) AS a_to_b,
+                sum(CASE WHEN coalesce(nullif(a.sender_id, ''), a.sender_name) = ? THEN 1 ELSE 0 END) AS b_to_a
+            {where_sql}
+            """,
+            [a_id, b_id, *base_params],
+        ).fetchone()
+        total = int(counts["total"] or 0)
+        a_to_b = int(counts["a_to_b"] or 0)
+        b_to_a = int(counts["b_to_a"] or 0)
+
+        rows = conn.execute(
+            f"""
+            SELECT
+                a.id,
+                a.message_id,
+                coalesce(nullif(a.sender_id, ''), a.sender_name) AS from_id,
+                a.sender_name AS from_name,
+                a.content,
+                a.msg_type,
+                a.timestamp,
+                a.reply_to_id,
+                a.reply_preview,
+                b.id AS target_row_id,
+                b.message_id AS target_message_id,
+                coalesce(nullif(b.sender_id, ''), b.sender_name) AS to_id,
+                b.sender_name AS to_name,
+                b.content AS target_content,
+                b.timestamp AS target_timestamp
+            {where_sql}
+            ORDER BY a.timestamp {order_dir}, a.id {order_dir}
+            LIMIT ? OFFSET ?
+            """,
+            [*base_params, int(limit), int(offset)],
+        ).fetchall()
+
+    items = []
+    for r in rows:
+        from_id = r["from_id"]
+        items.append({
+            "id": r["id"],
+            "message_id": r["message_id"],
+            "timestamp": r["timestamp"],
+            "from_id": from_id,
+            "from_name": r["from_name"] or names.get(from_id, from_id),
+            "to_id": r["to_id"],
+            "to_name": r["to_name"] or names.get(r["to_id"], r["to_id"]),
+            "direction": "a_to_b" if from_id == a_id else "b_to_a",
+            "content": r["content"],
+            "msg_type": r["msg_type"],
+            "reply_to_id": r["reply_to_id"],
+            "reply_preview": r["reply_preview"] or "",
+            "target_row_id": r["target_row_id"],
+            "target_message_id": r["target_message_id"],
+            "target_timestamp": r["target_timestamp"],
+            "target_content": r["target_content"],
+        })
+
+    return {
+        "group_id": gid,
+        "group_name": group.name,
+        "member_a": {"id": a_id, "sender_id": a_id, "display_name": names.get(a_id, a_id)},
+        "member_b": {"id": b_id, "sender_id": b_id, "display_name": names.get(b_id, b_id)},
+        "total": total,
+        "a_to_b": a_to_b,
+        "b_to_a": b_to_a,
+        "limit": int(limit),
+        "offset": int(offset),
+        "order": order,
+        "has_more": (int(offset) + len(items)) < total,
+        "items": items,
+    }

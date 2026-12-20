@@ -616,3 +616,155 @@ test("群友画像三块 UI 精修：侧栏浏览/批量模式、结构化 Infob
   assert.match(bioHtml, /人物速写与整体印象/);
   assert.match(bioHtml, /大字号/);
 });
+
+test("互动关系图谱 A+B 双模式：2D 弹性物理、3D 星空投影、标签避让与双人互回原话下钻", async (t) => {
+  const get = await load(t);
+  const {
+    createForceGraph2D,
+    createStarfieldGraph3D,
+    defaultCamera3D,
+    projectGraph3D,
+    computeFocusCamera3D,
+    panCamera3D,
+    hitTest3DNode,
+    hitTest3DEdge,
+    selectVisibleLabels,
+    edgeKey,
+  } = await get("core/profileGraph.js");
+
+  const sample = {
+    nodes: Array.from({ length: 24 }, (_, i) => ({
+      id: String(10001 + i),
+      sender_id: String(10001 + i),
+      display_name: `群友${i}`,
+      total_msgs: 120 - i * 3,
+      weight: 30 - i,
+      has_profile: i < 5,
+      profile_id: i < 5 ? i + 1 : null,
+      one_liner: i === 0 ? "核心话题发起人" : "",
+    })),
+    edges: [
+      { source: "10001", target: "10002", weight: 18, a_to_b: 10, b_to_a: 8 },
+      { source: "10001", target: "10003", weight: 11, a_to_b: 4, b_to_a: 7 },
+      { source: "10002", target: "10004", weight: 6, a_to_b: 3, b_to_a: 3 },
+      { source: "10003", target: "10005", weight: 4, a_to_b: 2, b_to_a: 2 },
+    ],
+  };
+
+  // 1) 2D 弹性力导向：预热后防重叠、拖拽拉扯牵动邻居、节点/连线命中检测、智能标签避让
+  const sim2d = createForceGraph2D(sample, 840, 560);
+  assert.equal(sim2d.nodes.length, 24);
+  assert.equal(sim2d.edges.length, 4);
+
+  const n0 = sim2d.byId.get("10001");
+  const n1 = sim2d.byId.get("10002");
+  assert.ok(Math.hypot(n0.x - n1.x, n0.y - n1.y) > n0.r + n1.r);
+  assert.equal(sim2d.hitTestNode(n0.x, n0.y)?.id, "10001");
+
+  const edge0 = sim2d.edges[0];
+  const ctrl0 = sim2d.getEdgeCurve(edge0);
+  const midX = 0.25 * edge0.a.x + 0.5 * ctrl0.cx + 0.25 * edge0.b.x;
+  const midY = 0.25 * edge0.a.y + 0.5 * ctrl0.cy + 0.25 * edge0.b.y;
+  assert.equal(sim2d.hitTestEdge(midX, midY, 12)?.key, edgeKey("10001", "10002"));
+
+  // 弹性拉扯节点 10001 后继续迭代，相连节点 10002 会向其偏移
+  const oldN1X = n1.x;
+  sim2d.pinNode("10001", n0.x + 260, n0.y);
+  sim2d.step(18);
+  assert.ok(n1.x > oldN1X, "拖拽 10001 应通过弹性连线拉动 10002");
+  sim2d.unpinNode("10001");
+
+  const fitted = sim2d.fitTransform(840, 560);
+  assert.ok(fitted.scale >= 0.45 && fitted.scale <= 1.35);
+
+  const kept = selectVisibleLabels([
+    { id: "a", x: 100, y: 100, width: 60, height: 20, priority: 100, force: true },
+    { id: "b", x: 110, y: 102, width: 60, height: 20, priority: 50, force: false },
+    { id: "c", x: 240, y: 100, width: 60, height: 20, priority: 40, force: false },
+  ]);
+  assert.deepEqual(kept.map((x) => x.id), ["a", "c"]);
+
+  // 2) 3D 星空关系网：真三维分布、深度排序投影、平移与聚焦相机、3D 节点/连线命中
+  const g3d = createStarfieldGraph3D(sample);
+  assert.equal(g3d.nodes.length, 24);
+  assert.ok(g3d.stars.length >= 100);
+  const zSpread = Math.max(...g3d.nodes.map((n) => n.z)) - Math.min(...g3d.nodes.map((n) => n.z));
+  assert.ok(zSpread > 120, "3D 节点应在 Z 轴具备真实空间分布");
+
+  const cam = defaultCamera3D(g3d.radius);
+  const proj = projectGraph3D(g3d, cam, 840, 560);
+  assert.equal(proj.nodes.length, 24);
+  assert.equal(proj.edges.length, 4);
+  // 画家算法：由远及近排序
+  assert.ok(proj.nodes[0].depth >= proj.nodes[proj.nodes.length - 1].depth);
+  const front = proj.nodes[proj.nodes.length - 1];
+  assert.equal(hitTest3DNode(proj.nodes, front.sx, front.sy)?.id, front.id);
+  const pe0 = proj.edges[0];
+  const emx = 0.25 * pe0.pa.sx + 0.5 * pe0.cx + 0.25 * pe0.pb.sx;
+  const emy = 0.25 * pe0.pa.sy + 0.5 * pe0.cy + 0.25 * pe0.pb.sy;
+  assert.ok(hitTest3DEdge(proj.edges, emx, emy, 12));
+
+  const focusCam = computeFocusCamera3D(g3d.byId.get("10002"), cam, g3d.radius);
+  assert.equal(focusCam.targetX, g3d.byId.get("10002").x);
+  assert.equal(focusCam.targetZ, g3d.byId.get("10002").z);
+  const oldTx = cam.targetX;
+  panCamera3D(cam, 40, -20);
+  assert.notEqual(cam.targetX, oldTx);
+
+  // 3) ProfileRelationGraph 双模式切换不丢筛选与选中态 + 双人互回原话下钻 + SSR 渲染安全
+  const { default: GraphSfc } = await get("components/profiles/ProfileRelationGraph.vue");
+  const ssrHtml = await renderToString(createSSRApp(GraphSfc, { groupId: "", comparison: [] }));
+  assert.match(ssrHtml, /2D 弹性图谱/);
+  assert.match(ssrHtml, /3D 星空网/);
+
+  const scriptServer = await createServer({
+    root,
+    configFile: false,
+    resolve: { alias: { "@": fileURLToPath(new URL("../src", import.meta.url)) } },
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    plugins: [
+      {
+        name: "sfc-script-only-graph",
+        transform(source, id) {
+          if (id.endsWith(".vue")) {
+            return compileScript(parse(source).descriptor, { id }).content;
+          }
+        },
+      },
+    ],
+  });
+  const scope = effectScope();
+  t.after(async () => {
+    scope.stop();
+    await scriptServer.close();
+  });
+
+  const { default: GraphComp } = await scriptServer.ssrLoadModule(
+    "/src/components/profiles/ProfileRelationGraph.vue"
+  );
+  const vm = scope.run(() =>
+    GraphComp.setup({ groupId: "", comparison: [] }, { expose() {}, emit() {} })
+  );
+  vm.graph.value = sample;
+  vm.minWeight.value = 5;
+  vm.maxNodes.value = 36;
+  vm.selectNode("10001");
+  vm.openPeerReplies("10002");
+  assert.equal(vm.selectedEdgeKey.value, edgeKey("10001", "10002"));
+
+  // 切换至 3D 再切回 2D，筛选参数与当前选中状态完整保留
+  vm.viewMode.value = "3d";
+  assert.equal(vm.minWeight.value, 5);
+  assert.equal(vm.maxNodes.value, 36);
+  assert.equal(vm.activeId.value, "10001");
+  assert.deepEqual(vm.selectedPair.value, { aId: "10001", bId: "10002" });
+  vm.viewMode.value = "2d";
+  assert.equal(vm.activeId.value, "10001");
+  assert.equal(vm.selectedEdgeKey.value, edgeKey("10001", "10002"));
+
+  // 点击连线直接打开对应双人原话面板
+  vm.selectEdge(sample.edges[2]);
+  assert.deepEqual(vm.selectedPair.value, { aId: "10002", bId: "10004" });
+  assert.equal(vm.activeId.value, "10002");
+});

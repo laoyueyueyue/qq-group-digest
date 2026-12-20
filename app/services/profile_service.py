@@ -21,7 +21,13 @@ from app.prompts.profile import (
     PROFILE_MAP_PROMPT,
     build_profile_final_prompt,
 )
-from app.services.profile_insights import compare_profiles, interaction_graph, mini_index, visible_profile
+from app.services.profile_insights import (
+    compare_profiles,
+    interaction_graph,
+    interaction_replies,
+    mini_index,
+    visible_profile,
+)
 from app.services.task_manager import TaskCancelledError, TaskManager
 from app.storage.message_repo import MessageRepository
 from app.tz import dt_from_ts, fmt_ts
@@ -1673,6 +1679,17 @@ class ProfileService:
 
     def compute_interaction_graph(self, group_id, min_weight=2, max_nodes=24):
         return interaction_graph(self.db, self._require_group(group_id), min_weight, max_nodes)
+
+    def compute_interaction_replies(self, group_id, member_a, member_b, *, limit=100, offset=0, order="asc"):
+        return interaction_replies(
+            self.db,
+            self._require_group(group_id),
+            member_a,
+            member_b,
+            limit=limit,
+            offset=offset,
+            order=order,
+        )
 
     def _count_refresh_tokens(self, tid, count):
         task = self.task_manager.get_task(tid)

@@ -163,6 +163,24 @@ def group_interaction_graph(group_id: str, container: Container,
         raise HTTPException(400, str(exc)) from exc
 
 
+@router.get("/groups/{group_id}/interaction-replies")
+def group_interaction_replies(
+    group_id: str,
+    container: Container,
+    member_a: str = Query(..., min_length=1),
+    member_b: str = Query(..., min_length=1),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    order: Literal["asc", "desc"] = Query("asc"),
+):
+    try:
+        return container.profile_service.compute_interaction_replies(
+            group_id, member_a, member_b, limit=limit, offset=offset, order=order
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("/compare")
 def compare_profiles(req: ProfileCompareRequest, container: Container):
     try:

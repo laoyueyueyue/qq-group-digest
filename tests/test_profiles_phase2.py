@@ -325,3 +325,63 @@ def test_single_group_qa_profile_sources_respect_allowed_and_blocked(container, 
     events = asyncio.run(ask())
     assert events[-1]["assistant_message"]["context_refs"]["matched_profiles"] == 1
     assert "晓星" in str(contexts) and "小王" not in str(contexts) and "星星" not in str(contexts)
+
+
+def test_interaction_replies_bidirectional_pagination_and_blocked(container):
+    c = container
+    # 构造双向互回 + 自回 + 屏蔽成员回复
+    msgs = [
+        ("m0", "10001", "晓星", "今天有人研究异步图谱吗？", 1000, None),
+        ("m1", "10002", "小王", "我在看力导向布局，弹性手感挺好", 1010, "m0"),
+        ("m2", "10001", "晓星", "要不要再加一个 3D 星空视角？", 1020, "m1"),
+        ("m3", "10001", "晓星", "自己补充一条", 1025, "m0"),
+        ("m4", "10003", "屏蔽", "屏蔽成员的回复不应可见", 1028, "m0"),
+        ("m5", "10002", "小王", "好主意，点击连线还能看原话！", 1030, "m2"),
+    ]
+    for mid, sid, name, content, ts, parent in msgs:
+        c.db.save_message("a", mid, sid, name, content, ts, reply_to_id=parent)
+
+    with TestClient(create_app(container=c)) as client:
+        # 默认时间正序，双向互回共 3 条：b->a 2 条，a->b 1 条
+        res = client.get(
+            "/api/profiles/groups/a/interaction-replies",
+            params={"member_a": "10001", "member_b": "10002"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["group_id"] == "a"
+        assert body["total"] == 3
+        assert body["a_to_b"] == 1
+        assert body["b_to_a"] == 2
+        assert body["has_more"] is False
+        assert [x["message_id"] for x in body["items"]] == ["m1", "m2", "m5"]
+        assert [x["direction"] for x in body["items"]] == ["b_to_a", "a_to_b", "b_to_a"]
+        assert body["items"][0]["from_name"] == "小王"
+        assert body["items"][0]["to_name"] == "晓星"
+        assert body["items"][0]["target_content"] == "今天有人研究异步图谱吗？"
+        assert body["items"][0]["target_row_id"] > 0
+
+        # 倒序 + 分页
+        page1 = client.get(
+            "/api/profiles/groups/a/interaction-replies",
+            params={"member_a": "10001", "member_b": "10002", "order": "desc", "limit": 2, "offset": 0},
+        ).json()
+        assert [x["message_id"] for x in page1["items"]] == ["m5", "m2"]
+        assert page1["has_more"] is True
+
+        page2 = client.get(
+            "/api/profiles/groups/a/interaction-replies",
+            params={"member_a": "10001", "member_b": "10002", "order": "desc", "limit": 2, "offset": 2},
+        ).json()
+        assert [x["message_id"] for x in page2["items"]] == ["m1"]
+        assert page2["has_more"] is False
+
+        # 同成员查询或命中屏蔽名单均拒绝
+        assert client.get(
+            "/api/profiles/groups/a/interaction-replies",
+            params={"member_a": "10001", "member_b": "10001"},
+        ).status_code == 400
+        assert client.get(
+            "/api/profiles/groups/a/interaction-replies",
+            params={"member_a": "10001", "member_b": "10003"},
+        ).status_code == 400
