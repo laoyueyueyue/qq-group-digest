@@ -711,11 +711,31 @@ test("互动关系图谱 A+B 双模式：2D 弹性物理、3D 星空投影、标
   panCamera3D(cam, 40, -20);
   assert.notEqual(cam.targetX, oldTx);
 
-  // 3) ProfileRelationGraph 双模式切换不丢筛选与选中态 + 双人互回原话下钻 + SSR 渲染安全
+  // 3) ProfileRelationGraph 双模式切换不丢筛选与选中态 + 双人互回原话抽屉 + 紧凑顶栏 SSR 渲染安全
+  const { default: ProfilesSfc } = await get("views/ProfilesView.vue");
+  const topbarHtml = await renderToString(createSSRApp(ProfilesSfc));
+  assert.match(topbarHtml, /class="prof-topbar"/);
+  assert.doesNotMatch(topbarHtml, /class="page-header"/);
+
   const { default: GraphSfc } = await get("components/profiles/ProfileRelationGraph.vue");
   const ssrHtml = await renderToString(createSSRApp(GraphSfc, { groupId: "", comparison: [] }));
   assert.match(ssrHtml, /2D 弹性图谱/);
   assert.match(ssrHtml, /3D 星空网/);
+  assert.doesNotMatch(ssrHtml, /prof-graph-sub/);
+
+  const { default: PairDrawerSfc } = await get("components/profiles/ProfilePairReplies.vue");
+  const drawerHtml = await renderToString(
+    createSSRApp(PairDrawerSfc, {
+      groupId: "",
+      memberA: { id: "10001", display_name: "晓星" },
+      memberB: { id: "10002", display_name: "小王" },
+    })
+  );
+  assert.match(drawerHtml, /class="prof-pair-drawer-overlay"/);
+  assert.match(drawerHtml, /class="prof-pair-drawer-panel"/);
+  assert.match(drawerHtml, /role="dialog"/);
+  assert.match(drawerHtml, /晓星/);
+  assert.match(drawerHtml, /小王/);
 
   const scriptServer = await createServer({
     root,

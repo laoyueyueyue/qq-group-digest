@@ -158,9 +158,7 @@ defineExpose({
 <template>
   <section class="card prof-graph">
     <div class="prof-graph-head">
-      <div class="prof-row">
-        <strong>高频回复关系</strong>
-        <span class="pill pill-safe pill-compact">本地统计 · 0 Token</span>
+      <div class="prof-graph-head-left">
         <div class="prof-graph-mode-switch" role="group" aria-label="图谱渲染模式">
           <button
             type="button"
@@ -181,9 +179,10 @@ defineExpose({
             🌌 3D 星空网
           </button>
         </div>
+        <span class="pill pill-safe pill-compact">0 Token</span>
       </div>
 
-      <div class="prof-row prof-graph-sliders">
+      <div class="prof-graph-sliders">
         <label>
           至少 <strong>{{ minWeight }}</strong> 次
           <input type="range" min="1" max="30" v-model.number="minWeight" />
@@ -195,15 +194,7 @@ defineExpose({
       </div>
     </div>
 
-    <p class="muted small prof-graph-sub">
-      {{
-        viewMode === "2d"
-          ? "2D 弹性力导向：拖拽头像体验弹性拉扯，悬停/点选聚焦直接关系圈，点击任意连线或右侧群友立即 0 Token 查双人互回原话。"
-          : "3D 星空关系网：左键 360° 自由旋转，滚轮缩放，右键/Shift 拖拽平移，点击节点镜头平滑聚焦，点击星轨连线查双人互回原话。"
-      }}
-    </p>
-
-    <p v-if="error" role="alert">{{ error }}</p>
+    <p v-if="error" role="alert" style="margin: 8px 0 0">{{ error }}</p>
     <div v-else-if="!nodes.length" class="empty-state">
       {{ loading ? "正在统计回复…" : "当前没有符合条件的回复关系，可降低最小次数。" }}
     </div>
@@ -229,51 +220,43 @@ defineExpose({
       </div>
 
       <aside class="prof-graph-detail">
-        <ProfilePairReplies
-          v-if="selectedPairMembers"
-          :group-id="groupId"
-          :member-a="selectedPairMembers.a"
-          :member-b="selectedPairMembers.b"
-          @close="selectedPair = null"
-          @focus-member="focusFromPair"
-          @open-profile="$emit('open', $event)"
-        />
-
-        <template v-else-if="active">
-          <div class="prof-graph-member-head">
-            <ChatAvatar
-              class="prof-graph-avatar"
-              :identifier="active.sender_id || active.id"
-              :name="active.display_name"
-            />
-            <div style="min-width: 0">
-              <strong class="prof-graph-member-name">{{ active.display_name }}</strong>
-              <p class="muted small" style="margin: 2px 0 0">
-                {{ active.total_msgs }} 条发言 · {{ active.weight }} 次互动
-              </p>
+        <template v-if="active">
+          <div class="prof-graph-member-card">
+            <div class="prof-graph-member-head">
+              <ChatAvatar
+                class="prof-graph-avatar"
+                :identifier="active.sender_id || active.id"
+                :name="active.display_name"
+              />
+              <div style="min-width: 0">
+                <strong class="prof-graph-member-name">{{ active.display_name }}</strong>
+                <p class="muted small" style="margin: 2px 0 0">
+                  {{ active.total_msgs }} 条发言 · {{ active.weight }} 次互动
+                </p>
+              </div>
             </div>
-          </div>
 
-          <p class="prof-graph-oneliner">{{ active.one_liner || "尚未生成 AI 深度画像" }}</p>
+            <p class="prof-graph-oneliner">{{ active.one_liner || "尚未生成 AI 深度画像" }}</p>
 
-          <div class="prof-row">
-            <button type="button" class="btn btn-primary btn-sm" @click="$emit('open', active.id)">
-              {{ active.has_profile ? "查看画像" : "前往建档" }}
-            </button>
-            <button
-              v-if="active.profile_id"
-              type="button"
-              :disabled="added || comparison.length >= 4"
-              class="btn btn-secondary btn-sm"
-              @click="$emit('compare', active.profile_id)"
-            >
-              {{ added ? "已加入对比" : "加入对比" }}
-            </button>
+            <div class="prof-graph-actions">
+              <button type="button" class="btn btn-primary btn-sm" @click="$emit('open', active.id)">
+                {{ active.has_profile ? "查看画像" : "前往建档" }}
+              </button>
+              <button
+                v-if="active.profile_id"
+                type="button"
+                :disabled="added || comparison.length >= 4"
+                class="btn btn-secondary btn-sm"
+                @click="$emit('compare', active.profile_id)"
+              >
+                {{ added ? "已加入对比" : "加入对比" }}
+              </button>
+            </div>
           </div>
 
           <div class="prof-peer-section-head">
             <h4>直接互动 · {{ related.length }} 人</h4>
-            <span class="muted small">点击看互回原话</span>
+            <span class="muted small">点击抽屉看互回原话</span>
           </div>
 
           <div class="prof-peer-list">
@@ -281,6 +264,7 @@ defineExpose({
               <button
                 type="button"
                 class="prof-peer prof-peer-main"
+                :class="{ active: item.key === selectedEdgeKey }"
                 :title="`查看 ${active.display_name} 与 ${item.peer.display_name} 的双向互回原话`"
                 @click="openPeerReplies(item.peer.id)"
               >
@@ -319,5 +303,16 @@ defineExpose({
         </template>
       </aside>
     </div>
+
+    <!-- 宽敞右侧滑出抽屉：双人互回原话（不挤压主画布与侧栏） -->
+    <ProfilePairReplies
+      v-if="selectedPairMembers"
+      :group-id="groupId"
+      :member-a="selectedPairMembers.a"
+      :member-b="selectedPairMembers.b"
+      @close="selectedPair = null"
+      @focus-member="focusFromPair"
+      @open-profile="$emit('open', $event)"
+    />
   </section>
 </template>

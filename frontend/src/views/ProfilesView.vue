@@ -552,19 +552,46 @@ defineExpose({
 </script>
 
 <template>
-  <section class="tab-panel active prof-page">
-    <div class="page-header">
-      <div>
-        <h1>👤 群友画像</h1>
-        <p class="muted">
-          查看群友的发言轨迹、跨群经历与高频互动。原始消息过期后仍可查阅已保存的档案。
-        </p>
+  <section class="tab-panel active prof-page" :class="{ 'is-graph-mode': mode === 'graph' }">
+    <header class="prof-topbar">
+      <div class="prof-topbar-left">
+        <h1
+          class="prof-topbar-title"
+          title="查看群友的发言轨迹、跨群经历与高频互动。原始消息过期后仍可查阅已保存的档案。"
+        >
+          👤 群友画像
+        </h1>
+        <nav class="prof-modes" aria-label="群友画像视图">
+          <button
+            v-for="[key, label] in modes"
+            :key="key"
+            type="button"
+            :aria-pressed="mode === key"
+            @click="mode = key"
+          >
+            {{ label }}<span v-if="key === 'compare' && comparison.length"> · {{ comparison.length }}</span>
+          </button>
+        </nav>
       </div>
-      <div class="header-actions">
+
+      <div class="prof-topbar-right">
+        <select
+          v-if="mode !== 'cross'"
+          v-model="activeGroupId"
+          class="prof-group-select"
+          aria-label="选择目标群聊"
+          title="切换目标白名单群聊"
+        >
+          <option v-if="!groups.length" value="">请先在设置页添加白名单群聊</option>
+          <option v-for="g in groups" :key="g.group_id" :value="g.group_id">
+            {{ g.name }} ({{ g.group_id }})
+          </option>
+        </select>
+
         <button
+          v-if="mode === 'member'"
           type="button"
           class="btn btn-ghost btn-sm"
-          v-if="mode === 'member'"
           @click="listCollapsed = !listCollapsed"
         >
           {{ listCollapsed ? "📂 展开成员" : "◀ 收起成员" }}
@@ -577,24 +604,10 @@ defineExpose({
           {{ store.zenMode ? "↩️ 退出宽屏" : "🖥️ 沉浸宽屏" }}
         </button>
       </div>
-    </div>
+    </header>
 
-    <nav class="prof-modes" aria-label="群友画像视图">
-      <button v-for="[key,label] in modes" :key="key" :aria-pressed="mode === key"
-        @click="mode = key">{{ label }}<span v-if="key === 'compare' && comparison.length"> · {{ comparison.length }}</span></button>
-    </nav>
-    <div v-if="mode !== 'cross'" class="card prof-toolbar">
-      <div class="prof-toolbar-group">
-        <label class="small muted">目标群聊</label>
-        <select v-model="activeGroupId" class="prof-group-select" aria-label="选择目标群聊">
-          <option v-if="!groups.length" value="">请先在设置页添加白名单群聊</option>
-          <option v-for="g in groups" :key="g.group_id" :value="g.group_id">
-            {{ g.name }} ({{ g.group_id }})
-          </option>
-        </select>
-      </div>
-
-      <div v-if="mode === 'member'" class="prof-toolbar-group prof-threshold-inputs">
+    <div v-if="mode === 'member'" class="card prof-toolbar">
+      <div class="prof-toolbar-group prof-threshold-inputs">
         <label class="small muted">活跃门槛：有效发言 ≥</label>
         <input v-model.number="minEffectiveMsgs" type="number" min="1" max="5000" aria-label="最低有效发言数" />
         <span class="small muted">条 或 总字数 ≥</span>
@@ -602,9 +615,17 @@ defineExpose({
         <span class="small muted">字</span>
       </div>
 
-      <div v-if="mode === 'member'" class="prof-toolbar-actions">
-        <button v-if="selectedIds.size >= 2 && selectedIds.size <= 4" class="btn btn-secondary btn-sm"
-          :disabled="checkedProfiles.length !== selectedIds.size" title="选择 2 至 4 位已建档成员" @click="compareChecked">对比已勾选</button>
+      <div class="prof-toolbar-actions">
+        <button
+          v-if="selectedIds.size >= 2 && selectedIds.size <= 4"
+          type="button"
+          class="btn btn-secondary btn-sm"
+          :disabled="checkedProfiles.length !== selectedIds.size"
+          title="选择 2 至 4 位已建档成员"
+          @click="compareChecked"
+        >
+          对比已勾选
+        </button>
         <div class="prof-topn-wrap">
           <span class="small muted">活跃 Top</span>
           <input v-model.number="topNCount" type="number" min="1" max="50" aria-label="Top N 数量" />
@@ -624,19 +645,17 @@ defineExpose({
       </div>
     </div>
 
-    <!-- 运行中后台任务进度条 -->
-    <div v-if="activeTask" class="syn-task-banner" role="status" aria-live="polite">
-      <div class="syn-task-info">
-        <div class="kb-line">
-          <strong>👤 正在生成群友画像（{{ activeTask.current || 0 }}/{{ activeTask.total || 1 }}）</strong>
-          <span class="small muted">{{ activeTask.message }}</span>
-        </div>
-        <div class="syn-task-bar">
+    <!-- 运行中后台任务进度条（紧凑单行） -->
+    <div v-if="activeTask" class="syn-task-banner prof-task-compact" role="status" aria-live="polite">
+      <div class="prof-task-inline">
+        <strong>👤 画像生成中 ({{ activeTask.current || 0 }}/{{ activeTask.total || 1 }})</strong>
+        <span class="small muted prof-task-msg">{{ activeTask.message }}</span>
+        <div class="syn-task-bar prof-task-bar">
           <div class="syn-task-fill" :style="{ width: Math.max(8, taskPercent) + '%' }" />
         </div>
       </div>
       <button type="button" class="btn btn-danger btn-sm" @click="cancelActiveTask">
-        ⏹️ 停止生成（保留已完成）
+        ⏹️ 停止
       </button>
     </div>
 
