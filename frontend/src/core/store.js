@@ -1,5 +1,6 @@
 import { reactive } from "vue";
 import { api, apiJson } from "./api";
+import { buildPullTaskView, isPullTaskIncomplete, isPullTaskTerminal } from "./pullStatus";
 
 const DEFAULT_META = {
   style_presets: [
@@ -93,6 +94,7 @@ export const store = reactive({
     blockedCount: 0,
     activePullBanner: "",
     activePullTaskId: null,
+    activePullWarning: "",
   },
   memberPicker: {
     open: false,
@@ -115,10 +117,11 @@ export const store = reactive({
 export function showToast(msg, type = "info") {
   const id = ++toastSeq;
   store.toasts.push({ id, msg, type });
+  const duration = type === "warning" || type === "error" ? 7200 : 4200;
   setTimeout(() => {
     const idx = store.toasts.findIndex((t) => t.id === id);
     if (idx >= 0) store.toasts.splice(idx, 1);
-  }, 4200);
+  }, duration);
 }
 
 export function getModeLabel(mode) {
@@ -287,6 +290,13 @@ function scheduleRemoveTask(taskId, delayMs = 3500) {
   }, delayMs);
 }
 
+export function dismissTask(taskId) {
+  const idx = store.activeTasks.findIndex((t) => t.task_id === taskId);
+  if (idx >= 0 && store.activeTasks[idx].status !== "running") {
+    store.activeTasks.splice(idx, 1);
+  }
+}
+
 export function trackSummaryTask(taskId) {
   if (taskPollTimers.has(taskId)) return;
   upsertTask({
@@ -359,7 +369,14 @@ export async function startPullTask(endpoint, body, { onDone = null, showInModal
       return;
     }
     if (!res.task_id) {
-      showToast(res.message || `补抓完成：新增 ${res.inserted || 0} 条`, "success");
+      if (isPullTaskIncomplete(res)) {
+        const msg = String(res.message || "").includes("未完全补齐")
+          ? res.message
+          : `⚠️ 未完全补齐（已保存已拉取部分）：${res.message || `新增 ${res.inserted || 0} 条`}`;
+        showToast(msg, "warning");
+      } else {
+        showToast(res.message || `补抓完成：新增 ${res.inserted || 0} 条`, "success");
+      }
       await loadDashboard();
       if (onDone) await onDone(res);
       return;
@@ -372,12 +389,16 @@ export async function startPullTask(endpoint, body, { onDone = null, showInModal
     if (showInModal) {
       store.messagesModal.activePullTaskId = taskId;
       store.messagesModal.activePullBanner = "正在启动分页补抓断层消息...";
+      store.messagesModal.activePullWarning = "";
     }
     if (taskPollTimers.has(taskId)) return;
 
     upsertTask({
       task_id: taskId,
       kind: "pull",
+      tone: "running",
+      badgeText: "",
+      incomplete: false,
       title: "📥 正在准备补抓离线消息...",
       stepText: "第 0 页",
       message: "正在连接协议端...",
@@ -388,40 +409,41 @@ export async function startPullTask(endpoint, body, { onDone = null, showInModal
     const poll = async () => {
       try {
         const t = await api(`/api/onebot/pull-tasks/${taskId}`);
-        const modeLabel = t.mode === "gap" ? "断层回填" : t.mode === "all" ? "全部群离线补抓" : "智能分页补抓";
-        const cap = Math.max(1, Number(t.max_count || 5000));
-        const pct = t.status === "done" ? 100 : Math.min(94, Math.max(10, Math.round(((t.fetched || 0) / cap) * 100)));
+        const view = buildPullTaskView(t);
 
         upsertTask({
           task_id: taskId,
           kind: "pull",
-          title: `📥 正在${modeLabel}「${t.group_name}」`,
-          stepText: `第 ${t.pages || 0} 页 · 新增 ${t.inserted || 0} 条`,
-          message: t.message || "",
-          pct,
-          status: t.status,
+          tone: view.tone,
+          badgeText: view.badgeText,
+          incomplete: view.incomplete,
+          title: view.title,
+          stepText: view.stepText,
+          message: view.message,
+          pct: view.pct,
+          status: view.status,
         });
 
         if (showInModal && store.messagesModal.activePullTaskId === taskId) {
           store.messagesModal.activePullBanner = `📥 ${t.message || "正在补抓..."}`;
         }
 
-        if (t.status === "done" || t.status === "failed") {
+        if (isPullTaskTerminal(t.status)) {
           clearInterval(taskPollTimers.get(taskId));
           taskPollTimers.delete(taskId);
           if (store.messagesModal.activePullTaskId === taskId) {
             store.messagesModal.activePullTaskId = null;
             store.messagesModal.activePullBanner = "";
+            if (view.tone === "warning" || view.tone === "error") {
+              store.messagesModal.activePullWarning = view.toastMessage;
+            }
           }
-          if (t.status === "done") {
-            showToast(t.message || `补抓完成：新增 ${t.inserted} 条`, "success");
+          showToast(view.toastMessage, view.toastType);
+          if (t.status !== "failed") {
             await loadDashboard();
             if (onDone) await onDone(t);
-            scheduleRemoveTask(taskId, 4000);
-          } else {
-            showToast(`补抓失败: ${t.error || t.message}`, "error");
-            scheduleRemoveTask(taskId, 6000);
           }
+          scheduleRemoveTask(taskId, view.dismissDelayMs);
         }
       } catch (err) {
         clearInterval(taskPollTimers.get(taskId));
@@ -506,6 +528,9 @@ export async function startSummaryWithGuard(groupId, rangeMode, startDate = null
 
 export async function openMessagesPreviewModal(groupId, groupName, includeAll = false, limitOverride = null) {
   const limit = limitOverride || store.messagesModal.limit || 200;
+  if (store.messagesModal.groupId !== groupId) {
+    store.messagesModal.activePullWarning = "";
+  }
   store.messagesModal.groupId = groupId;
   store.messagesModal.groupName = groupName;
   store.messagesModal.limit = limit;

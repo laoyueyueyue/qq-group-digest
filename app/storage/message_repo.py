@@ -446,6 +446,107 @@ class MessageRepository:
             row = conn.execute("SELECT MIN(timestamp) FROM messages").fetchone()
             return int(row[0]) if row and row[0] else 0
 
+    def get_latest_message_ts(self, group_id: str) -> int:
+        with self.conn_mgr.read() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(timestamp), 0) FROM messages WHERE group_id = ?",
+                (str(group_id),),
+            ).fetchone()
+            return int(row[0] or 0) if row else 0
+
+    def get_latest_timestamps(self, group_ids: Iterable[str]) -> Dict[str, int]:
+        clean_ids = list(dict.fromkeys(str(g).strip() for g in group_ids if str(g).strip()))
+        if not clean_ids:
+            return {}
+        placeholders = ",".join(["?"] * len(clean_ids))
+        with self.conn_mgr.read() as conn:
+            rows = conn.execute(
+                f"SELECT group_id, COALESCE(MAX(timestamp), 0) AS max_ts "
+                f"FROM messages WHERE group_id IN ({placeholders}) GROUP BY group_id",
+                clean_ids,
+            ).fetchall()
+        found = {str(r["group_id"]): int(r["max_ts"] or 0) for r in rows}
+        return {gid: found.get(gid, 0) for gid in clean_ids}
+
+    @staticmethod
+    def _is_int_like_message_id(message_id: str) -> bool:
+        s = str(message_id or "").strip()
+        return bool(s) and (s.isdigit() or (s.startswith("-") and s[1:].isdigit()))
+
+    def find_recent_gaps(
+        self,
+        group_id: str,
+        *,
+        since_ts: int,
+        until_ts: Optional[int] = None,
+        min_gap_seconds: int = 1800,
+        max_gaps: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """
+        扫描指定时间窗内该群原始消息中的显著时间断层（按最新断层优先返回）。
+        不做成员过滤，确保真实反映采集链路中的缺失区间。
+        """
+        gid = str(group_id).strip()
+        threshold = max(60, int(min_gap_seconds))
+        clauses = ["group_id = ?", "timestamp >= ?"]
+        params: List[Any] = [gid, int(since_ts)]
+        if until_ts is not None:
+            clauses.append("timestamp <= ?")
+            params.append(int(until_ts))
+        sql = (
+            f"SELECT id, message_id, timestamp, source FROM messages "
+            f"WHERE {' AND '.join(clauses)} ORDER BY timestamp ASC, id ASC"
+        )
+        with self.conn_mgr.read() as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        if len(rows) < 2:
+            return []
+
+        gaps: List[Dict[str, Any]] = []
+        total_rows = len(rows)
+        for idx in range(1, total_rows):
+            prev_ts = int(rows[idx - 1]["timestamp"] or 0)
+            curr_ts = int(rows[idx]["timestamp"] or 0)
+            if prev_ts <= 0 or curr_ts <= prev_ts:
+                continue
+            gap_sec = curr_ts - prev_ts
+            if gap_sec < threshold:
+                continue
+
+            # 优先选择断层后首条有效的 OneBot 数字型 message_id 作为锚点，避开群文件通知或手工导入伪 ID
+            anchor_mid: Optional[str] = None
+            curr_mid = str(rows[idx]["message_id"] or "").strip()
+            curr_src = str(rows[idx]["source"] or "").strip()
+            if self._is_int_like_message_id(curr_mid) and curr_src in ("onebot", "onebot_history", ""):
+                anchor_mid = curr_mid
+            else:
+                lookahead_limit = min(total_rows, idx + 15)
+                for j in range(idx, lookahead_limit):
+                    cand_ts = int(rows[j]["timestamp"] or 0)
+                    if cand_ts - curr_ts > 1800:
+                        break
+                    cand_mid = str(rows[j]["message_id"] or "").strip()
+                    cand_src = str(rows[j]["source"] or "").strip()
+                    if self._is_int_like_message_id(cand_mid) and cand_src in ("onebot", "onebot_history", ""):
+                        anchor_mid = cand_mid
+                        break
+                if anchor_mid is None and curr_mid and curr_src in ("onebot", "onebot_history", ""):
+                    anchor_mid = curr_mid
+
+            gaps.append(
+                {
+                    "group_id": gid,
+                    "gap_start_ts": prev_ts,
+                    "gap_end_ts": curr_ts,
+                    "gap_seconds": gap_sec,
+                    "anchor_message_id": anchor_mid,
+                }
+            )
+
+        gaps.sort(key=lambda item: (-item["gap_end_ts"], -item["gap_seconds"]))
+        return gaps[: max(1, int(max_gaps))]
+
     def get_total_message_count(self) -> int:
         with self.conn_mgr.read() as conn:
             row = conn.execute("SELECT COUNT(*) FROM messages").fetchone()

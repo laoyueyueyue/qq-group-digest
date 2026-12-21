@@ -109,7 +109,7 @@ class TaskManager:
                         continue
                     task[key] = val
             task["updated_at"] = now
-            if task.get("status") in ("done", "failed", "cancelled"):
+            if task.get("status") in ("done", "partial", "failed", "cancelled"):
                 self._cancel_flags.pop(task_id, None)
                 self._evict_finished_locked(now)
 
@@ -140,7 +140,7 @@ class TaskManager:
         finished = [
             (tid, t)
             for tid, t in self._tasks.items()
-            if t.get("status") in ("done", "failed", "cancelled")
+            if t.get("status") in ("done", "partial", "failed", "cancelled")
         ]
         if not finished:
             return

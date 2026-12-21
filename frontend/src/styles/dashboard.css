@@ -115,6 +115,58 @@
   background: #f0f9ff;
   border-color: #bae6fd;
 }
+.task-banner.task-done {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+}
+.task-banner.task-done .progress-bar { background: #d1fae5; }
+.task-banner.task-done .progress-fill { background: #059669; }
+.task-banner.task-done .task-banner-msg { color: #065f46; }
+.task-banner.task-warning {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  border-left: 4px solid #d97706;
+}
+.task-banner.task-warning .progress-bar { background: #fde68a; }
+.task-banner.task-warning .progress-fill { background: #d97706; }
+.task-banner.task-warning .task-banner-msg { color: #92400e; font-weight: 500; }
+.task-banner.task-error {
+  background: #fef2f2;
+  border-color: #fecaca;
+  border-left: 4px solid #dc2626;
+}
+.task-banner.task-error .progress-bar { background: #fee2e2; }
+.task-banner.task-error .progress-fill { background: #dc2626; }
+.task-banner.task-error .task-banner-msg { color: #991b1b; }
+.task-banner-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.task-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: #dbeafe;
+  color: #1e40af;
+}
+.task-banner.task-done .task-status-badge {
+  background: #d1fae5;
+  color: #065f46;
+}
+.task-banner.task-warning .task-status-badge {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+}
+.task-banner.task-error .task-status-badge {
+  background: #fee2e2;
+  color: #991b1b;
+}
 .task-banner-top {
   display: flex;
   justify-content: space-between;

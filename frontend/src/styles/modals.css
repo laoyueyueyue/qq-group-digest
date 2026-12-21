@@ -144,6 +144,12 @@
   font-size: 13px;
   font-weight: 500;
 }
+.modal-pull-banner.is-warning {
+  background: #fffbeb;
+  border-bottom: 1px solid #fcd34d;
+  border-left: 4px solid #d97706;
+  color: #92400e;
+}
 
 /* 成员筛选与精选群友 */
 .blocked-count {

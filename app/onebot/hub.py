@@ -84,8 +84,11 @@ class OneBotHub:
     # ---------- 连接管理 ----------
 
     async def _on_connected(self) -> None:
+        pre_connect_map = self.puller.record_pre_connect_snapshot()
         if self.cfg_mgr.config.onebot.auto_pull_history_on_connect:
-            asyncio.create_task(self.pull_all_whitelisted_history())
+            asyncio.create_task(
+                self.pull_all_whitelisted_history(pre_connect_latest_ts=pre_connect_map)
+            )
 
     async def start_background_if_needed(self) -> None:
         await self.transport.start_forward_if_needed(
@@ -136,6 +139,11 @@ class OneBotHub:
         target_end_ts: Optional[int] = None,
         stop_on_overlap: bool = True,
         task_id: Optional[str] = None,
+        *,
+        min_backfill_ts: Optional[int] = None,
+        scan_gaps: bool = True,
+        gap_scan_hours: int = 72,
+        gap_threshold_sec: int = 1800,
     ) -> Dict[str, Any]:
         return await self.puller.pull_group_history(
             group_id=group_id,
@@ -146,10 +154,28 @@ class OneBotHub:
             target_end_ts=target_end_ts,
             stop_on_overlap=stop_on_overlap,
             task_id=task_id,
+            min_backfill_ts=min_backfill_ts,
+            scan_gaps=scan_gaps,
+            gap_scan_hours=gap_scan_hours,
+            gap_threshold_sec=gap_threshold_sec,
         )
 
-    async def pull_all_whitelisted_history(self, task_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        return await self.puller.pull_all_whitelisted_history(task_id=task_id)
+    async def pull_all_whitelisted_history(
+        self,
+        task_id: Optional[str] = None,
+        *,
+        pre_connect_latest_ts: Optional[Dict[str, int]] = None,
+        scan_gaps: bool = True,
+        gap_scan_hours: int = 72,
+        gap_threshold_sec: int = 1800,
+    ) -> List[Dict[str, Any]]:
+        return await self.puller.pull_all_whitelisted_history(
+            task_id=task_id,
+            pre_connect_latest_ts=pre_connect_latest_ts,
+            scan_gaps=scan_gaps,
+            gap_scan_hours=gap_scan_hours,
+            gap_threshold_sec=gap_threshold_sec,
+        )
 
     async def fetch_group_member_list(self, group_id: str, no_cache: bool = False) -> Dict[str, Any]:
         """按需通过 OneBot 只读接口拉取 QQ 完整群成员名册（仅手动点击触发，不发送任何消息）。"""
