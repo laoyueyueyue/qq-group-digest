@@ -10,6 +10,7 @@ import { store } from "@/core/store";
       class="toast"
       :class="{
         'toast-error': t.type === 'error',
+        'toast-warning': t.type === 'warning',
         'toast-success': t.type === 'success',
       }"
     >

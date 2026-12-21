@@ -116,9 +116,15 @@ class AdminCommandRouter:
             return
         res = await self._pull_group(grp.group_id)
         if res.get("ok"):
-            await self._send_reply(
-                admin_qq,
-                f"✅ 「{grp.name}」补抓完成：拉取 {res['fetched']} 条，新增入库 {res['inserted']} 条（跳过重复 {res['skipped_duplicate']} 条）。",
-            )
+            if res.get("incomplete"):
+                await self._send_reply(
+                    admin_qq,
+                    f"⚠️ 「{grp.name}」{res.get('message') or '补抓未完全补齐（已保存已拉取部分）'}",
+                )
+            else:
+                await self._send_reply(
+                    admin_qq,
+                    f"✅ 「{grp.name}」补抓完成：拉取 {res['fetched']} 条，新增入库 {res['inserted']} 条（跳过重复 {res['skipped_duplicate']} 条）。",
+                )
         else:
             await self._send_reply(admin_qq, f"❌ 补抓失败：{res.get('message')}")

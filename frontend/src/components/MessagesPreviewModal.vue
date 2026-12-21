@@ -31,6 +31,11 @@ watch(
 
 function close() {
   store.messagesModal.open = false;
+  store.messagesModal.activePullWarning = "";
+}
+
+function dismissPullWarning() {
+  store.messagesModal.activePullWarning = "";
 }
 
 function onLimitChange(e) {
@@ -124,6 +129,10 @@ async function onPullGap(gf) {
             >
               ⏹️ 停止
             </button>
+          </div>
+          <div v-else-if="modal.activePullWarning" class="modal-pull-banner is-warning" role="alert">
+            <span>{{ modal.activePullWarning }}</span>
+            <button type="button" class="btn btn-ghost btn-sm" @click="dismissPullWarning">✕ 知道了</button>
           </div>
         </template>
       </ChatTimeline>

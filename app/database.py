@@ -149,6 +149,29 @@ class Database:
     def get_earliest_message_ts(self) -> int:
         return self.messages.get_earliest_message_ts()
 
+    def get_latest_message_ts(self, group_id: str) -> int:
+        return self.messages.get_latest_message_ts(group_id)
+
+    def get_latest_timestamps(self, group_ids: Iterable[str]) -> Dict[str, int]:
+        return self.messages.get_latest_timestamps(group_ids)
+
+    def find_recent_gaps(
+        self,
+        group_id: str,
+        *,
+        since_ts: int,
+        until_ts: Optional[int] = None,
+        min_gap_seconds: int = 1800,
+        max_gaps: int = 20,
+    ) -> List[Dict[str, Any]]:
+        return self.messages.find_recent_gaps(
+            group_id,
+            since_ts=since_ts,
+            until_ts=until_ts,
+            min_gap_seconds=min_gap_seconds,
+            max_gaps=max_gaps,
+        )
+
     def get_total_message_count(self) -> int:
         return self.messages.get_total_message_count()
 

@@ -157,6 +157,12 @@
   pointer-events: auto;
 }
 .toast-error { background: #b91c1c; }
+.toast-warning {
+  background: #b45309;
+  color: #fffbeb;
+  border-left: 4px solid #fbbf24;
+  font-weight: 500;
+}
 .toast-success { background: #047857; }
 
 /* Whitelist Editor */
