@@ -257,3 +257,27 @@ def test_map_reduce_quote_no_extra_requests_and_cache(example, monkeypatch):
     calls.clear()
     assert make()["citations"][0]["excerpt"] == TEXT
     assert calls == ["summary_reduce"]
+
+
+def test_context_default_radius_15(example):
+    client, c, _, _, _, ts = example
+    c.group_service.update_allowed_senders(GROUP, [])
+    for i in range(40):
+        c.db.save_message(GROUP, f"ctx_{i}", "a", "青禾", f"第{i}条上下文消息", ts + 100 + i)
+    with c.db.conn_mgr.read() as conn:
+        mid_row = conn.execute(
+            "SELECT id FROM messages WHERE group_id=? AND message_id=?", (GROUP, "ctx_20")
+        ).fetchone()[0]
+
+    res = client.get(f"/api/messages/{mid_row}/context", params={"group_id": GROUP})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["target"] == mid_row
+    assert len(body["items"]) == 31
+    assert body["items"][0]["message_id"] == "ctx_5"
+    assert body["items"][15]["message_id"] == "ctx_20"
+    assert body["items"][30]["message_id"] == "ctx_35"
+
+    # 边界校验保持 1~30
+    assert client.get(f"/api/messages/{mid_row}/context", params={"group_id": GROUP, "radius": 0}).status_code == 422
+    assert client.get(f"/api/messages/{mid_row}/context", params={"group_id": GROUP, "radius": 31}).status_code == 422

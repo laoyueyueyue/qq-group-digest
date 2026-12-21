@@ -7,6 +7,7 @@ import { formatTime, formatClock } from "@/core/time";
 
 const refInfo = evidence.value;
 const dialog = ref(null);
+const neighborsEl = ref(null);
 const items = ref([]);
 const savedSinceOpen = favoritesVersion.value;
 const busy = ref(false);
@@ -25,18 +26,40 @@ const offeredAll = computed(() => store.dashboard?.groups?.some(
 ));
 const label = computed(() => [refInfo.group_name, refInfo.sender_name, formatTime(refInfo.sent_at, store.activeTimeZone)].filter(Boolean).join(" · "));
 
+function centerTargetMessage() {
+  const targetEl = dialog.value?.querySelector(".is-target");
+  if (!targetEl) return;
+  const container = neighborsEl.value;
+  if (container && container.clientHeight > 0) {
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = targetEl.getBoundingClientRect();
+    const offsetWithin = targetRect.top - containerRect.top + container.scrollTop;
+    const centeredTop = Math.max(0, offsetWithin - (container.clientHeight - targetRect.height) / 2);
+    container.scrollTop = centeredTop;
+    return;
+  }
+  targetEl.scrollIntoView?.({ block: "center" });
+}
+
 async function load() {
   if (!refInfo.message_row) return;
   busy.value = true;
   items.value = [];
   error.value = "";
   try {
-    const params = new URLSearchParams({ group_id: refInfo.group_id, include_all: includeAll.value });
+    const params = new URLSearchParams({
+      group_id: refInfo.group_id,
+      radius: "15",
+      include_all: includeAll.value,
+    });
     const res = await api(`/api/messages/${refInfo.message_row}/context?${params}`);
     items.value = res.items;
     filtered.value = res.filtered;
     await nextTick();
-    dialog.value?.querySelector(".is-target")?.scrollIntoView({ block: "center" });
+    centerTargetMessage();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => centerTargetMessage());
+    }
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -80,9 +103,9 @@ onMounted(() => {
     </div>
     <div v-if="!refInfo.message_row" class="kb-intro muted">原消息已清理，仅保留日报引用的摘录。</div>
     <div v-else-if="error" class="kb-intro muted">{{ error }}</div>
-    <div v-else class="kb-neighbors">
+    <div v-else ref="neighborsEl" class="kb-neighbors">
       <div v-if="busy && !items.length" class="muted">正在查找原话…</div>
-      <div v-else class="small muted">前后各最多 5 条 · {{ filtered ? "按当前成员筛选" : "同群消息" }}</div>
+      <div v-else class="small muted">前后各最多 15 条 · {{ filtered ? "按当前成员筛选" : "同群消息" }}</div>
       <div v-for="m in items" :key="m.id" class="kb-chat" :class="{ 'is-target': m.id === refInfo.message_row }">
         <div class="kb-line small">
           <strong>{{ m.sender_name }}</strong>

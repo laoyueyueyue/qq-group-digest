@@ -34,7 +34,7 @@ def filters(keyword: str = "", kind: str = "", category: str = "", tag: str = ""
 
 @router.get("/messages/{row_id}/context")
 def context(row_id: int, group_id: str, container: Container,
-            radius: int = Query(5, ge=1, le=30), include_all: bool = False):
+            radius: int = Query(15, ge=1, le=30), include_all: bool = False):
     allowed = container.config_manager.config.get_allowed_senders(group_id)
     items = container.db.messages.context(row_id, group_id, [] if include_all else allowed, radius)
     if not items:

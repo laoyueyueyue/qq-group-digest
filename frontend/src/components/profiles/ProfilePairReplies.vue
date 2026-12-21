@@ -3,8 +3,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ChatAvatar from "@/components/ChatAvatar.vue";
 import { api } from "@/core/api";
 import { collectMessage, editor, evidence } from "@/core/knowledge";
+import { buildPairTimeline } from "@/core/pairChat";
 import { store } from "@/core/store";
-import { formatTime } from "@/core/time";
+import { formatClock } from "@/core/time";
 import { formatSourceText } from "@/core/utils";
 
 const props = defineProps({
@@ -27,20 +28,34 @@ const items = ref([]);
 const hasMore = ref(false);
 let activeController = null;
 
-const nameA = computed(() => data.value?.member_a?.display_name || props.memberA?.display_name || props.memberA?.id || "");
-const nameB = computed(() => data.value?.member_b?.display_name || props.memberB?.display_name || props.memberB?.id || "");
+const nameA = computed(
+  () => data.value?.member_a?.display_name || props.memberA?.display_name || props.memberA?.id || ""
+);
+const nameB = computed(
+  () => data.value?.member_b?.display_name || props.memberB?.display_name || props.memberB?.id || ""
+);
 
-const filteredItems = computed(() => {
-  const kw = keyword.value.trim().toLowerCase();
-  return items.value.filter((item) => {
-    if (directionFilter.value !== "all" && item.direction !== directionFilter.value) return false;
-    if (kw) {
-      const hay = `${item.from_name}\n${item.to_name}\n${item.content}\n${item.target_content || ""}`.toLowerCase();
-      if (!hay.includes(kw)) return false;
-    }
-    return true;
-  });
-});
+const mergedMemberA = computed(() => ({
+  ...props.memberA,
+  ...(data.value?.member_a || {}),
+  display_name: nameA.value,
+}));
+const mergedMemberB = computed(() => ({
+  ...props.memberB,
+  ...(data.value?.member_b || {}),
+  display_name: nameB.value,
+}));
+
+const timelineEntries = computed(() =>
+  buildPairTimeline(items.value, {
+    memberA: mergedMemberA.value,
+    memberB: mergedMemberB.value,
+    directionFilter: directionFilter.value,
+    keyword: keyword.value,
+    order: order.value,
+    timeZone: store.activeTimeZone,
+  })
+);
 
 async function fetchReplies({ append = false } = {}) {
   if (!props.groupId || !props.memberA?.id || !props.memberB?.id) return;
@@ -152,8 +167,8 @@ watch(
           <div class="prof-pair-hero">
             <button
               type="button"
-              class="prof-pair-user"
-              :title="`在图谱中聚焦 ${nameA}`"
+              class="prof-pair-user is-side-a"
+              :title="`左侧气泡 · 点击聚焦 ${nameA}`"
               @click="$emit('focus-member', memberA.id)"
             >
               <ChatAvatar class="prof-pair-avatar" :identifier="memberA.id" :name="nameA" />
@@ -162,8 +177,8 @@ watch(
             <span class="prof-pair-arrow" aria-hidden="true">⇄</span>
             <button
               type="button"
-              class="prof-pair-user"
-              :title="`在图谱中聚焦 ${nameB}`"
+              class="prof-pair-user is-side-b"
+              :title="`右侧蓝色气泡 · 点击聚焦 ${nameB}`"
               @click="$emit('focus-member', memberB.id)"
             >
               <ChatAvatar class="prof-pair-avatar" :identifier="memberB.id" :name="nameB" />
@@ -178,30 +193,35 @@ watch(
         </div>
 
         <div class="prof-pair-bar">
-          <div class="prof-pair-filters">
+          <div class="prof-pair-filters" role="group" aria-label="按发言人筛选">
             <button
               type="button"
               class="prof-chip-btn"
               :class="{ active: directionFilter === 'all' }"
+              title="查看双方全部双向互回"
               @click="directionFilter = 'all'"
             >
               全部 {{ data?.total ?? items.length }}
             </button>
             <button
               type="button"
-              class="prof-chip-btn"
+              class="prof-chip-btn prof-chip-avatar-btn"
               :class="{ active: directionFilter === 'a_to_b' }"
+              :title="`只看 ${nameA} 回复 ${nameB}（${data?.a_to_b ?? 0} 条）`"
               @click="directionFilter = 'a_to_b'"
             >
-              {{ nameA.slice(0, 5) }}→{{ nameB.slice(0, 5) }} {{ data?.a_to_b ?? 0 }}
+              <ChatAvatar class="prof-chip-avatar" :identifier="memberA.id" :name="nameA" />
+              <span>{{ data?.a_to_b ?? 0 }}</span>
             </button>
             <button
               type="button"
-              class="prof-chip-btn"
+              class="prof-chip-btn prof-chip-avatar-btn"
               :class="{ active: directionFilter === 'b_to_a' }"
+              :title="`只看 ${nameB} 回复 ${nameA}（${data?.b_to_a ?? 0} 条）`"
               @click="directionFilter = 'b_to_a'"
             >
-              {{ nameB.slice(0, 5) }}→{{ nameA.slice(0, 5) }} {{ data?.b_to_a ?? 0 }}
+              <ChatAvatar class="prof-chip-avatar" :identifier="memberB.id" :name="nameB" />
+              <span>{{ data?.b_to_a ?? 0 }}</span>
             </button>
           </div>
 
@@ -224,60 +244,84 @@ watch(
       <div v-else-if="loading && !items.length" class="muted small prof-pair-empty">
         正在检索本地双向回复记录…
       </div>
-      <div v-else-if="!filteredItems.length" class="muted small prof-pair-empty">
+      <div v-else-if="!timelineEntries.length" class="muted small prof-pair-empty">
         {{ items.length ? "当前筛选条件下没有匹配的回复原话。" : "暂未检索到两人之间的引用回复原话。" }}
       </div>
 
-      <div v-else class="prof-pair-list">
-        <article
-          v-for="item in filteredItems"
-          :key="item.id"
-          class="prof-reply-card"
-          :class="item.direction === 'a_to_b' ? 'dir-ab' : 'dir-ba'"
-        >
-          <div class="prof-reply-meta">
-            <span class="prof-reply-who">
-              <strong>{{ item.from_name }}</strong>
-              <span class="muted">↪ 回复</span>
-              <strong>{{ item.to_name }}</strong>
-            </span>
-            <span class="prof-reply-right">
-              <span class="muted prof-reply-time">{{ formatTime(item.timestamp, store.activeTimeZone) }}</span>
-              <button
-                type="button"
-                class="kb-link"
-                title="跳转到该条消息所在群聊上下文"
-                @click="openContext(item.id, item.from_name, item.content, item.timestamp)"
-              >
-                📍 上下文
-              </button>
-              <button
-                type="button"
-                class="kb-link"
-                title="收藏该条原话到知识收藏"
-                @click="starReply(item)"
-              >
-                ☆ 收藏
-              </button>
-            </span>
+      <div v-else class="prof-pair-list prof-chat-stream">
+        <template v-for="entry in timelineEntries" :key="entry.item.id">
+          <div v-if="entry.showTimeDivider" class="prof-chat-time-divider">
+            <span>{{ entry.timeDividerLabel }}</span>
           </div>
 
-          <button
-            v-if="item.target_content"
-            type="button"
-            class="prof-reply-quoted"
-            title="点击查看被回复原话的群聊上下文"
-            @click="openContext(item.target_row_id, item.to_name, item.target_content, item.target_timestamp)"
+          <article
+            class="prof-chat-row"
+            :class="entry.side === 'right' ? 'is-right' : 'is-left'"
           >
-            <span class="prof-reply-quoted-author">{{ item.to_name }}：</span>
-            <span>{{ item.target_content }}</span>
-          </button>
+            <button
+              type="button"
+              class="prof-chat-avatar-btn"
+              :title="`${entry.item.from_name} · 点击在图谱中聚焦`"
+              @click="$emit('focus-member', entry.item.from_id)"
+            >
+              <ChatAvatar
+                class="prof-chat-avatar"
+                :identifier="entry.item.from_id"
+                :name="entry.item.from_name"
+              />
+            </button>
 
-          <div
-            class="prof-reply-body"
-            v-html="formatSourceText(item.content, keyword.trim())"
-          />
-        </article>
+            <div class="prof-chat-bubble-col">
+              <div
+                class="prof-chat-bubble"
+                :title="entry.displayContent !== entry.item.content ? `原文：${entry.item.content}` : undefined"
+              >
+                <button
+                  v-if="entry.showQuote"
+                  type="button"
+                  class="prof-chat-quote"
+                  :title="`回复 ${entry.item.to_name}：${entry.item.target_content || entry.item.reply_preview || ''}（点击查看上下文）`"
+                  @click="
+                    openContext(
+                      entry.item.target_row_id,
+                      entry.item.to_name,
+                      entry.item.target_content || entry.item.reply_preview,
+                      entry.item.target_timestamp
+                    )
+                  "
+                >
+                  <span class="prof-chat-quote-icon" aria-hidden="true">↪</span>
+                  <span class="prof-chat-quote-text">{{ entry.displayQuote }}</span>
+                </button>
+
+                <div
+                  class="prof-chat-text"
+                  v-html="formatSourceText(entry.displayContent, keyword.trim())"
+                />
+              </div>
+
+              <div class="prof-chat-meta-bar">
+                <span class="prof-chat-clock">{{ formatClock(entry.item.timestamp, store.activeTimeZone) }}</span>
+                <button
+                  type="button"
+                  class="prof-chat-act"
+                  title="查看前后各 15 条群聊上下文"
+                  @click="openContext(entry.item.id, entry.item.from_name, entry.item.content, entry.item.timestamp)"
+                >
+                  📍 上下文
+                </button>
+                <button
+                  type="button"
+                  class="prof-chat-act"
+                  title="收藏原话到知识收藏"
+                  @click="starReply(entry.item)"
+                >
+                  ☆ 收藏
+                </button>
+              </div>
+            </div>
+          </article>
+        </template>
 
         <button
           v-if="hasMore"

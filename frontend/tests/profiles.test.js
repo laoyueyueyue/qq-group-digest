@@ -733,9 +733,124 @@ test("互动关系图谱 A+B 双模式：2D 弹性物理、3D 星空投影、标
   );
   assert.match(drawerHtml, /class="prof-pair-drawer-overlay"/);
   assert.match(drawerHtml, /class="prof-pair-drawer-panel"/);
+  assert.match(drawerHtml, /prof-chip-avatar-btn/);
   assert.match(drawerHtml, /role="dialog"/);
   assert.match(drawerHtml, /晓星/);
   assert.match(drawerHtml, /小王/);
+
+  // 4) 双人互回抽屉去噪与微信双边气泡逻辑 + SourceContext 15 条文案
+  const { stripLeadingMention, cleanQuotedPreview, buildPairTimeline } = await get("core/pairChat.js");
+
+  assert.equal(stripLeadingMention("@超级长昵称小王 你好呀", ["超级长昵称小王", "10002"]), "你好呀");
+  assert.equal(stripLeadingMention("@小王旧名\u2005确实不错", ["超级长昵称小王", "小王旧名", "10002"]), "确实不错");
+  assert.equal(stripLeadingMention("＠10002：收到", ["10002"]), "收到");
+  assert.equal(stripLeadingMention("@10002", ["10002"]), "@10002");
+  assert.equal(stripLeadingMention("@AlexJones 嗨", ["Alex"]), "@AlexJones 嗨");
+
+  assert.equal(
+    cleanQuotedPreview(
+      { target_content: "@晓星 这是被回复的干货内容\n第二行", reply_preview: "小王: 旧摘要" },
+      ["晓星", "小王"]
+    ),
+    "这是被回复的干货内容 第二行"
+  );
+  assert.equal(
+    cleanQuotedPreview({ reply_preview: "超级长昵称小王：@晓星 仅回退摘要" }, ["超级长昵称小王", "晓星"]),
+    "仅回退摘要"
+  );
+
+  const chatItems = [
+    {
+      id: 11,
+      message_id: "m11",
+      timestamp: 1700000000,
+      from_id: "10001",
+      from_name: "晓星",
+      to_id: "10002",
+      to_name: "小王旧名",
+      direction: "a_to_b",
+      content: "@小王旧名 刚看到你的方案",
+      target_row_id: 10,
+      target_message_id: "m10",
+      target_content: "早前的消息内容",
+    },
+    {
+      id: 12,
+      message_id: "m12",
+      timestamp: 1700000120, // +2 分钟，紧邻回复 m11 -> 隐藏引用框、不插时间线
+      from_id: "10002",
+      from_name: "小王",
+      to_id: "10001",
+      to_name: "晓星",
+      direction: "b_to_a",
+      content: "@晓星\u2005哈哈刚发完你就看到了",
+      target_row_id: 11,
+      target_message_id: "m11",
+      target_content: "@小王旧名 刚看到你的方案",
+    },
+    {
+      id: 13,
+      message_id: "m13",
+      timestamp: 1700000500, // +6 分 20 秒 (>5min, <=10min) 且紧邻回复 m12 -> 插时间线、仍隐藏复读引用框
+      from_id: "10001",
+      from_name: "晓星",
+      to_id: "10002",
+      to_name: "小王",
+      direction: "a_to_b",
+      content: "@小王 顺便问下性能如何",
+      target_row_id: 12,
+      target_message_id: "m12",
+      target_content: "@晓星 哈哈刚发完你就看到了",
+    },
+    {
+      id: 14,
+      message_id: "m14",
+      timestamp: 1700000560, // 隔空回复更早的 m10 -> 保留精简引用框
+      from_id: "10002",
+      from_name: "小王",
+      to_id: "10001",
+      to_name: "晓星",
+      direction: "b_to_a",
+      content: "@10001 性能 60fps 很稳",
+      target_row_id: 10,
+      target_message_id: "m10",
+      target_content: "早前的消息内容",
+    },
+  ];
+
+  const timeline = buildPairTimeline(chatItems, {
+    memberA: { id: "10001", display_name: "晓星" },
+    memberB: { id: "10002", display_name: "小王" },
+    directionFilter: "all",
+    order: "asc",
+  });
+  assert.deepEqual(timeline.map((x) => x.side), ["left", "right", "left", "right"]);
+  assert.deepEqual(timeline.map((x) => x.displayContent), [
+    "刚看到你的方案",
+    "哈哈刚发完你就看到了",
+    "顺便问下性能如何",
+    "性能 60fps 很稳",
+  ]);
+  assert.deepEqual(timeline.map((x) => x.showTimeDivider), [true, false, true, false]);
+  assert.deepEqual(timeline.map((x) => x.showQuote), [true, false, false, true]);
+
+  // 单向筛选时即使紧邻也应展示精简引用条，帮助定位所回原话
+  const filteredOnlyB = buildPairTimeline(chatItems, {
+    memberA: { id: "10001", display_name: "晓星" },
+    memberB: { id: "10002", display_name: "小王" },
+    directionFilter: "b_to_a",
+    order: "asc",
+  });
+  assert.equal(filteredOnlyB.length, 2);
+  assert.equal(filteredOnlyB[0].showQuote, true);
+  assert.equal(filteredOnlyB[0].displayQuote, "刚看到你的方案");
+
+  const { evidence } = await get("core/knowledge.js");
+  evidence.value = { message_row: 11, group_id: "g1", group_name: "测试群", excerpt: "原话", sent_at: 1700000000 };
+  const { default: SourceContextSfc } = await get("components/SourceContext.vue");
+  const ctxHtml = await renderToString(createSSRApp(SourceContextSfc));
+  evidence.value = null;
+  assert.match(ctxHtml, /前后各最多 15 条/);
 
   const scriptServer = await createServer({
     root,
