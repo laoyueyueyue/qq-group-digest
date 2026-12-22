@@ -29,7 +29,7 @@ export function buildPullTaskView(task) {
   const isFailed = status === "failed";
   const isComplete = status === "done" && !incomplete;
 
-  const cap = Math.max(1, Number(task?.max_count || 5000));
+  const cap = Math.max(1, Number(task?.max_count || 10000));
   const rawPct = Math.round((Number(task?.fetched || 0) / cap) * 100);
   const pct = isComplete
     ? 100

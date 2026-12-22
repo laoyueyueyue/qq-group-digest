@@ -42,7 +42,7 @@ const form = reactive({
     access_token: "",
     admins_text: "",
     pull_history_count: 80,
-    pull_max_count: 5000,
+    pull_max_count: 10000,
     pull_page_delay_sec: 1.2,
     auto_pull_history_on_connect: false,
   },
@@ -89,7 +89,7 @@ async function loadSettings() {
       access_token: cfg.onebot.access_token,
       admins_text: (cfg.onebot.admin_qqs || []).join(","),
       pull_history_count: cfg.onebot.pull_history_count,
-      pull_max_count: cfg.onebot.pull_max_count ?? 5000,
+      pull_max_count: cfg.onebot.pull_max_count ?? 10000,
       pull_page_delay_sec: cfg.onebot.pull_page_delay_sec ?? 1.2,
       auto_pull_history_on_connect: cfg.onebot.auto_pull_history_on_connect,
     });
@@ -263,7 +263,7 @@ async function saveConfig() {
         access_token: form.onebot.access_token.trim(),
         admin_qqs: adminList,
         pull_history_count: parseNumberOr(form.onebot.pull_history_count, 80),
-        pull_max_count: parseNumberOr(form.onebot.pull_max_count, 5000),
+        pull_max_count: parseNumberOr(form.onebot.pull_max_count, 10000),
         pull_page_delay_sec: parseNumberOr(form.onebot.pull_page_delay_sec, 1.2),
         auto_pull_history_on_connect: Boolean(form.onebot.auto_pull_history_on_connect),
       },
@@ -467,7 +467,7 @@ onMounted(() => {
         </div>
         <div class="field" style="max-width: 175px;">
           <label>单次补抓上限（条）</label>
-          <input v-model.number="form.onebot.pull_max_count" type="number" min="80" max="5000" />
+          <input v-model.number="form.onebot.pull_max_count" type="number" min="80" max="10000" />
         </div>
         <div class="field" style="max-width: 155px;">
           <label>每页节流间隔（秒）</label>

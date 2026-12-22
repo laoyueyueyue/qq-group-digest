@@ -49,7 +49,7 @@ function onIncludeAllChange(val) {
 
 async function onPullGap(gf) {
   const minutes = Math.max(1, Math.round((gf.gapEndTs - gf.gapStartTs) / 60));
-  showToast(`开始回填约 ${minutes} 分钟断层（温和节流分页，最多 5000 条）...`, "info");
+  showToast(`开始回填约 ${minutes} 分钟断层（温和节流分页，最多 10000 条）...`, "info");
   await startPullTask(
     "/api/onebot/pull-history",
     {

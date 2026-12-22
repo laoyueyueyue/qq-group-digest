@@ -483,7 +483,7 @@ defineExpose({
               v-if="blk.gapFill"
               type="button"
               class="gap-fill-btn"
-              title="从该断层处向前分页补抓离线期间漏掉的消息（最多 5000 条）"
+              title="从该断层处向前分页补抓离线期间漏掉的消息（最多 10000 条）"
               @click="emit('pullGap', blk.gapFill)"
             >
               📥 补抓此断层

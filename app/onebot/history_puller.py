@@ -259,7 +259,7 @@ class HistoryPuller:
                 "fetched": 0,
                 "inserted": 0,
                 "skipped_duplicate": 0,
-                "max_count": int(self.cfg_mgr.config.onebot.pull_max_count or 5000),
+                "max_count": int(self.cfg_mgr.config.onebot.pull_max_count or 10000),
                 "earliest_ts": 0,
                 "incomplete": False,
                 "warning": "",
@@ -960,7 +960,7 @@ class HistoryPuller:
         db = self._get_db()
         ob_cfg = self.cfg_mgr.config.onebot
         page_size = min(200, max(20, int(count or ob_cfg.pull_history_count or 80)))
-        cap = min(5000, max(page_size, int(max_count or ob_cfg.pull_max_count or 5000)))
+        cap = min(10000, max(page_size, int(max_count or ob_cfg.pull_max_count or 10000)))
         delay_sec = max(0.5, float(ob_cfg.pull_page_delay_sec or 1.2))
         gid_val: Any = int(gid) if gid.isdigit() else gid
 

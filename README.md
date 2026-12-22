@@ -122,7 +122,7 @@
 [本地 Python 后端 (FastAPI + SQLite WAL/FTS5 + APScheduler + 统一 TaskManager)]
    ├── 白名单静默采集（0 实时 Token，解析引用回复 / 分享卡片链接 / 群文件 / QQ 表情）
    ├── 按群设置成员白名单和黑名单（可按需同步 QQ 群名册）
-   ├── 离线分页补抓与断层回补（最高 5000 条，温和节流防风控，自动去重）
+   ├── 离线分页补抓与断层回补（最高 10000 条，温和节流防风控，自动去重）
    ├── 规则预清洗 + 独立时区自然日/自然周切分（默认 Asia/Shanghai，跨时区出差不乱套）
    ├── 双模型 Map-Reduce 引擎（Map 快模型 + Reduce 旗舰模型 + 磁盘断点缓存 + SSE 断流自动重试）
    ├── 永久 Markdown 归档（archives/<群名>/<YYYY-MM-DD>.md，兼容 Obsidian YAML）

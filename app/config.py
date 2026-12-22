@@ -95,7 +95,7 @@ class OneBotConfig(BaseModel):
         description="连上协议端时自动分页补抓白名单群近期离线消息（温和节流，撞上已有记录自动停止）",
     )
     pull_history_count: int = Field(default=80, ge=20, le=200, description="分页补抓每页拉取条数")
-    pull_max_count: int = Field(default=5000, ge=80, le=5000, description="单次补抓最大消息上限（最高 5000 条）")
+    pull_max_count: int = Field(default=10000, ge=80, le=10000, description="单次补抓最大消息上限（最高 10000 条）")
     pull_page_delay_sec: float = Field(default=1.2, ge=0.5, le=10.0, description="分页补抓每页间隔秒数（节流防风控）")
 
 

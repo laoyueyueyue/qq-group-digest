@@ -732,3 +732,33 @@ def test_pull_history_api_exposes_partial_status_on_page2_error(api_env, monkeyp
     assert "未完全补齐（已保存已拉取部分）" in tdata["message"]
 
 
+def test_pull_max_count_default_and_cap_raised_to_10000(tmp_path: Path, monkeypatch):
+    cfg_mgr = ConfigManager(tmp_path / "cap10k_cfg.json")
+    assert cfg_mgr.config.onebot.pull_max_count == 10000
+
+    gid = "777008"
+    cfg = cfg_mgr.config
+    cfg.whitelist_groups = [WhitelistGroup(group_id=gid, name="万条上限群", enabled=True)]
+    cfg.onebot.pull_max_count = 10000
+    cfg_mgr.save(cfg)
+
+    db = Database(tmp_path / "cap10k.db")
+    llm = LLMClient(db, cache_dir=tmp_path / "cache")
+    svc = DigestService(cfg_mgr, db, llm, archives_dir=tmp_path / "archives")
+    hub = OneBotHub(cfg_mgr, db, svc)
+    hub._forward_ws = object()
+
+    async def empty_history(action, params, timeout=15.0):
+        return {"status": "ok", "data": {"messages": []}}
+
+    monkeypatch.setattr(hub, "call_action", empty_history)
+
+    tid = hub.create_pull_task(gid, "万条上限群", mode="catchup")
+    assert hub.get_pull_task(tid)["max_count"] == 10000
+
+    res = asyncio.run(hub.pull_group_history(gid, max_count=10000, task_id=tid, scan_gaps=False))
+    assert res["ok"] is True
+    assert hub.get_pull_task(tid)["max_count"] == 10000
+
+
+
