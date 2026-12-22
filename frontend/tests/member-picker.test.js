@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
@@ -104,4 +105,28 @@ test("控制台卡片不平铺白名单成员名，悬停提示保留名片与�
   assert.doesNotMatch(html, /selected-senders/);
   assert.doesNotMatch(html, /仅看 青禾、10002/);
   assert.match(html, /青禾 \(10001\)、10002/);
+});
+
+test("成员选择弹窗固定区块禁止压缩，已选标签区防裁切且列表独占剩余高度", () => {
+  const css = readFileSync(fileURLToPath(new URL("../src/styles/modals.css", import.meta.url)), "utf8");
+  const ruleOf = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return css.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{[^}]*\\}`))?.[0] || "";
+  };
+
+  for (const sel of [".modal-header", ".mp-filter-tabs", ".mp-hint", ".mp-toolbar", ".mp-selected-chips", ".mp-footer"]) {
+    assert.match(ruleOf(sel), /flex-shrink:\s*0/, `${sel} 应声明 flex-shrink: 0`);
+  }
+
+  const chipsRule = ruleOf(".mp-selected-chips");
+  assert.match(chipsRule, /max-height:\s*18vh/);
+  assert.match(chipsRule, /overflow-y:\s*auto/);
+
+  const chipRule = ruleOf(".mp-chip");
+  assert.match(chipRule, /max-width:\s*100%/);
+  assert.match(ruleOf(".mp-chip-label"), /text-overflow:\s*ellipsis/);
+
+  const listRule = ruleOf(".mp-member-list");
+  assert.match(listRule, /flex:\s*1 1 0/);
+  assert.match(listRule, /min-height:\s*180px/);
 });

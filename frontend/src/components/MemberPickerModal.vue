@@ -265,7 +265,6 @@ function onAvatarError(qq) {
           v-model="searchKw"
           type="text"
           placeholder="搜索名片、昵称或 QQ 号"
-          style="flex: 1; min-width: 170px;"
         />
         <div class="mp-manual-add">
           <input
@@ -298,8 +297,13 @@ function onAvatarError(qq) {
 
       <div v-if="selectedList.length" class="mp-selected-chips">
         <span class="muted small" style="margin-right: 4px;">已选 ({{ selectedList.length }})：</span>
-        <span v-for="val in selectedList" :key="val" class="mp-chip">
-          {{ nameById.get(val) ? `${nameById.get(val)} (${val})` : val }}
+        <span
+          v-for="val in selectedList"
+          :key="val"
+          class="mp-chip"
+          :title="nameById.get(val) ? `${nameById.get(val)} (${val})` : val"
+        >
+          <span class="mp-chip-label">{{ nameById.get(val) ? `${nameById.get(val)} (${val})` : val }}</span>
           <button type="button" title="移除" @click="removeSelected(val)">×</button>
         </span>
       </div>
