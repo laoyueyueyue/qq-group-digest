@@ -66,6 +66,7 @@ export const store = reactive({
   pendingOpenSynthesisId: null,
   pendingSynthesisBuilder: null,
   pendingOpenProfile: null,
+  activeArchiveContext: null,
   availableModels: [],
   lastUsedQaModel: loadSavedQaModel(),
   qaChangeVersion: 0,
@@ -112,6 +113,14 @@ export const store = reactive({
     checkData: null,
     pendingArgs: null,
   },
+  memberHistoryModal: {
+    open: false,
+    groupId: "",
+    sender: "",
+    senderName: "",
+    hasProfile: null,
+    archive: null,
+  },
 });
 
 export function showToast(msg, type = "info") {
@@ -157,15 +166,43 @@ export function openSynthesisBuilder(preset = {}) {
   store.activeTab = "syntheses";
 }
 
-export function openProfileInTab(groupId, senderId = "", { crossGroup = false } = {}) {
+export function openProfileInTab(groupId, senderId = "", { crossGroup = false, keyword = "" } = {}) {
   store.qaDrawer.open = false;
   store.pendingOpenProfile = {
     crossGroup,
     ts: Date.now(),
     groupId: String(groupId || ""),
     senderId: String(senderId || ""),
+    keyword: String(keyword || ""),
   };
   store.activeTab = "profiles";
+}
+
+export function openMemberHistoryModal({
+  groupId,
+  sender,
+  senderName = "",
+  hasProfile = null,
+  archive = null,
+} = {}) {
+  const gid = String(groupId || "").trim();
+  const sid = String(sender || "").trim();
+  if (!gid || !sid) return;
+  const matchedArchive =
+    archive ||
+    (store.activeArchiveContext && String(store.activeArchiveContext.group_id || "") === gid
+      ? store.activeArchiveContext
+      : null);
+  store.memberHistoryModal.groupId = gid;
+  store.memberHistoryModal.sender = sid;
+  store.memberHistoryModal.senderName = String(senderName || sid).trim();
+  store.memberHistoryModal.hasProfile = hasProfile;
+  store.memberHistoryModal.archive = matchedArchive;
+  store.memberHistoryModal.open = true;
+}
+
+export function closeMemberHistoryModal() {
+  store.memberHistoryModal.open = false;
 }
 
 export function openQaHistorySession(sessionId) {

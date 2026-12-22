@@ -1,5 +1,5 @@
 <script setup>
-import { ensureMiniIndex } from "@/core/profileMini";
+import { ensureMiniIndex, getMiniNameMap, miniIndexVersion } from "@/core/profileMini";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { collect, showCitation } from "@/core/knowledge";
 import ChatTimeline from "@/components/ChatTimeline.vue";
@@ -49,7 +49,22 @@ const selectionPop = ref({
 });
 
 const groups = computed(() => store.dashboard?.groups || []);
-watch(() => currentArchive.value?.group_id, (gid) => { if (gid) ensureMiniIndex(gid); });
+watch(() => currentArchive.value?.group_id, (gid) => { if (gid) ensureMiniIndex(gid); }, { immediate: true });
+watch(
+  currentArchive,
+  (rec) => {
+    store.activeArchiveContext = rec
+      ? {
+          id: rec.id,
+          group_id: rec.group_id,
+          group_name: rec.group_name,
+          start_ts: rec.start_ts,
+          end_ts: rec.end_ts,
+        }
+      : null;
+  },
+  { immediate: true }
+);
 const archiveGroup = computed(() => groups.value.find((g) => g.group_id === currentArchive.value?.group_id));
 const historySender = ref("");
 const onebotConnected = computed(() => Boolean(store.dashboard?.onebot?.connected));
@@ -65,9 +80,16 @@ const {
   toggleAllCollapse,
 } = useArticleReading(articleEl, tocForOutline);
 
+const profileNameMap = computed(() => {
+  void miniIndexVersion.value;
+  const gid = currentArchive.value?.group_id;
+  return gid ? getMiniNameMap(gid) : null;
+});
+
 const renderedDigest = computed(() =>
   renderDigestCards(currentArchive.value?.content || "", currentArchive.value?.citations || [], [], {
     filterKeyword: inPageFilter.value,
+    profileNameMap: profileNameMap.value,
   })
 );
 
@@ -434,6 +456,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   document.removeEventListener("mousedown", onGlobalMouseDown);
+  store.activeArchiveContext = null;
 });
 </script>
 

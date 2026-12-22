@@ -37,11 +37,31 @@
 .modal-header h3 { margin: 0; font-size: 16px; }
 .timeline-arrows { display: inline-flex; gap: inherit; }
 .history-dialog { width: min(1200px, 95vw); height: 86vh; max-height: 90vh; outline: none; }
+.history-dialog.is-single-member { width: min(920px, 94vw); }
 .history-layout {
   display: grid;
   grid-template: minmax(0, 1fr) / 220px minmax(0, 1fr);
   flex: 1;
   min-height: 0;
+}
+.history-layout.is-single-member {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.history-member-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.history-member-head .member-avatar.chat-avatar {
+  width: 34px;
+  height: 34px;
+  margin-top: 0;
+}
+.history-member-title {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 .member-rail, .member-main {
   display: flex;

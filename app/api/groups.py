@@ -138,6 +138,31 @@ async def get_featured_history(
     return res
 
 
+@router.get("/groups/{group_id}/member-history")
+async def get_member_history(
+    group_id: str,
+    sender: str,
+    summary_id: Optional[int] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    keyword: str = "",
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    container: AppContainer = Depends(get_container),
+):
+    """查询本群任意未屏蔽群友的历史发言（0 Token 本地只读，供悬浮画像卡直达复用）。"""
+    try:
+        res = container.group_service.member_history(
+            group_id, sender, summary_id=summary_id, start_date=start_date, end_date=end_date,
+            keyword=keyword, limit=limit, offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="请检查日期格式及起止顺序") from exc
+    if res is None:
+        raise HTTPException(status_code=404, detail="该群未启用或找不到对应日报")
+    return res
+
+
 def _require_featured(container, group_id: str, sender: str):
     group = container.config_manager.config.get_group(group_id)
     if not group or group.group_id != group_id or sender not in group.featured_senders:

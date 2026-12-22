@@ -242,6 +242,119 @@ export function renderMarkdown(md, citationMap = null, sourceMap = null) {
   return out.join("\n");
 }
 
+const PROFILE_MENTION_STOPWORDS = new Set([
+  "群友",
+  "群主",
+  "管理员",
+  "系统",
+  "今日",
+  "昨天",
+  "明天",
+  "大家",
+  "各位",
+  "问题",
+  "总结",
+  "结论",
+  "观点",
+  "分析",
+  "风险",
+  "工具",
+  "链接",
+  "资源",
+  "文件",
+  "闲聊",
+  "核心",
+  "背景",
+  "讨论",
+  "建议",
+  "方案",
+  "市场",
+  "数据",
+]);
+
+function isEligibleInlineProfileName(name) {
+  const clean = String(name || "").trim();
+  if (!clean || clean.length > 48) return false;
+  if (/^\d+$/.test(clean)) return false;
+  if (Array.from(clean).length < 2) return false;
+  if (/^[A-Za-z0-9_.-]+$/.test(clean) && clean.length < 3) return false;
+  if (PROFILE_MENTION_STOPWORDS.has(clean)) return false;
+  return true;
+}
+
+export function injectProfileMentions(html, profileNameMap) {
+  if (!html || !profileNameMap) return html;
+  const rawEntries = profileNameMap instanceof Map
+    ? [...profileNameMap.entries()]
+    : Object.entries(profileNameMap);
+  if (!rawEntries.length) return html;
+
+  const escapedToMeta = new Map();
+  const candidates = [];
+  for (const [rawName, rawSid] of rawEntries) {
+    const name = String(rawName || "").trim();
+    if (!isEligibleInlineProfileName(name)) continue;
+    const esc = escapeHtml(name);
+    if (escapedToMeta.has(esc)) continue;
+    escapedToMeta.set(esc, {
+      name,
+      senderId: String(rawSid || "").trim(),
+      isAscii: /^[A-Za-z0-9_.-]+$/.test(name),
+    });
+    candidates.push(esc);
+    if (candidates.length >= 400) break;
+  }
+  if (!candidates.length) return html;
+
+  candidates.sort((a, b) => b.length - a.length);
+  const regex = new RegExp(`(${candidates.map(escapeRegExp).join("|")})`, "g");
+
+  let inCode = 0;
+  let inPre = 0;
+  let inAnchor = 0;
+  let inButton = 0;
+  let inH2 = 0;
+  let inProfileSpan = 0;
+
+  return String(html)
+    .split(/(<[^>]+>)/g)
+    .map((seg) => {
+      if (seg.startsWith("<")) {
+        if (/^<code\b/i.test(seg)) inCode++;
+        else if (/^<\/code>/i.test(seg)) inCode = Math.max(0, inCode - 1);
+        else if (/^<pre\b/i.test(seg)) inPre++;
+        else if (/^<\/pre>/i.test(seg)) inPre = Math.max(0, inPre - 1);
+        else if (/^<a\b/i.test(seg)) inAnchor++;
+        else if (/^<\/a>/i.test(seg)) inAnchor = Math.max(0, inAnchor - 1);
+        else if (/^<button\b/i.test(seg)) inButton++;
+        else if (/^<\/button>/i.test(seg)) inButton = Math.max(0, inButton - 1);
+        else if (/^<h2\b/i.test(seg)) inH2++;
+        else if (/^<\/h2>/i.test(seg)) inH2 = Math.max(0, inH2 - 1);
+        else if (/^<span\b/i.test(seg)) {
+          if (inProfileSpan > 0 || /\bdata-profile-name=/i.test(seg)) inProfileSpan++;
+        } else if (/^<\/span>/i.test(seg)) {
+          if (inProfileSpan > 0) inProfileSpan--;
+        }
+        return seg;
+      }
+      if (inCode > 0 || inPre > 0 || inAnchor > 0 || inButton > 0 || inH2 > 0 || inProfileSpan > 0) {
+        return seg;
+      }
+      return seg.replace(regex, (match, _g1, offset, full) => {
+        const meta = escapedToMeta.get(match);
+        if (!meta) return match;
+        if (meta.isAscii) {
+          const prev = offset > 0 ? full[offset - 1] : "";
+          const next = offset + match.length < full.length ? full[offset + match.length] : "";
+          if (/[A-Za-z0-9_]/.test(prev) || /[A-Za-z0-9_]/.test(next)) return match;
+        }
+        const senderAttr = meta.senderId ? ` data-profile-sender="${escapeHtml(meta.senderId)}"` : "";
+        return `<span class="profile-mention" data-profile-name="${escapeHtml(meta.name)}"${senderAttr} tabindex="0">${match}</span>`;
+      });
+    })
+    .join("");
+}
+
 export function renderDigestCards(md, citations = [], sources = [], options = {}) {
   const byQuote = sources.length && !citations.length
     ? null
@@ -250,7 +363,9 @@ export function renderDigestCards(md, citations = [], sources = [], options = {}
     ? new Map(sources.map(s => [String(s.ref_key || ""), s]))
     : null;
   const terms = parseFilterTerms(options?.filterKeyword || "");
-  const render = (body) => renderMarkdown(body, byQuote, byRef);
+  const profileNameMap = options?.profileNameMap || null;
+  const mention = (html) => (profileNameMap ? injectProfileMentions(html, profileNameMap) : html);
+  const render = (body) => mention(renderMarkdown(body, byQuote, byRef));
   const hl = (html) => (terms.length ? highlightHtmlKeywords(html, terms) : html);
   const src = String(md || "").replace(/\r\n/g, "\n").trim();
   if (!src) {
@@ -411,7 +526,7 @@ export function renderDigestCards(md, citations = [], sources = [], options = {}
             <details open id="${tpId}" class="${cardClass}" data-section-title="${escapeHtml(sec.title)}" data-topic-title="${escapeHtml(cleanTitle)}">
               <summary><h3 class="topic-card-title">
                 <span class="topic-num-badge">${escapeHtml(badge)}</span>
-                <span class="topic-title-text">${hl(inlineFormat(cleanTitle))}</span>
+                <span class="topic-title-text">${hl(mention(inlineFormat(cleanTitle)))}</span>
                 <span class="topic-head-actions">
                   <button type="button" class="inline-pin-btn" data-pin-item="${tpId}" title="钉住此条到右侧分屏对照">📌 对照</button>
                   <button type="button" class="inline-ask-btn" data-quick-ask="topic" title="引用此话题向 AI 追问">💬 追问</button>

@@ -903,3 +903,184 @@ test("互动关系图谱 A+B 双模式：2D 弹性物理、3D 星空投影、标
   assert.deepEqual(vm.selectedPair.value, { aId: "10002", bId: "10004" });
   assert.equal(vm.activeId.value, "10002");
 });
+
+test("悬浮人设小卡片：真实 QQ 头像、3 秒速览瘦身、手动备注置顶、未建档兜底、智能避让与历史发言直达", async (t) => {
+  const get = await load(t);
+  const {
+    computeMiniCardPosition,
+    ensureMiniIndex,
+    getMiniNameMap,
+    invalidateMiniIndex,
+    resolveMiniCardItem,
+  } = await get("core/profileMini.js");
+  const { renderDigestCards } = await get("core/markdown.js");
+  const { store, openMemberHistoryModal } = await get("core/store.js");
+
+  // 1) 视口智能避让：靠右/靠底自动翻转且不越界
+  const normalPos = computeMiniCardPosition(
+    { left: 120, right: 200, top: 100, bottom: 122, width: 80, height: 22 },
+    { width: 336, height: 260 },
+    { width: 1280, height: 800 }
+  );
+  assert.equal(normalPos.placementY, "bottom");
+  assert.equal(normalPos.placementX, "right");
+  assert.equal(normalPos.top, 130);
+  assert.equal(normalPos.left, 120);
+
+  const cornerPos = computeMiniCardPosition(
+    { left: 1120, right: 1220, top: 720, bottom: 744, width: 100, height: 24 },
+    { width: 336, height: 280 },
+    { width: 1280, height: 800 }
+  );
+  assert.equal(cornerPos.placementY, "top");
+  assert.equal(cornerPos.placementX, "left");
+  assert.ok(cornerPos.top >= 10 && cornerPos.top + 280 <= 790);
+  assert.ok(cornerPos.left >= 10 && cornerPos.left + 336 <= 1270);
+
+  // 2) mini-index 同时覆盖已建档与未建档成员，且支持未入库兜底
+  invalidateMiniIndex();
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url).startsWith("/api/profiles/mini-index")) {
+      return Response.json({
+        by_sender_id: {
+          g88: {
+            "12345678": {
+              id: 7,
+              has_profile: true,
+              sender_id: "12345678",
+              group_id: "g88",
+              display_name: "首阳二一",
+              one_liner: "长期跟踪宏微观与产业周期的实盘派",
+              tags: ["宏观", "周期", "实盘", "数据派", "理性", "复盘", "超出截断"],
+              user_tags: ["重点关注"],
+              user_note: "私下交流过，判断节奏非常稳",
+              has_cross_group: true,
+              effective_msgs: 64,
+              msg_count: 88,
+              facts: [
+                { label: "所在城市", value: "上海", confidence: "fact", evidence: "原话" },
+                { label: "擅长领域", value: "制造业与宏观", confidence: "fact", evidence: "原话" },
+                { label: "不应出现的第三条", value: "溢出内容", confidence: "fact", evidence: "原话" },
+              ],
+            },
+            "87654321": {
+              id: null,
+              has_profile: false,
+              sender_id: "87654321",
+              group_id: "g88",
+              display_name: "新来的路人",
+              msg_count: 14,
+              effective_msgs: 0,
+              one_liner: "",
+              tags: [],
+              user_tags: [],
+              user_note: "",
+              has_cross_group: false,
+              facts: [],
+            },
+          },
+        },
+        by_name: {
+          g88: {
+            首阳二一: "12345678",
+            新来的路人: "87654321",
+          },
+        },
+        ambiguous_names: { g88: ["重名路人"] },
+      });
+    }
+    return Response.json({ items: [], total: 0 });
+  });
+
+  await ensureMiniIndex("g88");
+  const profiled = resolveMiniCardItem("g88", { name: "首阳二一" });
+  assert.equal(profiled.has_profile, true);
+  assert.equal(profiled.sender_id, "12345678");
+  const unprofiled = resolveMiniCardItem("g88", { name: "新来的路人" });
+  assert.equal(unprofiled.has_profile, false);
+  assert.equal(unprofiled.sender_id, "87654321");
+  assert.equal(unprofiled.msg_count, 14);
+  const expiredFallback = resolveMiniCardItem("g88", { name: "过期旧群友" });
+  assert.equal(expiredFallback.has_profile, false);
+  assert.equal(expiredFallback.fallback, true);
+  assert.equal(resolveMiniCardItem("g88", { senderId: "999999", name: "黑名单", blockedSenders: ["999999"] }), null);
+
+  // 3) 日报内正文提及群友自动挂载 data-profile-name 与纯数字 data-profile-sender，不破坏代码块与引用
+  const nameMap = getMiniNameMap("g88");
+  const digest = renderDigestCards(
+    [
+      "## 💡 核心干货与深度讨论",
+      "### 1. 周期讨论",
+      "- **观点**：首阳二一认为下半年有拐点，新来的路人补充了数据。",
+      "`首阳二一` 代码内不应包裹。",
+      "> 「节奏最重要」 —— 首阳二一 (10:15)",
+    ].join("\n"),
+    [],
+    [],
+    { profileNameMap: nameMap, filterKeyword: "首阳" }
+  );
+  assert.match(digest.html, /data-profile-name="首阳二一" data-profile-sender="12345678"/);
+  assert.match(digest.html, /data-profile-name="新来的路人" data-profile-sender="87654321"/);
+  assert.match(digest.html, /<code><mark class="reader-hl">首阳<\/mark>二一<\/code>/);
+  assert.match(digest.html, /class="quote-author" data-profile-name="首阳二一"/);
+
+  // 4) SSR 验证 ProfileMiniCard：真实 QQ 头像 /api/avatar/<qq>、手动备注高亮、最多 2 条维度与未建档轻量卡
+  const { default: MiniCardSfc } = await get("components/profiles/ProfileMiniCard.vue");
+  const renderCardWith = async (mockItem) => {
+    const app = createSSRApp({
+      components: { MiniCardSfc },
+      template: "<MiniCardSfc ref='mc' />",
+      created() {},
+    });
+    // 直接通过 setup 渲染：包装一次受控状态
+    const wrapped = {
+      ...MiniCardSfc,
+      setup(props, ctx) {
+        const res = MiniCardSfc.setup(props, ctx);
+        if (res && res.item) res.item.value = mockItem;
+        return res;
+      },
+    };
+    return renderToString(createSSRApp(wrapped));
+  };
+
+  const profHtml = await renderCardWith(profiled);
+  assert.match(profHtml, /src="\/api\/avatar\/12345678"/);
+  assert.match(profHtml, /QQ 12345678/);
+  assert.match(profHtml, /prof-mini-note/);
+  assert.match(profHtml, /私下交流过，判断节奏非常稳/);
+  assert.match(profHtml, /查看完整画像/);
+  assert.match(profHtml, /历史发言/);
+  assert.doesNotMatch(profHtml, /不应出现的第三条/);
+  assert.doesNotMatch(profHtml, /超出截断/);
+
+  const unprofHtml = await renderCardWith(unprofiled);
+  assert.match(unprofHtml, /src="\/api\/avatar\/87654321"/);
+  assert.match(unprofHtml, /未建档/);
+  assert.match(unprofHtml, /本地近期 14 条发言/);
+  assert.match(unprofHtml, /前往建档/);
+  assert.match(unprofHtml, /历史发言/);
+
+  // 5) 历史发言直达 store 与 FeaturedHistoryModal 单人模式
+  store.activeArchiveContext = { id: 42, group_id: "g88", group_name: "测试群", start_ts: 100, end_ts: 200 };
+  openMemberHistoryModal({ groupId: "g88", sender: "87654321", senderName: "新来的路人", hasProfile: false });
+  assert.equal(store.memberHistoryModal.open, true);
+  assert.equal(store.memberHistoryModal.archive?.id, 42);
+
+  const { default: FeaturedSfc } = await get("components/FeaturedHistoryModal.vue");
+  const memberHistHtml = await renderToString(
+    createSSRApp(FeaturedSfc, {
+      group: { group_id: "g88", name: "测试群", featured_members: [], featured_senders: [] },
+      sender: "87654321",
+      senderName: "新来的路人",
+      hasProfile: false,
+      archive: store.activeArchiveContext,
+      memberMode: true,
+    })
+  );
+  assert.match(memberHistHtml, /is-single-member/);
+  assert.match(memberHistHtml, /src="\/api\/avatar\/87654321"/);
+  assert.match(memberHistHtml, /前往建档/);
+  assert.match(memberHistHtml, /本篇时段/);
+  assert.doesNotMatch(memberHistHtml, /member-rail/);
+});

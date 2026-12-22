@@ -35,37 +35,119 @@ def profile_fields(profile):
                 yield dict(field, label=label)
 
 
+def _pick_mini_facts(profile: dict, limit: int = 2) -> list[dict]:
+    """挑选最多 2 条最具代表性的维度摘要（优先有原话出处的自述事实，其次自述事实，再其次线索推断）。"""
+    fields = list(profile_fields(profile))
+    fields.sort(
+        key=lambda x: (
+            0 if x.get("confidence") == "fact" and x.get("evidence") else (1 if x.get("confidence") == "fact" else 2)
+        )
+    )
+    return fields[: max(0, int(limit))]
+
+
 def mini_index(db, cfg, group_id):
-    groups = [g.group_id for g in cfg.whitelist_groups if g.enabled and (not group_id or g.group_id == group_id)]
-    by_sender_id, by_name = {}, {}
+    groups = [g for g in cfg.whitelist_groups if g.enabled and (not group_id or g.group_id == group_id)]
+    by_sender_id, by_name, ambiguous_names = {}, {}, {}
     cross = {p["sender_id"]: p["id"] for p in db.profiles.search_cross_group(
         [], limit=None, visible=lambda p: visible_profile(cfg, p))}
-    for gid in groups:
-        members, names = {}, {}
+    for group in groups:
+        gid = group.group_id
+        blocked = set(group.blocked_senders)
+        members = {}
+        name_owners: dict[str, set[str]] = defaultdict(set)
+
+        # 单次聚合本地原始消息：同时提供未建档兜底群友、纯数字 QQ 映射、本地发言条数与同名消歧。
+        msg_stats: dict[str, dict] = {}
+        with db.conn_mgr.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    coalesce(nullif(sender_id, ''), sender_name) AS sid,
+                    sender_name,
+                    COUNT(*) AS cnt,
+                    MAX(timestamp) AS last_ts,
+                    MAX(id) AS last_id
+                FROM messages
+                WHERE group_id = ?
+                GROUP BY sid, sender_name
+                ORDER BY last_ts ASC, last_id ASC
+                """,
+                (gid,),
+            ).fetchall()
+        for row in rows:
+            sid = str(row["sid"] or "").strip()
+            sname = str(row["sender_name"] or "").strip()
+            cnt = int(row["cnt"] or 0)
+            if not sid:
+                continue
+            st = msg_stats.get(sid)
+            if st is None:
+                st = {"msg_count": 0, "latest_name": sname or sid, "names": set()}
+                msg_stats[sid] = st
+            st["msg_count"] += cnt
+            if sname:
+                st["latest_name"] = sname
+                st["names"].add(sname)
+                name_owners[sname].add(sid)
+
         for p in db.profiles.list_by_group(gid):
             if not visible_profile(cfg, p):
                 continue
-            sid = p["sender_id"]
+            sid = str(p["sender_id"] or "").strip()
+            bstats = p.get("behavior_stats") or {}
+            local_cnt = int(msg_stats.get(sid, {}).get("msg_count") or 0)
+            effective_msgs = int(bstats.get("effective_msgs") or p.get("analyzed_msg_count") or 0)
             members[sid] = {
-                "id": p["id"], "sender_id": sid, "group_id": gid, "display_name": p["display_name"],
-                "one_liner": p["one_liner"], "tags": p["tags"], "user_tags": p["user_tags"],
-                "user_note": p["user_note"][:120], "has_cross_group": sid in cross,
-                "facts": [x for x in profile_fields(p) if x["confidence"] == "fact" and x.get("evidence")][:3],
+                "id": p["id"],
+                "has_profile": True,
+                "sender_id": sid,
+                "group_id": gid,
+                "display_name": p["display_name"],
+                "one_liner": p["one_liner"],
+                "tags": p["tags"],
+                "user_tags": p["user_tags"],
+                "user_note": (p.get("user_note") or "").strip()[:300],
+                "has_cross_group": sid in cross,
+                "effective_msgs": effective_msgs,
+                "msg_count": local_cnt or int(bstats.get("total_msgs") or p.get("analyzed_msg_count") or 0),
+                "facts": _pick_mini_facts(p, limit=2),
             }
-            for name in [p["display_name"], *(a.get("name") for a in p["aliases"] if isinstance(a, dict))]:
+            for raw_name in [p["display_name"], *(a.get("name") for a in p["aliases"] if isinstance(a, dict))]:
+                name = str(raw_name or "").strip()
                 if name:
-                    names[name] = sid if names.get(name, sid) == sid else None
-        # 未建档的同名成员也会导致署名不唯一。
-        if not members:
-            by_sender_id[gid], by_name[gid] = {}, {}
-            continue
-        with db.conn_mgr.read() as conn:
-            for sid, name in conn.execute("SELECT DISTINCT sender_id,sender_name FROM messages WHERE group_id=?", (gid,)):
-                if name in names and names[name] != (sid or name):
-                    names[name] = None
+                    name_owners[name].add(sid)
+
+        for sid, st in msg_stats.items():
+            if sid in members:
+                continue
+            identities = {sid, *(n for n in st["names"] if n and not n.isdigit())}
+            if identities.intersection(blocked):
+                continue
+            members[sid] = {
+                "id": None,
+                "has_profile": False,
+                "sender_id": sid,
+                "group_id": gid,
+                "display_name": st["latest_name"] or sid,
+                "one_liner": "",
+                "tags": [],
+                "user_tags": [],
+                "user_note": "",
+                "has_cross_group": sid in cross,
+                "effective_msgs": 0,
+                "msg_count": st["msg_count"],
+                "facts": [],
+            }
+
         by_sender_id[gid] = members
-        by_name[gid] = {name: sid for name, sid in names.items() if sid}
-    return {"by_sender_id": by_sender_id, "by_name": by_name}
+        by_name[gid] = {
+            name: next(iter(owners))
+            for name, owners in name_owners.items()
+            if len(owners) == 1 and next(iter(owners)) in members
+        }
+        ambiguous_names[gid] = sorted(name for name, owners in name_owners.items() if len(owners) > 1)
+    return {"by_sender_id": by_sender_id, "by_name": by_name, "ambiguous_names": ambiguous_names}
 
 
 def compare_profiles(db, cfg, ids):

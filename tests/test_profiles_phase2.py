@@ -385,3 +385,55 @@ def test_interaction_replies_bidirectional_pagination_and_blocked(container):
             "/api/profiles/groups/a/interaction-replies",
             params={"member_a": "10001", "member_b": "10003"},
         ).status_code == 400
+
+
+def test_mini_index_unprofiled_fallback_and_member_history(container):
+    c = container
+    # 给已建档成员补充备注与真实消息，并添加未建档成员、屏蔽成员及无画像群成员
+    c.profile_service.update_user_annotations(1, user_note="核心后端大佬，回复质量很高")
+    c.db.save_message("a", "mh1", "10001", "晓星", "这是晓星的本地发言一", 2001)
+    c.db.save_message("a", "mh2", "10001", "晓星", "这是晓星的本地发言二", 2002)
+    c.db.save_message("a", "mh3", "288888", "首阳二一", "还未建档但很活跃的发言", 2003)
+    c.db.save_message("a", "mh4", "288888", "首阳二一", "第二条本地发言", 2004)
+    c.db.save_message("a", "mh5", "399999", "屏蔽", "被屏蔽成员不应出现在索引和历史", 2005)
+    # 建一个 0 画像的群，验证仍会返回未建档群友兜底索引
+    cfg = c.config_manager.config
+    cfg.whitelist_groups.append(WhitelistGroup(group_id="c", name="纯新群"))
+    c.config_manager.save(cfg)
+    c.db.save_message("c", "mc1", "556677", "新群友", "大家好", 2010)
+
+    with TestClient(create_app(container=c)) as client:
+        idx_a = client.get("/api/profiles/mini-index?group_id=a").json()
+        prof = idx_a["by_sender_id"]["a"]["10001"]
+        assert prof["has_profile"] is True
+        assert prof["sender_id"] == "10001"
+        assert prof["user_note"] == "核心后端大佬，回复质量很高"
+        assert prof["msg_count"] == 2
+        assert len(prof["facts"]) <= 2
+
+        unprof = idx_a["by_sender_id"]["a"]["288888"]
+        assert unprof["has_profile"] is False
+        assert unprof["sender_id"] == "288888"
+        assert unprof["display_name"] == "首阳二一"
+        assert unprof["msg_count"] == 2
+        assert idx_a["by_name"]["a"]["首阳二一"] == "288888"
+        assert "399999" not in idx_a["by_sender_id"]["a"]
+        assert "屏蔽" not in idx_a["by_name"]["a"]
+
+        # 0 画像群同样返回未建档成员兜底
+        idx_c = client.get("/api/profiles/mini-index?group_id=c").json()
+        assert idx_c["by_sender_id"]["c"]["556677"]["has_profile"] is False
+        assert idx_c["by_name"]["c"]["新群友"] == "556677"
+
+        # 任意未屏蔽成员均可查询 member-history（无需加入精选）
+        mh = client.get("/api/groups/a/member-history", params={"sender": "288888"}).json()
+        assert mh["total"] == 2
+        assert [m["message_id"] for m in mh["items"]] == ["mh3", "mh4"]
+        # 关键字过滤生效
+        mh_kw = client.get("/api/groups/a/member-history", params={"sender": "288888", "keyword": "第二条"}).json()
+        assert mh_kw["total"] == 1
+        # 屏蔽成员历史为空
+        mh_blocked = client.get("/api/groups/a/member-history", params={"sender": "399999"}).json()
+        assert mh_blocked["total"] == 0
+        # 原有 featured-history 仍对非精选成员返回 404
+        assert client.get("/api/groups/a/featured-history", params={"sender": "288888"}).status_code == 404

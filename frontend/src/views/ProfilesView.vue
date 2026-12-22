@@ -470,7 +470,7 @@ async function applyPendingOpen() {
     activeGroupId.value = pending.groupId;
   }
   filterMode.value = "all";
-  keyword.value = "";
+  keyword.value = pending.keyword || "";
   await nextTick();
   if (groupChanged || !rawMembers.value.length) {
     await loadRoster(pending.senderId || null, { forceRefreshActive: true });

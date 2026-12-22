@@ -1,9 +1,10 @@
 <script setup>
-import { onMounted } from "vue";
+import { computed, onMounted } from "vue";
 import { editor, evidence } from "./core/knowledge";
 import { compareStore } from "./core/reading";
 import CompareDock from "./components/CompareDock.vue";
 import FavoriteEditor from "./components/FavoriteEditor.vue";
+import FeaturedHistoryModal from "./components/FeaturedHistoryModal.vue";
 import SourceContext from "./components/SourceContext.vue";
 import FavoritesView from "./views/FavoritesView.vue";
 import ProfileMiniCard from "./components/profiles/ProfileMiniCard.vue";
@@ -15,7 +16,7 @@ import OverlapGuardModal from "./components/OverlapGuardModal.vue";
 import QuoteAskDrawer from "./components/QuoteAskDrawer.vue";
 import SidebarNav from "./components/SidebarNav.vue";
 import ToastContainer from "./components/ToastContainer.vue";
-import { loadDashboard, loadMeta, store } from "./core/store";
+import { closeMemberHistoryModal, loadDashboard, loadMeta, store } from "./core/store";
 import ArchivesView from "./views/ArchivesView.vue";
 import DashboardView from "./views/DashboardView.vue";
 import ImportView from "./views/ImportView.vue";
@@ -23,6 +24,20 @@ import MonitorView from "./views/MonitorView.vue";
 import QaHistoryView from "./views/QaHistoryView.vue";
 import QaView from "./views/QaView.vue";
 import SettingsView from "./views/SettingsView.vue";
+
+const memberHistoryGroup = computed(() => {
+  const gid = String(store.memberHistoryModal.groupId || "");
+  if (!gid) return null;
+  const hit = (store.dashboard?.groups || []).find((g) => String(g.group_id) === gid);
+  if (hit) return hit;
+  return {
+    group_id: gid,
+    name: store.memberHistoryModal.archive?.group_name || `群 ${gid}`,
+    featured_members: [],
+    featured_senders: [],
+    blocked_senders: [],
+  };
+});
 
 function scrollPageTop() {
   window.scrollTo({ top: 0, behavior: "smooth" });
@@ -81,6 +96,17 @@ onMounted(async () => {
 
     <SourceContext v-if="evidence" />
     <FavoriteEditor v-if="editor" />
+    <FeaturedHistoryModal
+      v-if="store.memberHistoryModal.open && memberHistoryGroup"
+      :key="`${store.memberHistoryModal.groupId}:${store.memberHistoryModal.sender}`"
+      :group="memberHistoryGroup"
+      :sender="store.memberHistoryModal.sender"
+      :sender-name="store.memberHistoryModal.senderName"
+      :has-profile="store.memberHistoryModal.hasProfile"
+      :archive="store.memberHistoryModal.archive"
+      member-mode
+      @close="closeMemberHistoryModal"
+    />
     <ProfileMiniCard />
     <ToastContainer />
   </div>

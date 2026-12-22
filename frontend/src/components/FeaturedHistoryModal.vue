@@ -11,6 +11,9 @@ const props = defineProps({
   group: { type: Object, required: true },
   sender: { type: String, required: true },
   archive: { type: Object, default: null },
+  memberMode: { type: Boolean, default: false },
+  senderName: { type: String, default: "" },
+  hasProfile: { type: Boolean, default: null },
 });
 const emit = defineEmits(["close"]);
 
@@ -18,8 +21,17 @@ const dialog = ref(null);
 const timeline = ref(null);
 const members = computed(() => props.group.featured_members || []);
 const selected = ref(props.sender);
-const activeMember = computed(() => members.value.find(m => m.identifier === selected.value));
+const activeMember = computed(() => {
+  const hit = members.value.find(m => m.identifier === selected.value);
+  if (hit) return hit;
+  return {
+    identifier: selected.value,
+    name: props.senderName || selected.value,
+  };
+});
+const isFeaturedSender = computed(() => Boolean(props.group.featured_senders?.includes(selected.value)));
 const isBlocked = computed(() => props.group.blocked_senders?.includes(selected.value));
+const isNumericQq = computed(() => /^\d{5,13}$/.test(String(selected.value || "").trim()));
 const memberSearch = ref("");
 const matches = computed(() => {
   const query = memberSearch.value.trim().toLowerCase();
@@ -30,12 +42,12 @@ const showReport = ref(false);
 const keyword = ref("");
 const start = ref("");
 const end = ref("");
-const range = ref(props.archive ? "archive" : "all");
-const ranges = [
+const range = ref(props.memberMode ? "all" : (props.archive ? "archive" : "all"));
+const ranges = computed(() => [
   ...(props.archive ? [["archive", "本篇时段"]] : []),
   ["all", "全部历史"], ["today", "今天"], ["yesterday", "昨天"],
   ["3days", "近 3 天"], ["7days", "近 7 天"], ["week", "本周"], ["custom", "自定义"],
-];
+]);
 
 const items = ref([]);
 const total = ref(0);
@@ -46,7 +58,15 @@ const retention = ref(null);
 const offset = ref(0);
 const reachedStart = ref(false);
 const hasOlder = computed(() => !reachedStart.value && items.value[0]?.floor > 1 && offset.value < total.value);
-const path = `/api/groups/${encodeURIComponent(props.group.group_id)}/featured-history`;
+const path = computed(() =>
+  `/api/groups/${encodeURIComponent(props.group.group_id)}/${props.memberMode ? "member-history" : "featured-history"}`
+);
+const profileBtnLabel = computed(() => {
+  if (!props.memberMode) return "👤 查看/生成画像";
+  if (props.hasProfile === true) return "👤 查看完整画像";
+  if (props.hasProfile === false) return "✨ 前往建档";
+  return "👤 查看/生成画像";
+});
 let controller;
 
 function manageMembers() {
@@ -98,7 +118,7 @@ async function fetchHistory(signal, older = false) {
   error.value = "";
   if (older) loadingMore.value = true;
   try {
-    const data = await api(`${path}?${params}`, { signal });
+    const data = await api(`${path.value}?${params}`, { signal });
     if (signal.aborted) return;
     total.value = data.total;
     retention.value = data.retention_days;
@@ -162,17 +182,26 @@ watch([keyword, selected, range, start, end, showReport], ([search], [prevSearch
 <template>
   <div class="modal">
     <div class="modal-backdrop" @click="$emit('close')"></div>
-    <div ref="dialog" class="modal-dialog history-dialog" tabindex="-1"
-      role="dialog" aria-modal="true" aria-label="精选群友">
+    <div ref="dialog" class="modal-dialog history-dialog" :class="{ 'is-single-member': memberMode }" tabindex="-1"
+      role="dialog" aria-modal="true" :aria-label="memberMode ? '群友历史发言' : '精选群友'">
       <div class="modal-header">
-        <h3>⭐ 精选群友 · {{ group.name }}</h3>
+        <div v-if="memberMode" class="history-member-head">
+          <ChatAvatar class="member-avatar" :identifier="selected" :name="activeMember?.name || selected" />
+          <div class="history-member-title">
+            <h3>{{ activeMember?.name || selected }}</h3>
+            <span class="muted small">
+              {{ group.name }}<template v-if="isNumericQq"> · QQ {{ selected }}</template>
+            </span>
+          </div>
+        </div>
+        <h3 v-else>⭐ 精选群友 · {{ group.name }}</h3>
         <div class="reader-actions">
-          <button type="button" class="btn btn-secondary btn-sm" @click="manageMembers">管理精选</button>
+          <button v-if="!memberMode" type="button" class="btn btn-secondary btn-sm" @click="manageMembers">管理精选</button>
           <button type="button" class="btn btn-ghost btn-sm" @click="$emit('close')">✕ 关闭</button>
         </div>
       </div>
-      <div class="history-layout">
-        <aside class="member-rail">
+      <div class="history-layout" :class="{ 'is-single-member': memberMode }">
+        <aside v-if="!memberMode" class="member-rail">
           <div class="member-find">
             <input v-model="memberSearch" type="text" :placeholder="`搜索 ${members.length} 位群友`" aria-label="搜索昵称或 QQ 号" />
           </div>
@@ -189,7 +218,10 @@ watch([keyword, selected, range, start, end, showReport], ([search], [prevSearch
 
         <div class="member-main">
           <div class="member-switch">
-            <strong>{{ activeMember?.name }} <span v-if="isBlocked" class="blocked-count">已屏蔽</span></strong>
+            <strong>
+              {{ memberMode ? `本群历史发言（共 ${total} 条）` : activeMember?.name }}
+              <span v-if="isBlocked" class="blocked-count">已屏蔽</span>
+            </strong>
             <div class="reader-actions">
               <button
                 type="button"
@@ -197,9 +229,9 @@ watch([keyword, selected, range, start, end, showReport], ([search], [prevSearch
                 title="跳转到群友画像页查看或生成长期个人画像"
                 @click="openMemberProfile"
               >
-                👤 查看/生成画像
+                {{ profileBtnLabel }}
               </button>
-              <div class="reader-mode-bar">
+              <div v-if="!memberMode || isFeaturedSender" class="reader-mode-bar">
                 <button type="button" class="mode-tab" :class="{ active: !showReport }" @click="showReport = false">历史发言</button>
                 <button type="button" class="mode-tab" :class="{ active: showReport }" @click="showReport = true">深度报告</button>
               </div>

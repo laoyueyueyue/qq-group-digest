@@ -128,14 +128,11 @@ class GroupService:
             "include_all": include_all,
         }
 
-    def featured_history(
-        self, group_id: str, sender: str, *, summary_id: Optional[int],
+    def _query_member_history(
+        self, group: WhitelistGroup, sender: str, *, summary_id: Optional[int],
         start_date: Optional[str], end_date: Optional[str], keyword: str, limit: int, offset: int,
     ) -> Optional[Dict[str, Any]]:
         cfg = self.cfg_mgr.config
-        group = cfg.get_group(group_id)
-        if not group or sender not in group.featured_senders:
-            return None
         source_id = None
         if summary_id is not None:
             summary = self.db.get_summary_by_id(summary_id)
@@ -158,6 +155,31 @@ class GroupService:
             item["floor"] = floor
             item["is_noise"] = is_pure_noise(item)
         return {"items": items, "total": total, "retention_days": cfg.schedule.retention_days}
+
+    def featured_history(
+        self, group_id: str, sender: str, *, summary_id: Optional[int],
+        start_date: Optional[str], end_date: Optional[str], keyword: str, limit: int, offset: int,
+    ) -> Optional[Dict[str, Any]]:
+        group = self.cfg_mgr.config.get_group(group_id)
+        if not group or sender not in group.featured_senders:
+            return None
+        return self._query_member_history(
+            group, sender, summary_id=summary_id, start_date=start_date, end_date=end_date,
+            keyword=keyword, limit=limit, offset=offset,
+        )
+
+    def member_history(
+        self, group_id: str, sender: str, *, summary_id: Optional[int],
+        start_date: Optional[str], end_date: Optional[str], keyword: str, limit: int, offset: int,
+    ) -> Optional[Dict[str, Any]]:
+        group = self.cfg_mgr.config.get_group(group_id)
+        clean_sender = str(sender or "").strip()
+        if not group or not group.enabled or not clean_sender:
+            return None
+        return self._query_member_history(
+            group, clean_sender, summary_id=summary_id, start_date=start_date, end_date=end_date,
+            keyword=keyword, limit=limit, offset=offset,
+        )
 
     @staticmethod
     def _merge_members_with_roster(
