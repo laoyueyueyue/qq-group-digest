@@ -41,6 +41,7 @@ class OneBotHub:
         if self.media_service is not None:
             self.media_service.set_onebot_image_resolver(self.resolve_image_readonly)
             self.media_service.set_onebot_record_resolver(self.resolve_record_readonly)
+            self.media_service.set_onebot_msg_resolver(self.resolve_msg_readonly)
         self.puller = HistoryPuller(
             cfg_mgr=cfg_mgr,
             get_db=lambda: self.db,
@@ -92,6 +93,8 @@ class OneBotHub:
 
     async def _on_connected(self) -> None:
         pre_connect_map = self.puller.record_pre_connect_snapshot()
+        if self.media_service is not None:
+            self.media_service.resume_pending_from_db()
         if self.cfg_mgr.config.onebot.auto_pull_history_on_connect:
             asyncio.create_task(
                 self.pull_all_whitelisted_history(pre_connect_latest_ts=pre_connect_map)
@@ -267,6 +270,18 @@ class OneBotHub:
         if fmt:
             params["out_format"] = fmt
         resp = await self.call_action("get_record", params, timeout=15.0)
+        if not resp or resp.get("status") == "failed":
+            return None
+        data = resp.get("data")
+        return data if isinstance(data, dict) else None
+
+    async def resolve_msg_readonly(self, message_id: str) -> Optional[Dict[str, Any]]:
+        """只读调用 OneBot get_msg 刷新原始消息段（用于过期媒体链接兜底），绝不外发任何消息。"""
+        raw = str(message_id or "").strip()
+        if not raw or not self.is_connected:
+            return None
+        msg_val: Any = int(raw) if (raw.isdigit() or (raw.startswith("-") and raw[1:].isdigit())) else raw
+        resp = await self.call_action("get_msg", {"message_id": msg_val}, timeout=10.0)
         if not resp or resp.get("status") == "failed":
             return None
         data = resp.get("data")

@@ -3,7 +3,9 @@ import { computed, ref, watch } from "vue";
 import ChatTimeline from "./ChatTimeline.vue";
 import {
   cancelTask,
+  openMediaBackfillModal,
   openMessagesPreviewModal,
+  refreshMediaQueueStatus,
   showToast,
   startPullTask,
   store,
@@ -47,6 +49,30 @@ function onIncludeAllChange(val) {
   openMessagesPreviewModal(modal.value.groupId, modal.value.groupName, val, modal.value.limit);
 }
 
+function onRefreshPreview() {
+  refreshMediaQueueStatus();
+  openMessagesPreviewModal(modal.value.groupId, modal.value.groupName, modal.value.includeAll, modal.value.limit);
+}
+
+function onOpenBackfillForGroup() {
+  const gid = modal.value.groupId;
+  const gname = modal.value.groupName;
+  openMediaBackfillModal({
+    groupId: gid,
+    groupName: gname,
+    onDone: async () => {
+      if (store.messagesModal.open && store.messagesModal.groupId === gid) {
+        await openMessagesPreviewModal(
+          store.messagesModal.groupId,
+          store.messagesModal.groupName,
+          store.messagesModal.includeAll,
+          store.messagesModal.limit
+        );
+      }
+    },
+  });
+}
+
 async function onPullGap(gf) {
   const minutes = Math.max(1, Math.round((gf.gapEndTs - gf.gapStartTs) / 60));
   showToast(`开始回填约 ${minutes} 分钟断层（温和节流分页，最多 10000 条）...`, "info");
@@ -86,6 +112,15 @@ async function onPullGap(gf) {
       <div class="modal-header">
         <h3>{{ titleText }}</h3>
         <div class="reader-actions">
+          <button
+            v-if="onebotConnected && /^\d+$/.test(modal.groupId)"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            title="补拉本群近期缺失的图片/语音，或重试此前下载失败的媒体"
+            @click="onOpenBackfillForGroup"
+          >
+            🖼️ 补拉缺失图片/语音
+          </button>
           <select
             :value="modal.limit"
             style="width: auto; padding: 5px 10px; font-size: 12.5px;"
@@ -133,6 +168,12 @@ async function onPullGap(gf) {
           <div v-else-if="modal.activePullWarning" class="modal-pull-banner is-warning" role="alert">
             <span>{{ modal.activePullWarning }}</span>
             <button type="button" class="btn btn-ghost btn-sm" @click="dismissPullWarning">✕ 知道了</button>
+          </div>
+          <div v-if="store.mediaQueue.pending_total > 0" class="modal-pull-banner is-media-queue" role="status">
+            <span>
+              🖼️ 媒体后台收纳中：队列剩余 {{ store.mediaQueue.pending_total }} 项（下载完成后刷新即可看到新图片/语音）
+            </span>
+            <button type="button" class="btn btn-ghost btn-sm" @click="onRefreshPreview">🔄 刷新</button>
           </div>
         </template>
       </ChatTimeline>

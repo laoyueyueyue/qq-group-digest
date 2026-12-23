@@ -113,16 +113,30 @@ def _is_sticker_image_segment(sdata: Dict[str, Any]) -> bool:
     return False
 
 
+def normalize_onebot_group_event(raw_msg: Dict[str, Any], group_id: str) -> Dict[str, Any]:
+    """将 get_group_msg_history / get_msg 返回的消息对象规范化为标准群消息事件字典。"""
+    event_like = dict(raw_msg or {})
+    if not str(event_like.get("post_type") or "").strip():
+        event_like["post_type"] = "message"
+    if not str(event_like.get("message_type") or "").strip():
+        event_like["message_type"] = "group"
+    if not str(event_like.get("group_id") or "").strip() and str(group_id or "").strip():
+        event_like["group_id"] = str(group_id).strip()
+    return event_like
+
+
 def extract_onebot_media_candidates(
     event: Dict[str, Any],
     *,
     include_images: bool = True,
     include_audio: bool = True,
+    allow_raw_message: bool = False,
 ) -> List[Dict[str, Any]]:
     """从 OneBot v11 群消息事件中按顺序提取图片与语音候选列表，保证单条消息内 media_index 唯一不冲突。"""
-    post_type = event.get("post_type")
-    if post_type not in ("message", "message_sent") or event.get("message_type") != "group":
-        return []
+    if not allow_raw_message:
+        post_type = event.get("post_type")
+        if post_type not in ("message", "message_sent") or event.get("message_type") != "group":
+            return []
 
     segments = _extract_event_segments(event)
     candidates: List[Dict[str, Any]] = []
@@ -140,12 +154,13 @@ def extract_onebot_media_candidates(
                 continue
             source_url = str(sdata.get("url") or "").strip()
             file_key = str(sdata.get("file") or "").strip()
-            original_name = str(sdata.get("filename") or sdata.get("file") or "").strip()
+            local_path = str(sdata.get("path") or "").strip()
+            original_name = str(sdata.get("filename") or sdata.get("file") or local_path or "").strip()
             try:
                 file_size_hint = int(sdata.get("file_size") or 0)
             except (TypeError, ValueError):
                 file_size_hint = 0
-            if not source_url and not file_key:
+            if not source_url and not file_key and not local_path:
                 continue
             if include_images:
                 candidates.append(
@@ -154,6 +169,7 @@ def extract_onebot_media_candidates(
                         "media_type": "image",
                         "source_url": source_url,
                         "file_key": file_key,
+                        "local_path": local_path,
                         "original_name": original_name[:255],
                         "file_size_hint": max(0, file_size_hint),
                     }
@@ -162,7 +178,8 @@ def extract_onebot_media_candidates(
         elif stype == "record":
             source_url = str(sdata.get("url") or "").strip()
             file_key = str(sdata.get("file") or "").strip()
-            original_name = str(sdata.get("filename") or sdata.get("file") or "").strip()
+            local_path = str(sdata.get("path") or "").strip()
+            original_name = str(sdata.get("filename") or sdata.get("file") or local_path or "").strip()
             try:
                 file_size_hint = int(sdata.get("file_size") or 0)
             except (TypeError, ValueError):
@@ -172,7 +189,7 @@ def extract_onebot_media_candidates(
                 duration_hint = float(raw_dur or 0)
             except (TypeError, ValueError):
                 duration_hint = 0.0
-            if not source_url and not file_key:
+            if not source_url and not file_key and not local_path:
                 continue
             if include_audio:
                 candidates.append(
@@ -181,6 +198,7 @@ def extract_onebot_media_candidates(
                         "media_type": "audio",
                         "source_url": source_url,
                         "file_key": file_key,
+                        "local_path": local_path,
                         "original_name": original_name[:255],
                         "file_size_hint": max(0, file_size_hint),
                         "duration_hint": max(0.0, duration_hint),

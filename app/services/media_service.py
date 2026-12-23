@@ -54,7 +54,12 @@ LONG_SCREENSHOT_MAX_HEIGHT = 12000
 WEBP_QUALITY = 78
 ANIMATED_STICKER_MAX_EDGE = 320
 DEFAULT_MAX_CONCURRENCY = 3
-DEFAULT_QUEUE_MAXSIZE = 2000
+DEFAULT_QUEUE_MAXSIZE = 4096
+DEFAULT_DOWNLOAD_MAX_RETRIES = 2
+DEFAULT_RETRY_BACKOFF_BASE = 0.5
+_DB_PUMP_BATCH_SIZE = 100
+_PERMANENT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 410, 451})
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
 _AUDIO_EXT_MIME_MAP = {
     ".mp3": ("audio/mpeg", ".mp3"),
@@ -575,25 +580,39 @@ class MediaService:
         *,
         resolve_onebot_image: Optional[Callable[[str], Awaitable[Optional[Dict[str, Any]]]]] = None,
         resolve_onebot_record: Optional[Callable[[str, str], Awaitable[Optional[Dict[str, Any]]]]] = None,
+        resolve_onebot_msg: Optional[Callable[[str], Awaitable[Optional[Dict[str, Any]]]]] = None,
         on_audio_ready: Optional[Callable[[int], Any]] = None,
         download_fn: Optional[Callable[[str], Awaitable[Optional[bytes]]]] = None,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         queue_maxsize: int = DEFAULT_QUEUE_MAXSIZE,
+        download_max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
+        retry_backoff_base: float = DEFAULT_RETRY_BACKOFF_BASE,
     ):
         self.cfg_mgr = cfg_mgr
         self.db = db
         self.media_dir = Path(media_dir)
         self._resolve_onebot_image = resolve_onebot_image
         self._resolve_onebot_record = resolve_onebot_record
+        self._resolve_onebot_msg = resolve_onebot_msg
         self._on_audio_ready = on_audio_ready
         self._download_fn = download_fn
         self.max_concurrency = max(1, int(max_concurrency))
-        self.queue_maxsize = max(16, int(queue_maxsize))
+        self.queue_maxsize = max(1, int(queue_maxsize))
+        self.download_max_retries = max(0, int(download_max_retries))
+        self.retry_backoff_base = max(0.0, float(retry_backoff_base))
 
         self._queue: Optional[asyncio.Queue[Dict[str, Any]]] = None
         self._workers: List[asyncio.Task[Any]] = []
+        self._db_pump_task: Optional[asyncio.Task[Any]] = None
+        self._db_pump_event: Optional[asyncio.Event] = None
         self._running = False
         self._blob_lock = threading.Lock()
+
+        self._queued_ids: set[int] = set()
+        self._active_ids: set[int] = set()
+        self._overflow_ids: set[int] = set()
+        self._overflow_meta: Dict[int, Dict[str, Any]] = {}
+        self._resume_db_pending: bool = False
 
         self.completed_count: int = 0
         self.failed_count: int = 0
@@ -621,6 +640,11 @@ class MediaService:
     ) -> None:
         self._resolve_onebot_record = resolver
 
+    def set_onebot_msg_resolver(
+        self, resolver: Optional[Callable[[str], Awaitable[Optional[Dict[str, Any]]]]]
+    ) -> None:
+        self._resolve_onebot_msg = resolver
+
     def set_audio_ready_callback(self, callback: Optional[Callable[[int], Any]]) -> None:
         self._on_audio_ready = callback
 
@@ -637,66 +661,141 @@ class MediaService:
             return self.is_group_audio_saving_enabled(group_id)
         return self.is_group_image_saving_enabled(group_id)
 
+    def _signal_db_pump(self) -> None:
+        if self._db_pump_event is not None:
+            self._db_pump_event.set()
+
+    def resume_pending_from_db(self) -> None:
+        """在协议端就绪或手动续传时，唤醒后台 Pump 分批接续消费数据库中遗留的 pending 记录。"""
+        self._resume_db_pending = True
+        self._signal_db_pump()
+
     async def start(self) -> None:
         if self._running:
             return
         self.media_dir.mkdir(parents=True, exist_ok=True)
         self._queue = asyncio.Queue(maxsize=self.queue_maxsize)
+        self._db_pump_event = asyncio.Event()
+        self._queued_ids.clear()
+        self._active_ids.clear()
         self._running = True
         self._workers = [
             asyncio.create_task(self._worker_loop(i), name=f"media-worker-{i}")
             for i in range(self.max_concurrency)
         ]
+        self._db_pump_task = asyncio.create_task(self._db_pump_loop(), name="media-db-pump")
+        if self._overflow_ids or self._resume_db_pending:
+            self._signal_db_pump()
 
     async def stop(self) -> None:
         self._running = False
-        for task in self._workers:
+        tasks: List[asyncio.Task[Any]] = list(self._workers)
+        if self._db_pump_task is not None:
+            tasks.append(self._db_pump_task)
+        for task in tasks:
             if not task.done():
                 task.cancel()
-        if self._workers:
-            await asyncio.gather(*self._workers, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._workers = []
+        self._db_pump_task = None
+        self._db_pump_event = None
         self._queue = None
+        self._queued_ids.clear()
+        self._active_ids.clear()
 
     async def drain(self, timeout: float = 10.0) -> None:
-        """等待当前队列中的任务全部处理完毕（便于测试与优雅关闭）。"""
+        """等待内存队列、当前在途任务与溢出回落至 DB 的 pending 任务全部处理完毕。"""
         if self._queue is None:
             return
-        await asyncio.wait_for(self._queue.join(), timeout=timeout)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.1, float(timeout))
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("等待媒体下载队列排空超时")
+            await asyncio.wait_for(self._queue.join(), timeout=remaining)
+            if (
+                not self._overflow_ids
+                and not self._active_ids
+                and not self._resume_db_pending
+                and self._queue.empty()
+            ):
+                return
+            self._signal_db_pump()
+            await asyncio.sleep(min(0.02, max(0.001, deadline - loop.time())))
 
     def queue_size(self) -> int:
         return self._queue.qsize() if self._queue is not None else 0
 
-    def enqueue_event_media(
+    def get_queue_status(self) -> Dict[str, Any]:
+        """返回实时后台媒体下载队列与本地数据库媒体健康度统计。"""
+        db_stats = self.db.media.get_stats()
+        in_mem = self.queue_size()
+        in_flight = len(self._active_ids)
+        overflow = len(self._overflow_ids)
+        db_pending = int(db_stats.get("pending_count") or 0)
+        pending_total = max(in_mem + in_flight + overflow, db_pending if (self._resume_db_pending or in_mem or in_flight or overflow) else 0)
+        return {
+            "running": self._running,
+            "in_memory_queued": in_mem,
+            "in_flight": in_flight,
+            "overflow_pending": overflow,
+            "db_pending": db_pending,
+            "pending_total": pending_total,
+            "ready_count": int(db_stats.get("ready_count") or 0),
+            "pending_count": db_pending,
+            "failed_count": int(db_stats.get("failed_count") or 0),
+            "image_count": int(db_stats.get("image_count") or 0),
+            "audio_count": int(db_stats.get("audio_count") or 0),
+            "audio_transcribed_count": int(db_stats.get("audio_transcribed_count") or 0),
+            "session_completed": self.completed_count,
+            "session_failed": self.failed_count,
+            "session_skipped_sticker": self.skipped_sticker_count,
+        }
+
+    def enqueue_event_media_detailed(
         self, group_id: str, message_id: str, event: Dict[str, Any]
-    ) -> int:
-        """从 OneBot 事件提取图片与语音候选并按群开关异步入队，返回本次实际入队数。"""
+    ) -> Dict[str, int]:
+        """从 OneBot 事件提取图片与语音候选并按群开关异步入队，返回分类入队统计。"""
         gid = str(group_id or "").strip()
         mid = str(message_id or "").strip()
         if not gid or not mid:
-            return 0
+            return {"total": 0, "images": 0, "audio": 0}
         save_img = self.is_group_image_saving_enabled(gid)
         save_aud = self.is_group_audio_saving_enabled(gid)
         if not save_img and not save_aud:
-            return 0
+            return {"total": 0, "images": 0, "audio": 0}
         candidates = extract_onebot_media_candidates(
             event,
             include_images=save_img,
             include_audio=save_aud,
         )
         if not candidates:
-            return 0
-        return self.enqueue_candidates(gid, mid, candidates)
+            return {"total": 0, "images": 0, "audio": 0}
+        return self.enqueue_candidates_detailed(gid, mid, candidates)
 
-    def enqueue_candidates(
-        self, group_id: str, message_id: str, candidates: List[Dict[str, Any]]
+    def enqueue_event_media(
+        self, group_id: str, message_id: str, event: Dict[str, Any]
     ) -> int:
+        """从 OneBot 事件提取图片与语音候选并按群开关异步入队，返回本次实际入队总数。"""
+        return self.enqueue_event_media_detailed(group_id, message_id, event)["total"]
+
+    def enqueue_candidates_detailed(
+        self,
+        group_id: str,
+        message_id: str,
+        candidates: List[Dict[str, Any]],
+        *,
+        reset_failed: bool = False,
+    ) -> Dict[str, int]:
         gid = str(group_id or "").strip()
         mid = str(message_id or "").strip()
         if not gid or not mid or not candidates:
-            return 0
+            return {"total": 0, "images": 0, "audio": 0}
 
-        enqueued = 0
+        enqueued_images = 0
+        enqueued_audio = 0
         for cand in candidates:
             media_type = str(cand.get("media_type") or "image").strip().lower()
             if not self.is_group_media_type_enabled(gid, media_type):
@@ -704,6 +803,7 @@ class MediaService:
             media_index = int(cand.get("media_index") or 0)
             source_url = str(cand.get("source_url") or "").strip()
             file_key = str(cand.get("file_key") or "").strip()
+            local_path = str(cand.get("local_path") or "").strip()
             original_name = str(cand.get("original_name") or "").strip()
             file_size_hint = int(cand.get("file_size_hint") or 0)
             try:
@@ -716,10 +816,13 @@ class MediaService:
                 mid,
                 media_index,
                 media_type=media_type,
-                original_name=original_name,
+                original_name=original_name or file_key,
                 source_url=source_url,
+                reset_failed=reset_failed,
             )
             if status == "ready":
+                continue
+            if media_id in self._queued_ids or media_id in self._active_ids:
                 continue
 
             job = {
@@ -730,27 +833,145 @@ class MediaService:
                 "media_index": media_index,
                 "source_url": source_url,
                 "file_key": file_key,
+                "local_path": local_path,
                 "original_name": original_name,
                 "file_size_hint": file_size_hint,
                 "duration_hint": duration_hint,
             }
 
+            queued = False
             if self._queue is not None and self._running:
                 try:
                     self._queue.put_nowait(job)
-                    enqueued += 1
+                    self._queued_ids.add(media_id)
+                    queued = True
                 except asyncio.QueueFull:
-                    logger.warning("媒体下载队列已满 (%d)，跳过入队 %s/%s#%d", self.queue_maxsize, gid, mid, media_index)
-                    self.db.media.mark_failed(media_id)
+                    # 内存队列满时绝不丢弃也不标 failed：保留 DB pending 状态，由后台 Pump 分批接续消费
+                    self._overflow_meta[media_id] = {
+                        "file_key": file_key,
+                        "local_path": local_path,
+                        "file_size_hint": file_size_hint,
+                        "duration_hint": duration_hint,
+                    }
+                    if media_id not in self._overflow_ids:
+                        self._overflow_ids.add(media_id)
+                        queued = True
+                        if len(self._overflow_ids) == 1 or len(self._overflow_ids) % 200 == 0:
+                            logger.info(
+                                "媒体内存队列已达水位 (%d)，已回落至 SQLite pending 等待后台接续消费 (overflow=%d)",
+                                self.queue_maxsize,
+                                len(self._overflow_ids),
+                            )
+                    self._signal_db_pump()
             else:
                 # 若在未显式 start() 的事件循环中调用，按轻量后台任务执行
                 try:
                     loop = asyncio.get_running_loop()
-                    loop.create_task(self.process_job(job))
-                    enqueued += 1
+                    self._active_ids.add(media_id)
+                    loop.create_task(self._run_unmanaged_job(job))
+                    queued = True
                 except RuntimeError:
                     pass
-        return enqueued
+
+            if queued:
+                if media_type == "audio":
+                    enqueued_audio += 1
+                else:
+                    enqueued_images += 1
+        return {
+            "total": enqueued_images + enqueued_audio,
+            "images": enqueued_images,
+            "audio": enqueued_audio,
+        }
+
+    def enqueue_candidates(
+        self, group_id: str, message_id: str, candidates: List[Dict[str, Any]]
+    ) -> int:
+        return self.enqueue_candidates_detailed(group_id, message_id, candidates)["total"]
+
+    async def _run_unmanaged_job(self, job: Dict[str, Any]) -> None:
+        media_id = int(job.get("media_id") or 0)
+        try:
+            await self.process_job(job)
+        finally:
+            self._active_ids.discard(media_id)
+
+    async def _db_pump_loop(self) -> None:
+        """后台溢出回落泵：当内存队列出现空位时，分批从 SQLite 拉取 pending 媒体接续下载。"""
+        assert self._db_pump_event is not None
+        while self._running:
+            try:
+                await self._db_pump_event.wait()
+            except asyncio.CancelledError:
+                break
+            self._db_pump_event.clear()
+
+            while self._running and self._queue is not None and (self._overflow_ids or self._resume_db_pending):
+                avail = self.queue_maxsize - self._queue.qsize()
+                if avail <= 0:
+                    break
+                batch_limit = min(avail, _DB_PUMP_BATCH_SIZE)
+                exclude = self._queued_ids | self._active_ids
+
+                if self._overflow_ids:
+                    eligible = sorted(i for i in self._overflow_ids if i not in exclude)
+                    if not eligible:
+                        break
+                    chunk_ids = eligible[:batch_limit]
+                    rows = self.db.media.list_pending_batch(
+                        limit=batch_limit,
+                        exclude_ids=exclude,
+                        only_ids=chunk_ids,
+                    )
+                    returned_ids = {int(r["id"]) for r in rows}
+                    for cid in chunk_ids:
+                        if cid not in returned_ids:
+                            self._overflow_ids.discard(cid)
+                            self._overflow_meta.pop(cid, None)
+                    if not rows:
+                        continue
+                else:
+                    rows = self.db.media.list_pending_batch(
+                        limit=batch_limit,
+                        exclude_ids=exclude,
+                    )
+                    if not rows:
+                        if not exclude:
+                            self._resume_db_pending = False
+                        break
+
+                pushed = 0
+                for row in rows:
+                    media_id = int(row["id"])
+                    meta = self._overflow_meta.pop(media_id, {})
+                    self._overflow_ids.discard(media_id)
+                    job = {
+                        "media_id": media_id,
+                        "media_type": str(row.get("media_type") or "image"),
+                        "group_id": str(row.get("group_id") or ""),
+                        "message_id": str(row.get("message_id") or ""),
+                        "media_index": int(row.get("media_index") or 0),
+                        "source_url": str(row.get("source_url") or ""),
+                        "file_key": str(meta.get("file_key") or row.get("original_name") or ""),
+                        "local_path": str(meta.get("local_path") or ""),
+                        "original_name": str(row.get("original_name") or ""),
+                        "file_size_hint": int(meta.get("file_size_hint") or 0),
+                        "duration_hint": float(meta.get("duration_hint") or 0.0),
+                    }
+                    try:
+                        self._queue.put_nowait(job)
+                        self._queued_ids.add(media_id)
+                        pushed += 1
+                    except asyncio.QueueFull:
+                        if meta:
+                            self._overflow_meta[media_id] = meta
+                        self._overflow_ids.add(media_id)
+                        break
+
+                if pushed == 0:
+                    break
+                # 让出事件循环给 worker 及时消费
+                await asyncio.sleep(0)
 
     async def _worker_loop(self, worker_idx: int) -> None:
         assert self._queue is not None
@@ -759,52 +980,202 @@ class MediaService:
                 job = await self._queue.get()
             except asyncio.CancelledError:
                 break
+            media_id = int(job.get("media_id") or 0)
+            self._queued_ids.discard(media_id)
+            if media_id:
+                self._active_ids.add(media_id)
             try:
                 await self.process_job(job)
             except asyncio.CancelledError:
+                if media_id:
+                    self._active_ids.discard(media_id)
                 self._queue.task_done()
                 raise
             except Exception as exc:
-                logger.warning("媒体下载 Worker #%d 异常: %r", worker_idx, exc)
-                if job.get("media_id"):
-                    self.db.media.mark_failed(int(job["media_id"]))
+                logger.warning(
+                    "媒体下载 Worker #%d 异常 (group=%s, msg=%s#%s): %r",
+                    worker_idx,
+                    job.get("group_id"),
+                    job.get("message_id"),
+                    job.get("media_index"),
+                    exc,
+                )
+                if media_id:
+                    self.db.media.mark_failed(media_id)
                 self.failed_count += 1
             finally:
+                if media_id:
+                    self._active_ids.discard(media_id)
                 self._queue.task_done()
+                if self._overflow_ids or self._resume_db_pending:
+                    self._signal_db_pump()
+
+    async def _download_http_bytes_detailed(
+        self, url: str, *, max_bytes: int = MAX_IMAGE_DOWNLOAD_BYTES
+    ) -> Tuple[Optional[bytes], str]:
+        """带瞬断退避重试的 HTTP 下载，区分 404/403/410 永久过期与超时/5xx 瞬断。"""
+        if self._download_fn is not None:
+            last_reason = "download_returned_none"
+            for attempt in range(self.download_max_retries + 1):
+                try:
+                    data = await self._download_fn(url)
+                except (httpx.HTTPError, TimeoutError, ConnectionError, OSError) as exc:
+                    last_reason = f"transient_{type(exc).__name__}"
+                    if attempt < self.download_max_retries:
+                        backoff = self.retry_backoff_base * (2**attempt)
+                        logger.debug(
+                            "媒体下载瞬断 (%s, attempt=%d/%d)，%.2fs 后重试: %s",
+                            last_reason,
+                            attempt + 1,
+                            self.download_max_retries + 1,
+                            backoff,
+                            url[:120],
+                        )
+                        if backoff > 0:
+                            await asyncio.sleep(backoff)
+                        continue
+                    logger.warning("媒体下载多次重试仍失败 (%s): %s", last_reason, url[:120])
+                    return None, last_reason
+                except Exception as exc:
+                    logger.warning("媒体下载异常 (%s): %s", type(exc).__name__, url[:120])
+                    return None, f"error_{type(exc).__name__}"
+
+                if data is None:
+                    return None, "download_returned_none"
+                if len(data) > max_bytes:
+                    logger.info("跳过超大媒体 (大小 %d > %d)", len(data), max_bytes)
+                    return None, "too_large"
+                return data, "ok"
+            return None, last_reason
+
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None, "invalid_url"
+
+        timeout = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
+        last_reason = "download_failed"
+        for attempt in range(self.download_max_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                    async with client.stream("GET", url) as resp:
+                        code = int(resp.status_code)
+                        if code in _PERMANENT_HTTP_STATUSES:
+                            logger.info("媒体链接不可用或已过期 (HTTP %d，不再重试): %s", code, url[:120])
+                            return None, f"http_{code}_expired"
+                        if code in _RETRYABLE_HTTP_STATUSES:
+                            last_reason = f"http_{code}"
+                            if attempt < self.download_max_retries:
+                                backoff = self.retry_backoff_base * (2**attempt)
+                                logger.debug(
+                                    "媒体下载遇到瞬时状态 HTTP %d (attempt=%d/%d)，%.2fs 后重试: %s",
+                                    code,
+                                    attempt + 1,
+                                    self.download_max_retries + 1,
+                                    backoff,
+                                    url[:120],
+                                )
+                                if backoff > 0:
+                                    await asyncio.sleep(backoff)
+                                continue
+                            logger.warning("媒体下载持续返回 HTTP %d: %s", code, url[:120])
+                            return None, last_reason
+                        if code != 200:
+                            logger.info("媒体下载返回非 200 状态 (HTTP %d): %s", code, url[:120])
+                            return None, f"http_{code}"
+
+                        cl = resp.headers.get("content-length")
+                        if cl and cl.isdigit() and int(cl) > max_bytes:
+                            logger.info("跳过超大媒体 (Content-Length=%s > %d)", cl, max_bytes)
+                            return None, "too_large"
+                        buf = bytearray()
+                        async for chunk in resp.aiter_bytes(chunk_size=65536):
+                            buf.extend(chunk)
+                            if len(buf) > max_bytes:
+                                logger.info("跳过超大媒体 (流式大小超过 %d 字节)", max_bytes)
+                                return None, "too_large"
+                        return bytes(buf), "ok"
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, OSError) as exc:
+                last_reason = f"http_{type(exc).__name__}"
+                if attempt < self.download_max_retries:
+                    backoff = self.retry_backoff_base * (2**attempt)
+                    logger.debug(
+                        "媒体 HTTP 下载瞬断 (%s, attempt=%d/%d)，%.2fs 后重试: %s",
+                        last_reason,
+                        attempt + 1,
+                        self.download_max_retries + 1,
+                        backoff,
+                        url[:120],
+                    )
+                    if backoff > 0:
+                        await asyncio.sleep(backoff)
+                    continue
+                logger.warning("媒体 HTTP 下载多次瞬断失败 (%s): %s (%s)", last_reason, url[:120], exc)
+                return None, last_reason
+            except Exception as exc:
+                logger.warning("下载媒体异常 (%s): %s", url[:120], exc)
+                return None, f"error_{type(exc).__name__}"
+        return None, last_reason
 
     async def _download_http_bytes(
         self, url: str, *, max_bytes: int = MAX_IMAGE_DOWNLOAD_BYTES
     ) -> Optional[bytes]:
-        if self._download_fn is not None:
-            data = await self._download_fn(url)
-            if data is None or len(data) > max_bytes:
+        data, _ = await self._download_http_bytes_detailed(url, max_bytes=max_bytes)
+        return data
+
+    async def _call_resolver_with_retry(
+        self,
+        label: str,
+        fn: Callable[[], Awaitable[Optional[Dict[str, Any]]]],
+        *,
+        max_retries: int = 1,
+    ) -> Optional[Dict[str, Any]]:
+        """协议端只读兜底（get_image / get_record / get_msg）轻量重试，仅对瞬断异常重试。"""
+        for attempt in range(max_retries + 1):
+            try:
+                return await fn()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempt < max_retries:
+                    backoff = self.retry_backoff_base * (2**attempt)
+                    logger.debug("调用 %s 瞬断 (attempt=%d/%d)，%.2fs 后重试: %s", label, attempt + 1, max_retries + 1, backoff, exc)
+                    if backoff > 0:
+                        await asyncio.sleep(backoff)
+                    continue
+                logger.warning("调用 %s 失败: %s", label, exc)
                 return None
-            return data
+        return None
 
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    async def _resolve_fresh_candidate_via_get_msg(
+        self,
+        message_id: str,
+        *,
+        media_type: str,
+        media_index: int,
+    ) -> Optional[Dict[str, Any]]:
+        """当 URL 过期或 file_key 失效时，通过只读 get_msg 刷新对应消息段的最新下载源。"""
+        mid = str(message_id or "").strip()
+        if not mid or self._resolve_onebot_msg is None:
             return None
-
-        timeout = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
-        try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-                async with client.stream("GET", url) as resp:
-                    if resp.status_code != 200:
-                        return None
-                    cl = resp.headers.get("content-length")
-                    if cl and cl.isdigit() and int(cl) > max_bytes:
-                        logger.info("跳过超大媒体 (Content-Length=%s > %d)", cl, max_bytes)
-                        return None
-                    buf = bytearray()
-                    async for chunk in resp.aiter_bytes(chunk_size=65536):
-                        buf.extend(chunk)
-                        if len(buf) > max_bytes:
-                            logger.info("跳过超大媒体 (流式大小超过 %d 字节)", max_bytes)
-                            return None
-                    return bytes(buf)
-        except Exception as exc:
-            logger.debug("下载媒体失败 (%s): %s", url[:120], exc)
+        resolved_msg = await self._call_resolver_with_retry(
+            f"get_msg({mid})",
+            lambda: self._resolve_onebot_msg(mid),  # type: ignore[misc]
+            max_retries=1,
+        )
+        if not isinstance(resolved_msg, dict):
             return None
+        cands = extract_onebot_media_candidates(
+            resolved_msg,
+            include_images=(media_type == "image"),
+            include_audio=(media_type == "audio"),
+            allow_raw_message=True,
+        )
+        if not cands:
+            return None
+        for c in cands:
+            if int(c.get("media_index") or 0) == int(media_index):
+                return c
+        return cands[0]
 
     @staticmethod
     def _read_local_file_safe(raw_path: str, *, max_bytes: int) -> Optional[bytes]:
@@ -829,7 +1200,7 @@ class MediaService:
     async def _extract_bytes_from_record_payload(
         self, resolved: Dict[str, Any], *, max_bytes: int = MAX_AUDIO_DOWNLOAD_BYTES
     ) -> Tuple[Optional[bytes], str]:
-        """兼容 OneBot get_record 返回 base64 / url / file 本地路径。"""
+        """兼容 OneBot get_record 返回 base64 / url / path / file 本地路径。"""
         b64_val = str(resolved.get("base64") or "").strip()
         if b64_val:
             try:
@@ -849,8 +1220,10 @@ class MediaService:
                 name_hint = str(resolved.get("file_name") or resolved.get("file") or alt_url)
                 return data, name_hint
 
-        local_file = str(resolved.get("file") or "").strip()
-        if local_file:
+        for key in ("path", "file"):
+            local_file = str(resolved.get(key) or "").strip()
+            if not local_file:
+                continue
             if local_file.startswith(("http://", "https://")):
                 data = await self._download_http_bytes(local_file, max_bytes=max_bytes)
                 if data:
@@ -861,73 +1234,203 @@ class MediaService:
                     return data, local_file
         return None, ""
 
-    async def _fetch_audio_bytes(
-        self, source_url: str, file_key: str, original_name: str = ""
+    async def _extract_bytes_from_image_payload(
+        self,
+        resolved: Dict[str, Any],
+        *,
+        skip_urls: Optional[set[str]] = None,
+        max_bytes: int = MAX_IMAGE_DOWNLOAD_BYTES,
     ) -> Tuple[Optional[bytes], str]:
-        """优先调用 OneBot get_record(mp3 → wav)，失败则优雅回退事件自带 URL 或本地路径。"""
+        """兼容 OneBot get_image 返回 base64 / url / path / file 本地路径。"""
+        b64_val = str(resolved.get("base64") or "").strip()
+        if b64_val:
+            try:
+                if "," in b64_val and b64_val.startswith("data:"):
+                    b64_val = b64_val.split(",", 1)[1]
+                raw = base64.b64decode(b64_val, validate=False)
+                if raw and len(raw) <= max_bytes and detect_image_magic(raw) is not None:
+                    return raw, "ok"
+            except Exception:
+                pass
+
+        last_reason = "get_image_empty"
+        alt_url = str(resolved.get("url") or "").strip()
+        if alt_url and (not skip_urls or alt_url not in skip_urls):
+            data, reason = await self._download_http_bytes_detailed(alt_url, max_bytes=max_bytes)
+            if data is not None:
+                return data, "ok"
+            last_reason = reason
+
+        for key in ("path", "file"):
+            local_file = str(resolved.get(key) or "").strip()
+            if not local_file:
+                continue
+            if local_file.startswith(("http://", "https://")):
+                if not skip_urls or local_file not in skip_urls:
+                    data, reason = await self._download_http_bytes_detailed(local_file, max_bytes=max_bytes)
+                    if data is not None:
+                        return data, "ok"
+                    last_reason = reason
+            else:
+                raw = self._read_local_file_safe(local_file, max_bytes=max_bytes)
+                if raw and detect_image_magic(raw) is not None:
+                    return raw, "ok"
+        return None, last_reason
+
+    async def _fetch_audio_bytes(
+        self,
+        source_url: str,
+        file_key: str,
+        original_name: str = "",
+        *,
+        local_path: str = "",
+        message_id: str = "",
+        media_index: int = 0,
+        allow_get_msg_fallback: bool = True,
+    ) -> Tuple[Optional[bytes], str, str]:
+        """优先调用 OneBot get_record(mp3 → wav)，失败则优雅回退本机路径 / 事件 URL / 只读 get_msg 兜底。"""
+        last_reason = "no_source"
         if file_key and self._resolve_onebot_record is not None:
             for out_fmt in ("mp3", "wav"):
-                try:
-                    resolved = await self._resolve_onebot_record(file_key, out_fmt)
-                except Exception as exc:
-                    logger.debug("调用 get_record(%s, %s) 失败: %s", file_key, out_fmt, exc)
-                    resolved = None
+                resolved = await self._call_resolver_with_retry(
+                    f"get_record({file_key}, {out_fmt})",
+                    lambda fk=file_key, fmt=out_fmt: self._resolve_onebot_record(fk, fmt),  # type: ignore[misc]
+                    max_retries=1,
+                )
                 if isinstance(resolved, dict):
                     raw, hint_name = await self._extract_bytes_from_record_payload(resolved)
                     if raw:
-                        return raw, hint_name or original_name or f"record.{out_fmt}"
+                        return raw, hint_name or original_name or f"record.{out_fmt}", "ok"
+            last_reason = "get_record_failed"
+
+        if local_path:
+            data = self._read_local_file_safe(local_path, max_bytes=MAX_AUDIO_DOWNLOAD_BYTES)
+            if data:
+                return data, original_name or local_path, "ok"
 
         if source_url:
             if source_url.startswith(("http://", "https://")):
-                data = await self._download_http_bytes(source_url, max_bytes=MAX_AUDIO_DOWNLOAD_BYTES)
+                data, reason = await self._download_http_bytes_detailed(source_url, max_bytes=MAX_AUDIO_DOWNLOAD_BYTES)
                 if data:
-                    return data, original_name or source_url
+                    return data, original_name or source_url, "ok"
+                last_reason = reason
             else:
                 data = self._read_local_file_safe(source_url, max_bytes=MAX_AUDIO_DOWNLOAD_BYTES)
                 if data:
-                    return data, original_name or source_url
+                    return data, original_name or source_url, "ok"
 
         if file_key:
             if file_key.startswith(("http://", "https://")):
-                data = await self._download_http_bytes(file_key, max_bytes=MAX_AUDIO_DOWNLOAD_BYTES)
+                data, reason = await self._download_http_bytes_detailed(file_key, max_bytes=MAX_AUDIO_DOWNLOAD_BYTES)
                 if data:
-                    return data, original_name or file_key
-            data = self._read_local_file_safe(file_key, max_bytes=MAX_AUDIO_DOWNLOAD_BYTES)
-            if data:
-                return data, original_name or file_key
-        return None, original_name
+                    return data, original_name or file_key, "ok"
+                last_reason = reason
+            else:
+                data = self._read_local_file_safe(file_key, max_bytes=MAX_AUDIO_DOWNLOAD_BYTES)
+                if data:
+                    return data, original_name or file_key, "ok"
 
-    async def _fetch_candidate_bytes(self, source_url: str, file_key: str) -> Optional[bytes]:
+        if allow_get_msg_fallback and message_id and self._resolve_onebot_msg is not None:
+            refreshed = await self._resolve_fresh_candidate_via_get_msg(
+                message_id, media_type="audio", media_index=media_index
+            )
+            if refreshed:
+                new_url = str(refreshed.get("source_url") or "").strip()
+                new_key = str(refreshed.get("file_key") or "").strip()
+                new_path = str(refreshed.get("local_path") or "").strip()
+                new_name = str(refreshed.get("original_name") or original_name).strip()
+                if (new_url and new_url != source_url) or (new_key and new_key != file_key) or (new_path and new_path != local_path):
+                    raw, hint_name, reason = await self._fetch_audio_bytes(
+                        new_url if new_url != source_url else "",
+                        new_key if new_key != file_key else "",
+                        new_name,
+                        local_path=new_path if new_path != local_path else "",
+                        message_id=message_id,
+                        media_index=media_index,
+                        allow_get_msg_fallback=False,
+                    )
+                    if raw:
+                        return raw, hint_name, "ok"
+                    last_reason = reason
+        return None, original_name, last_reason
+
+    async def _fetch_candidate_bytes(
+        self,
+        source_url: str,
+        file_key: str,
+        *,
+        local_path: str = "",
+        message_id: str = "",
+        media_index: int = 0,
+        allow_get_msg_fallback: bool = True,
+    ) -> Tuple[Optional[bytes], str]:
+        tried_urls: set[str] = set()
+        last_reason = "no_source"
+
         if source_url:
-            data = await self._download_http_bytes(source_url)
-            if data is not None:
-                return data
+            if source_url.startswith(("http://", "https://")):
+                tried_urls.add(source_url)
+                data, reason = await self._download_http_bytes_detailed(source_url)
+                if data is not None:
+                    return data, "ok"
+                last_reason = reason
+            else:
+                raw = self._read_local_file_safe(source_url, max_bytes=MAX_IMAGE_DOWNLOAD_BYTES)
+                if raw and detect_image_magic(raw) is not None:
+                    return raw, "ok"
 
-        # 必要时只读调用 OneBot get_image 兜底获取最新下载链接
-        if file_key and self._resolve_onebot_image is not None:
-            try:
-                resolved = await self._resolve_onebot_image(file_key)
-            except Exception as exc:
-                logger.debug("调用 get_image(%s) 失败: %s", file_key, exc)
-                resolved = None
-            if isinstance(resolved, dict):
-                alt_url = str(resolved.get("url") or "").strip()
-                if alt_url and alt_url != source_url:
-                    data = await self._download_http_bytes(alt_url)
+        # 优先检查事件中直接提供的本机缓存路径（path 或 file 本身是本机有效路径）
+        for cand_local in (local_path, file_key):
+            if not cand_local:
+                continue
+            if cand_local.startswith(("http://", "https://")):
+                if cand_local not in tried_urls:
+                    tried_urls.add(cand_local)
+                    data, reason = await self._download_http_bytes_detailed(cand_local)
                     if data is not None:
-                        return data
-                # 部分协议端（如 NapCat）可能直接返回本机已缓存图片路径
-                local_file = str(resolved.get("file") or "").strip()
-                if local_file:
-                    p = Path(local_file)
-                    try:
-                        if p.is_file() and not p.is_symlink() and p.stat().st_size <= MAX_IMAGE_DOWNLOAD_BYTES:
-                            raw = p.read_bytes()
-                            if detect_image_magic(raw) is not None:
-                                return raw
-                    except OSError:
-                        pass
-        return None
+                        return data, "ok"
+                    last_reason = reason
+            else:
+                raw = self._read_local_file_safe(cand_local, max_bytes=MAX_IMAGE_DOWNLOAD_BYTES)
+                if raw and detect_image_magic(raw) is not None:
+                    return raw, "ok"
+
+        # 必要时只读调用 OneBot get_image 兜底获取最新下载链接或本机路径
+        if file_key and self._resolve_onebot_image is not None:
+            resolved = await self._call_resolver_with_retry(
+                f"get_image({file_key})",
+                lambda fk=file_key: self._resolve_onebot_image(fk),  # type: ignore[misc]
+                max_retries=1,
+            )
+            if isinstance(resolved, dict):
+                data, reason = await self._extract_bytes_from_image_payload(resolved, skip_urls=tried_urls)
+                if data is not None:
+                    return data, "ok"
+                if reason != "get_image_empty":
+                    last_reason = reason
+
+        # 终极只读兜底：URL 已过期或缺少 file_key 时，调用 get_msg(message_id) 获取新鲜段
+        if allow_get_msg_fallback and message_id and self._resolve_onebot_msg is not None:
+            refreshed = await self._resolve_fresh_candidate_via_get_msg(
+                message_id, media_type="image", media_index=media_index
+            )
+            if refreshed:
+                new_url = str(refreshed.get("source_url") or "").strip()
+                new_key = str(refreshed.get("file_key") or "").strip()
+                new_path = str(refreshed.get("local_path") or "").strip()
+                if (new_url and new_url not in tried_urls) or (new_key and new_key != file_key) or (new_path and new_path != local_path):
+                    data, reason = await self._fetch_candidate_bytes(
+                        new_url if new_url not in tried_urls else "",
+                        new_key if new_key != file_key else "",
+                        local_path=new_path if new_path != local_path else "",
+                        message_id=message_id,
+                        media_index=media_index,
+                        allow_get_msg_fallback=False,
+                    )
+                    if data is not None:
+                        return data, "ok"
+                    last_reason = reason
+        return None, last_reason
 
     def _store_dedup_blob(self, final_bytes: bytes, ext: str) -> Tuple[str, str]:
         """按 SHA-256 去重并原子写入 data/media/aa/bb/<sha256><ext>，返回 (sha256, rel_path)。"""
@@ -975,26 +1478,46 @@ class MediaService:
     async def _process_audio_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
         media_id = int(job["media_id"])
         group_id = str(job["group_id"])
+        message_id = str(job.get("message_id") or "")
+        media_index = int(job.get("media_index") or 0)
         source_url = str(job.get("source_url") or "").strip()
         file_key = str(job.get("file_key") or "").strip()
+        local_path = str(job.get("local_path") or "").strip()
         original_name = str(job.get("original_name") or "").strip()
         file_size_hint = int(job.get("file_size_hint") or 0)
         duration_hint = float(job.get("duration_hint") or 0.0)
 
         if not self.is_group_audio_saving_enabled(group_id):
             self.db.media.delete_record(media_id)
+            logger.debug("跳过语音收纳 (group=%s 已关闭语音保存, msg=%s#%d)", group_id, message_id, media_index)
             return {"status": "disabled", "media_id": media_id}
 
         if file_size_hint > MAX_AUDIO_DOWNLOAD_BYTES:
             self.db.media.mark_failed(media_id)
             self.failed_count += 1
+            logger.warning("语音体积超限跳过 (group=%s, msg=%s#%d, size=%d)", group_id, message_id, media_index, file_size_hint)
             return {"status": "failed", "reason": "too_large", "media_id": media_id}
 
-        raw, resolved_name = await self._fetch_audio_bytes(source_url, file_key, original_name)
+        raw, resolved_name, fetch_reason = await self._fetch_audio_bytes(
+            source_url,
+            file_key,
+            original_name,
+            local_path=local_path,
+            message_id=message_id,
+            media_index=media_index,
+        )
         if not raw:
             self.db.media.mark_failed(media_id)
             self.failed_count += 1
-            return {"status": "failed", "reason": "download_failed", "media_id": media_id}
+            logger.warning(
+                "语音下载失败 (group=%s, msg=%s#%d, reason=%s, file_key=%s)",
+                group_id,
+                message_id,
+                media_index,
+                fetch_reason,
+                file_key[:80],
+            )
+            return {"status": "failed", "reason": fetch_reason or "download_failed", "media_id": media_id}
 
         processed = await asyncio.to_thread(
             process_audio_bytes,
@@ -1005,6 +1528,7 @@ class MediaService:
         if processed is None:
             self.db.media.mark_failed(media_id)
             self.failed_count += 1
+            logger.warning("语音文件格式校验失败 (group=%s, msg=%s#%d)", group_id, message_id, media_index)
             return {"status": "failed", "reason": "invalid_audio", "media_id": media_id}
 
         final_bytes: bytes = processed["data"]
@@ -1065,34 +1589,55 @@ class MediaService:
 
         media_id = int(job["media_id"])
         group_id = str(job["group_id"])
+        message_id = str(job.get("message_id") or "")
+        media_index = int(job.get("media_index") or 0)
         source_url = str(job.get("source_url") or "").strip()
         file_key = str(job.get("file_key") or "").strip()
+        local_path = str(job.get("local_path") or "").strip()
         file_size_hint = int(job.get("file_size_hint") or 0)
 
         if not self.is_group_image_saving_enabled(group_id):
             self.db.media.delete_record(media_id)
+            logger.debug("跳过图片收纳 (group=%s 已关闭图片保存, msg=%s#%d)", group_id, message_id, media_index)
             return {"status": "disabled", "media_id": media_id}
 
         if file_size_hint > MAX_IMAGE_DOWNLOAD_BYTES:
             self.db.media.mark_failed(media_id)
             self.failed_count += 1
+            logger.warning("图片体积超限跳过 (group=%s, msg=%s#%d, size=%d)", group_id, message_id, media_index, file_size_hint)
             return {"status": "failed", "reason": "too_large", "media_id": media_id}
 
-        raw = await self._fetch_candidate_bytes(source_url, file_key)
+        raw, fetch_reason = await self._fetch_candidate_bytes(
+            source_url,
+            file_key,
+            local_path=local_path,
+            message_id=message_id,
+            media_index=media_index,
+        )
         if not raw:
             self.db.media.mark_failed(media_id)
             self.failed_count += 1
-            return {"status": "failed", "reason": "download_failed", "media_id": media_id}
+            logger.warning(
+                "图片下载失败 (group=%s, msg=%s#%d, reason=%s, url=%s)",
+                group_id,
+                message_id,
+                media_index,
+                fetch_reason,
+                source_url[:100],
+            )
+            return {"status": "failed", "reason": fetch_reason or "download_failed", "media_id": media_id}
 
         processed = await asyncio.to_thread(process_image_bytes, raw)
         if processed is None:
             self.db.media.mark_failed(media_id)
             self.failed_count += 1
+            logger.warning("图片魔数校验失败 (group=%s, msg=%s#%d)", group_id, message_id, media_index)
             return {"status": "failed", "reason": "invalid_image", "media_id": media_id}
 
         if processed["action"] == "skip_sticker":
             self.db.media.delete_record(media_id)
             self.skipped_sticker_count += 1
+            logger.debug("自动过滤小尺寸动图表情 (group=%s, msg=%s#%d)", group_id, message_id, media_index)
             return {"status": "skipped_sticker", "media_id": media_id}
 
         final_bytes: bytes = processed["data"]
@@ -1111,6 +1656,7 @@ class MediaService:
         return {
             "status": "ready",
             "media_id": media_id,
+            "media_type": "image",
             "sha256": digest,
             "rel_path": rel_path,
             "mime_type": processed["mime_type"],
@@ -1119,3 +1665,103 @@ class MediaService:
             "height": int(processed["height"]),
             "compressed": bool(processed["compressed"]),
         }
+
+    async def recover_event_media(
+        self,
+        group_id: str,
+        message_id: str,
+        event: Dict[str, Any],
+        *,
+        reset_failed: bool = True,
+    ) -> Dict[str, int]:
+        """
+        同步等待单条 OneBot 消息的缺失图片/语音恢复落盘（供近期缺失媒体补拉后台任务精准统计使用）。
+        自动遵守按群 save_images / save_audio 开关，补回语音后自动触发 ASR 回调。
+        """
+        gid = str(group_id or "").strip()
+        mid = str(message_id or "").strip()
+        stats = {
+            "candidates": 0,
+            "recovered_images": 0,
+            "recovered_audio": 0,
+            "already_ready": 0,
+            "skipped_stickers": 0,
+            "failed": 0,
+        }
+        if not gid or not mid:
+            return stats
+        save_img = self.is_group_image_saving_enabled(gid)
+        save_aud = self.is_group_audio_saving_enabled(gid)
+        if not save_img and not save_aud:
+            return stats
+
+        candidates = extract_onebot_media_candidates(
+            event,
+            include_images=save_img,
+            include_audio=save_aud,
+            allow_raw_message=True,
+        )
+        stats["candidates"] = len(candidates)
+        if not candidates:
+            return stats
+
+        self.media_dir.mkdir(parents=True, exist_ok=True)
+        for cand in candidates:
+            media_type = str(cand.get("media_type") or "image").strip().lower()
+            if not self.is_group_media_type_enabled(gid, media_type):
+                continue
+            media_index = int(cand.get("media_index") or 0)
+            source_url = str(cand.get("source_url") or "").strip()
+            file_key = str(cand.get("file_key") or "").strip()
+            local_path = str(cand.get("local_path") or "").strip()
+            original_name = str(cand.get("original_name") or "").strip()
+            file_size_hint = int(cand.get("file_size_hint") or 0)
+            try:
+                duration_hint = float(cand.get("duration_hint") or 0.0)
+            except (TypeError, ValueError):
+                duration_hint = 0.0
+
+            media_id, status = self.db.media.upsert_pending(
+                gid,
+                mid,
+                media_index,
+                media_type=media_type,
+                original_name=original_name or file_key,
+                source_url=source_url,
+                reset_failed=reset_failed,
+            )
+            if status == "ready":
+                stats["already_ready"] += 1
+                continue
+            if status == "failed" and not reset_failed:
+                continue
+
+            job = {
+                "media_id": media_id,
+                "media_type": media_type,
+                "group_id": gid,
+                "message_id": mid,
+                "media_index": media_index,
+                "source_url": source_url,
+                "file_key": file_key,
+                "local_path": local_path,
+                "original_name": original_name,
+                "file_size_hint": file_size_hint,
+                "duration_hint": duration_hint,
+            }
+            self._active_ids.add(media_id)
+            try:
+                res = await self.process_job(job)
+            finally:
+                self._active_ids.discard(media_id)
+            st = str(res.get("status") or "")
+            if st == "ready":
+                if media_type == "audio":
+                    stats["recovered_audio"] += 1
+                else:
+                    stats["recovered_images"] += 1
+            elif st == "skipped_sticker":
+                stats["skipped_stickers"] += 1
+            elif st == "failed":
+                stats["failed"] += 1
+        return stats

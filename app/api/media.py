@@ -4,9 +4,9 @@ import re
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.api.deps import get_container
 from app.config import ASRConfig
@@ -51,6 +51,13 @@ class ASRTestRequest(BaseModel):
     api_key: Optional[str] = None
     api_model: Optional[str] = None
     timeout_seconds: Optional[int] = None
+
+
+class MediaBackfillRequest(BaseModel):
+    group_id: Optional[str] = None
+    hours: int = Field(default=72, ge=1, le=720)
+    retry_failed: bool = True
+    async_mode: bool = True
 
 
 def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
@@ -174,6 +181,80 @@ async def transcribe_audio_media(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"语音转文字失败：{exc}") from exc
+
+
+@router.get("/media/status")
+async def get_media_status(container: AppContainer = Depends(get_container)):
+    """查询后台媒体下载队列实时剩余任务数与本地图片/语音健康度统计。"""
+    return container.media_service.get_queue_status()
+
+
+@router.post("/media/backfill")
+async def backfill_missing_media(
+    req: MediaBackfillRequest,
+    background_tasks: BackgroundTasks,
+    container: AppContainer = Depends(get_container),
+):
+    """0 Token · 严格只读：补拉近期老消息缺失的图片与语音，并可选重试此前下载失败的媒体。"""
+    svc = container.media_backfill_service
+    if not req.async_mode:
+        return await svc.run_backfill(
+            group_id=req.group_id,
+            hours=req.hours,
+            retry_failed=req.retry_failed,
+        )
+
+    if not container.onebot_hub.is_connected:
+        return {"ok": False, "message": "OneBot 尚未连接，无法补拉缺失图片与语音"}
+
+    targets, err = svc.resolve_target_groups(req.group_id)
+    if err:
+        return {"ok": False, "message": err}
+
+    gid_key = str(req.group_id or "").strip()
+    if not gid_key or gid_key.lower() == "all":
+        gid_key = "all"
+        group_name = f"全部开启媒体收纳群 ({len(targets)} 个)"
+    else:
+        group_name = targets[0].name
+
+    running = container.task_manager.find_running("media_backfill", gid_key)
+    if running:
+        return {"ok": True, "task_id": running["task_id"], "already_running": True}
+
+    task_id = svc.create_backfill_task(
+        gid_key,
+        group_name,
+        hours=req.hours,
+        retry_failed=req.retry_failed,
+    )
+
+    async def _runner():
+        await svc.run_backfill(
+            group_id=req.group_id,
+            hours=req.hours,
+            retry_failed=req.retry_failed,
+            task_id=task_id,
+        )
+
+    background_tasks.add_task(_runner)
+    return {"ok": True, "task_id": task_id, "already_running": False}
+
+
+@router.get("/media/backfill-tasks/{task_id}")
+async def get_media_backfill_task(task_id: str, container: AppContainer = Depends(get_container)):
+    task = container.media_backfill_service.get_backfill_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="媒体补拉任务不存在")
+    return task
+
+
+@router.post("/media/backfill-tasks/{task_id}/cancel")
+async def cancel_media_backfill_task(task_id: str, container: AppContainer = Depends(get_container)):
+    ok = container.media_backfill_service.cancel_backfill_task(task_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="媒体补拉任务不存在")
+    return {"ok": True}
 
 
 @router.get("/asr/status")

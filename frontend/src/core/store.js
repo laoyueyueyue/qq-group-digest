@@ -1,6 +1,11 @@
 import { reactive } from "vue";
 import { api, apiJson } from "./api";
-import { buildPullTaskView, isPullTaskIncomplete, isPullTaskTerminal } from "./pullStatus";
+import {
+  buildMediaBackfillTaskView,
+  buildPullTaskView,
+  isPullTaskIncomplete,
+  isPullTaskTerminal,
+} from "./pullStatus";
 
 const DEFAULT_META = {
   style_presets: [
@@ -54,6 +59,8 @@ const STYLE_SHORT_LABELS = {
 
 let toastSeq = 0;
 const taskPollTimers = new Map();
+let mediaQueuePollTimer = null;
+let mediaQueueWasActive = false;
 
 export const store = reactive({
   activeTab: "dashboard",
@@ -73,6 +80,33 @@ export const store = reactive({
   toasts: [],
   // 独立任务列表（总结与补抓并存互不覆盖）
   activeTasks: [],
+
+  // 后台媒体下载队列实时状态
+  mediaQueue: {
+    running: false,
+    in_memory_queued: 0,
+    in_flight: 0,
+    overflow_pending: 0,
+    db_pending: 0,
+    pending_total: 0,
+    ready_count: 0,
+    pending_count: 0,
+    failed_count: 0,
+    image_count: 0,
+    audio_count: 0,
+    session_completed: 0,
+    session_failed: 0,
+  },
+
+  // 近期缺失图片/语音补拉弹窗
+  mediaBackfillModal: {
+    open: false,
+    groupId: "all",
+    groupName: "全部已开启媒体收纳的白名单群",
+    hours: 72,
+    retryFailed: true,
+    onDone: null,
+  },
 
   // 全局右侧引用追问抽屉
   qaDrawer: {
@@ -292,6 +326,81 @@ export async function loadMeta() {
   } catch (_) {}
 }
 
+export function syncMediaQueueStatus(snapshot, { fromPoll = false } = {}) {
+  if (!snapshot || typeof snapshot !== "object") return;
+  const prevPending = Number(store.mediaQueue.pending_total || 0);
+  Object.assign(store.mediaQueue, {
+    running: Boolean(snapshot.running),
+    in_memory_queued: Number(snapshot.in_memory_queued || 0),
+    in_flight: Number(snapshot.in_flight || 0),
+    overflow_pending: Number(snapshot.overflow_pending || 0),
+    db_pending: Number(snapshot.db_pending || 0),
+    pending_total: Number(snapshot.pending_total || 0),
+    ready_count: Number(snapshot.ready_count || 0),
+    pending_count: Number(snapshot.pending_count || 0),
+    failed_count: Number(snapshot.failed_count || 0),
+    image_count: Number(snapshot.image_count || 0),
+    audio_count: Number(snapshot.audio_count || 0),
+    session_completed: Number(snapshot.session_completed || 0),
+    session_failed: Number(snapshot.session_failed || 0),
+  });
+
+  const curPending = store.mediaQueue.pending_total;
+  if (curPending > 0) {
+    mediaQueueWasActive = true;
+    if (!mediaQueuePollTimer) {
+      mediaQueuePollTimer = setInterval(() => {
+        refreshMediaQueueStatus({ fromPoll: true });
+      }, 2500);
+    }
+  } else {
+    if (mediaQueuePollTimer) {
+      clearInterval(mediaQueuePollTimer);
+      mediaQueuePollTimer = null;
+    }
+    if (fromPoll && (mediaQueueWasActive || prevPending > 0)) {
+      mediaQueueWasActive = false;
+      showToast("🖼️ 后台媒体下载队列已全部完成，刷新即可查看最新图片与语音", "success");
+    }
+  }
+}
+
+export async function refreshMediaQueueStatus({ fromPoll = false } = {}) {
+  try {
+    const data = await api("/api/media/status");
+    syncMediaQueueStatus(data, { fromPoll });
+    return data;
+  } catch (_) {
+    if (mediaQueuePollTimer && fromPoll) {
+      clearInterval(mediaQueuePollTimer);
+      mediaQueuePollTimer = null;
+    }
+    return null;
+  }
+}
+
+export function openMediaBackfillModal({
+  groupId = "all",
+  groupName = "",
+  hours = 72,
+  retryFailed = true,
+  onDone = null,
+} = {}) {
+  const gid = String(groupId || "all").trim() || "all";
+  store.mediaBackfillModal.groupId = gid;
+  store.mediaBackfillModal.groupName =
+    groupName || (gid === "all" ? "全部已开启媒体收纳的白名单群" : `群 ${gid}`);
+  store.mediaBackfillModal.hours = hours;
+  store.mediaBackfillModal.retryFailed = Boolean(retryFailed);
+  store.mediaBackfillModal.onDone = onDone;
+  store.mediaBackfillModal.open = true;
+}
+
+export function closeMediaBackfillModal() {
+  store.mediaBackfillModal.open = false;
+  store.mediaBackfillModal.onDone = null;
+}
+
 let dashboardRequest = 0;
 export async function loadDashboard() {
   const request = ++dashboardRequest;
@@ -301,6 +410,7 @@ export async function loadDashboard() {
     store.dashboard = data;
     store.activeTimeZone = data.timezone || "Asia/Shanghai";
     if (data.retention_days) store.meta.retention_days = data.retention_days;
+    if (data.media_queue) syncMediaQueueStatus(data.media_queue);
     mergeKnownModels([data.llm_model, data.llm_map_model]);
   } catch (err) {
     showToast(`加载控制台失败: ${err.message}`, "error");
@@ -478,6 +588,10 @@ export async function startPullTask(endpoint, body, { onDone = null, showInModal
           showToast(view.toastMessage, view.toastType);
           if (t.status !== "failed") {
             await loadDashboard();
+            const mediaEnq = Number(t.media_enqueued || t.result?.media_enqueued || 0);
+            if (mediaEnq > 0) {
+              await refreshMediaQueueStatus();
+            }
             if (onDone) await onDone(t);
           }
           scheduleRemoveTask(taskId, view.dismissDelayMs);
@@ -497,6 +611,87 @@ export async function startPullTask(endpoint, body, { onDone = null, showInModal
     taskPollTimers.set(taskId, setInterval(poll, 1000));
   } catch (err) {
     showToast(`触发补抓失败: ${err.message}`, "error");
+  }
+}
+
+export async function startMediaBackfillTask(
+  { group_id = "all", hours = 72, retry_failed = true } = {},
+  { onDone = null } = {}
+) {
+  try {
+    const payload = {
+      group_id: group_id && group_id !== "all" ? String(group_id) : null,
+      hours: Number(hours || 72),
+      retry_failed: Boolean(retry_failed),
+      async_mode: true,
+    };
+    const res = await apiJson("/api/media/backfill", "POST", payload);
+    if (!res.ok) {
+      showToast(res.message || "触发媒体补拉失败", "error");
+      return;
+    }
+    const taskId = res.task_id;
+    if (!taskId) {
+      showToast(res.message || "媒体补拉完成", "success");
+      await loadDashboard();
+      if (onDone) await onDone(res);
+      return;
+    }
+    if (res.already_running) {
+      showToast("已有正在进行的媒体补拉任务，已自动接入进度条", "info");
+    }
+    if (taskPollTimers.has(taskId)) return;
+
+    upsertTask({
+      task_id: taskId,
+      kind: "media_backfill",
+      tone: "running",
+      badgeText: "",
+      incomplete: false,
+      title: "🖼️ 正在准备补拉缺失图片/语音...",
+      stepText: "扫描 0 页",
+      message: "正在定位近期缺失媒体的老消息...",
+      pct: 12,
+      status: "running",
+    });
+
+    const poll = async () => {
+      try {
+        const t = await api(`/api/media/backfill-tasks/${encodeURIComponent(taskId)}`);
+        const view = buildMediaBackfillTaskView(t);
+        upsertTask({
+          task_id: taskId,
+          kind: "media_backfill",
+          tone: view.tone,
+          badgeText: view.badgeText,
+          incomplete: view.incomplete,
+          title: view.title,
+          stepText: view.stepText,
+          message: view.message,
+          pct: view.pct,
+          status: view.status,
+        });
+
+        if (isPullTaskTerminal(t.status)) {
+          clearInterval(taskPollTimers.get(taskId));
+          taskPollTimers.delete(taskId);
+          showToast(view.toastMessage, view.toastType);
+          await loadDashboard();
+          await refreshMediaQueueStatus();
+          if (onDone) await onDone(t);
+          scheduleRemoveTask(taskId, view.dismissDelayMs);
+        }
+      } catch (err) {
+        clearInterval(taskPollTimers.get(taskId));
+        taskPollTimers.delete(taskId);
+        showToast(`查询媒体补拉进度失败: ${err.message}`, "error");
+        scheduleRemoveTask(taskId, 2000);
+      }
+    };
+    poll();
+    taskPollTimers.set(taskId, setInterval(poll, 1000));
+  } catch (err) {
+    showToast(`触发媒体补拉失败: ${err.message}`, "error");
   }
 }
 

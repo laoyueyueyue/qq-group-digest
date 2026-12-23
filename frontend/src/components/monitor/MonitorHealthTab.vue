@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { api, apiJson } from "@/core/api";
 import { formatBytes } from "@/core/monitor";
-import { showToast, store, switchTab } from "@/core/store";
+import { openMediaBackfillModal, showToast, store, switchTab } from "@/core/store";
 import { formatShortTime } from "@/core/time";
 
 const props = defineProps({
@@ -133,6 +133,11 @@ function handleHealthAction(action) {
     switchTab("settings");
   } else if (action === "cleanup_cache") {
     onCleanupCache("expired");
+  } else if (action === "backfill_media") {
+    openMediaBackfillModal({
+      groupId: "all",
+      onDone: () => loadHealth(false),
+    });
   }
 }
 
@@ -235,6 +240,11 @@ onMounted(() => {
           </span>
         </div>
         <div class="small"><b>{{ chk.summary }}</b></div>
+        <div v-if="chk.key === 'media' && chk.metrics" class="media-health-badges">
+          <span class="media-health-badge is-ready">已就绪 ready: {{ chk.metrics.ready_count ?? 0 }}</span>
+          <span class="media-health-badge is-pending">待处理 pending: {{ chk.metrics.pending_count ?? 0 }}</span>
+          <span class="media-health-badge is-failed">失败 failed: {{ chk.metrics.failed_count ?? 0 }}</span>
+        </div>
         <div class="small muted">{{ chk.detail }}</div>
         <div v-if="chk.action" style="margin-top: 4px;">
           <button
@@ -249,7 +259,9 @@ onMounted(() => {
                   ? "🧾 查看失败流水"
                   : chk.action === "cleanup_cache"
                     ? "🧹 清理过期缓存"
-                    : "⚙️ 前往设置核对"
+                    : chk.action === "backfill_media"
+                      ? "🖼️ 补拉缺失图片/语音"
+                      : "⚙️ 前往设置核对"
             }}
           </button>
         </div>

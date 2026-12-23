@@ -226,6 +226,19 @@ test("media components enforce lazy loading, top-layer dialog lightbox, and zero
   assert.doesNotMatch(audioBubbleSrc, /https?:\/\//i);
   assert.match(audioBubbleSrc, /\/api\/media\/\$\{id\}\/transcribe/);
   assert.match(thumbSrc, /AudioBubble/);
+
+  const backfillModalSrc = readFileSync(new URL("../src/components/MediaBackfillModal.vue", import.meta.url), "utf-8");
+  const dashboardSrc = readFileSync(new URL("../src/views/DashboardView.vue", import.meta.url), "utf-8");
+  assert.doesNotMatch(backfillModalSrc, /https?:\/\//i);
+  assert.match(backfillModalSrc, /近 24 小时/);
+  assert.match(backfillModalSrc, /近 3 天/);
+  assert.match(backfillModalSrc, /近 7 天/);
+  assert.match(backfillModalSrc, /同时重试此前下载失败的媒体/);
+  assert.match(dashboardSrc, /补拉缺失图片\/语音/);
+  assert.match(healthSrc, /media-health-badge/);
+  assert.match(healthSrc, /ready_count/);
+  assert.match(healthSrc, /pending_count/);
+  assert.match(healthSrc, /failed_count/);
 });
 
 test("audioPlayer enforces single active track, pause/resume, seeking, and duration formatting", async () => {

@@ -8,6 +8,7 @@ import {
   getStyleShortLabel,
   loadDashboard,
   openArchiveInTab,
+  openMediaBackfillModal,
   openMemberPicker,
   openMessagesPreviewModal,
   showToast,
@@ -87,6 +88,14 @@ function onPullGroup(groupId) {
 
 function onPullAll() {
   startPullTask("/api/onebot/pull-all", {});
+}
+
+function onBackfillAllMedia() {
+  openMediaBackfillModal({ groupId: "all" });
+}
+
+function onBackfillGroupMedia(g) {
+  openMediaBackfillModal({ groupId: g.group_id, groupName: g.name });
 }
 
 async function onCleanupNow() {
@@ -214,6 +223,15 @@ onMounted(() => {
           @click="onPullAll"
         >
           📥 补抓全部离线
+        </button>
+        <button
+          v-if="onebot?.connected"
+          type="button"
+          class="btn btn-secondary"
+          title="0 Token 只读补拉近期老消息缺失的图片与语音，或重试下载失败项"
+          @click="onBackfillAllMedia"
+        >
+          🖼️ 补拉缺失图片/语音
         </button>
         <a href="/api/backup/export?include_raw=true" class="btn btn-secondary" download>
           📦 打包备份 (.zip)
@@ -553,6 +571,15 @@ onMounted(() => {
               @click="onPullGroup(g.group_id)"
             >
               📥 补抓离线
+            </button>
+            <button
+              v-if="onebot?.connected && /^\d+$/.test(g.group_id) && (g.save_images !== false || g.save_audio !== false)"
+              type="button"
+              class="tool-link-btn"
+              title="补拉该群近期老消息缺失的图片/语音，或重试此前失败项"
+              @click="onBackfillGroupMedia(g)"
+            >
+              🖼️ 补拉缺失图片/语音
             </button>
           </div>
           <span class="group-last-sum" title="上次总结时间">

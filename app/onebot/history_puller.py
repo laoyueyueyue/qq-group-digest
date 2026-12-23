@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from app.config import ConfigManager
 from app.database import Database
-from app.parsers.onebot_parser import parse_onebot_group_event
+from app.parsers.onebot_parser import normalize_onebot_group_event, parse_onebot_group_event
 from app.services.task_manager import TaskManager
 from app.tz import fmt_ts
 
@@ -261,6 +261,9 @@ class HistoryPuller:
                 "fetched": 0,
                 "inserted": 0,
                 "skipped_duplicate": 0,
+                "media_enqueued": 0,
+                "media_images": 0,
+                "media_audio": 0,
                 "max_count": int(self.cfg_mgr.config.onebot.pull_max_count or 10000),
                 "earliest_ts": 0,
                 "incomplete": False,
@@ -583,6 +586,8 @@ class HistoryPuller:
         base_fetched: int = 0,
         base_inserted: int = 0,
         base_skipped: int = 0,
+        base_media_images: int = 0,
+        base_media_audio: int = 0,
         base_earliest_ts: int = 0,
         total_cap_display: Optional[int] = None,
         progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -607,6 +612,8 @@ class HistoryPuller:
         total_fetched = 0
         total_inserted = 0
         total_skipped = 0
+        total_media_images = 0
+        total_media_audio = 0
         earliest_ts = 0
         latest_ts = 0
         stop_reason = "reached_cap"
@@ -792,10 +799,7 @@ class HistoryPuller:
             page_min_ts = 0
             page_max_ts = 0
             for m in unseen_raw:
-                event_like = dict(m)
-                event_like.setdefault("post_type", "message")
-                event_like.setdefault("message_type", "group")
-                event_like.setdefault("group_id", group_id)
+                event_like = normalize_onebot_group_event(m, group_id)
                 parsed = parse_onebot_group_event(event_like, lookup_message=_lookup)
                 if parsed:
                     parsed["source"] = "onebot_history"
@@ -808,13 +812,23 @@ class HistoryPuller:
                         page_max_ts = max(page_max_ts, ts_val)
 
             inserted, skipped = db.save_messages_bulk(parsed_page)
+            page_media_images = 0
+            page_media_audio = 0
             if self.media_service is not None and media_events:
+                detailed_fn = getattr(self.media_service, "enqueue_event_media_detailed", None)
                 for mid_str, ev_like in media_events:
-                    self.media_service.enqueue_event_media(group_id, mid_str, ev_like)
+                    if callable(detailed_fn):
+                        cnt = detailed_fn(group_id, mid_str, ev_like)
+                        page_media_images += int(cnt.get("images") or 0)
+                        page_media_audio += int(cnt.get("audio") or 0)
+                    else:
+                        page_media_images += int(self.media_service.enqueue_event_media(group_id, mid_str, ev_like) or 0)
             pages += 1
             total_fetched += len(unseen_raw)
             total_inserted += inserted
             total_skipped += skipped
+            total_media_images += page_media_images
+            total_media_audio += page_media_audio
             if page_min_ts > 0:
                 earliest_ts = page_min_ts if earliest_ts == 0 else min(earliest_ts, page_min_ts)
             if page_max_ts > 0:
@@ -824,15 +838,19 @@ class HistoryPuller:
             agg_fetched = base_fetched + total_fetched
             agg_inserted = base_inserted + total_inserted
             agg_skipped = base_skipped + total_skipped
+            agg_media_images = base_media_images + total_media_images
+            agg_media_audio = base_media_audio + total_media_audio
+            agg_media_enqueued = agg_media_images + agg_media_audio
             agg_earliest = (
                 earliest_ts
                 if base_earliest_ts == 0
                 else (min(base_earliest_ts, earliest_ts) if earliest_ts > 0 else base_earliest_ts)
             )
             prefix = f"{phase_label}" if phase_label else ""
+            media_suffix = f" · 媒体入队 {agg_media_enqueued} 项" if agg_media_enqueued > 0 else ""
             prog_msg = (
-                f"{prefix}第 {agg_pages} 页 · 已拉取 {agg_fetched}/{cap_display} 条 · 新增入库 {agg_inserted} 条 · "
-                f"已回溯至 {self._fmt_short_ts(agg_earliest)}"
+                f"{prefix}第 {agg_pages} 页 · 已拉取 {agg_fetched}/{cap_display} 条 · 新增入库 {agg_inserted} 条"
+                f"{media_suffix} · 已回溯至 {self._fmt_short_ts(agg_earliest)}"
             )
             self._update_task(
                 task_id,
@@ -840,6 +858,9 @@ class HistoryPuller:
                 fetched=agg_fetched,
                 inserted=agg_inserted,
                 skipped_duplicate=agg_skipped,
+                media_enqueued=agg_media_enqueued,
+                media_images=agg_media_images,
+                media_audio=agg_media_audio,
                 earliest_ts=agg_earliest,
                 message=prog_msg,
             )
@@ -850,6 +871,9 @@ class HistoryPuller:
                         "fetched": agg_fetched,
                         "inserted": agg_inserted,
                         "skipped_duplicate": agg_skipped,
+                        "media_enqueued": agg_media_enqueued,
+                        "media_images": agg_media_images,
+                        "media_audio": agg_media_audio,
                         "earliest_ts": agg_earliest,
                         "message": prog_msg,
                     }
@@ -896,6 +920,9 @@ class HistoryPuller:
             "fetched": total_fetched,
             "inserted": total_inserted,
             "skipped_duplicate": total_skipped,
+            "media_enqueued": total_media_images + total_media_audio,
+            "media_images": total_media_images,
+            "media_audio": total_media_audio,
             "earliest_ts": earliest_ts,
             "latest_ts": latest_ts,
             "stop_reason": stop_reason,
@@ -1002,6 +1029,8 @@ class HistoryPuller:
         total_fetched = 0
         total_inserted = 0
         total_skipped = 0
+        total_media_images = 0
+        total_media_audio = 0
         earliest_ts = 0
         latest_ts = 0
         stop_reason = "reached_cap"
@@ -1058,6 +1087,8 @@ class HistoryPuller:
             total_fetched = int(pass1["fetched"])
             total_inserted = int(pass1["inserted"])
             total_skipped = int(pass1["skipped_duplicate"])
+            total_media_images = int(pass1.get("media_images") or 0)
+            total_media_audio = int(pass1.get("media_audio") or 0)
             earliest_ts = int(pass1["earliest_ts"])
             latest_ts = int(pass1["latest_ts"])
             stop_reason = str(pass1["stop_reason"])
@@ -1178,6 +1209,8 @@ class HistoryPuller:
                         base_fetched=total_fetched,
                         base_inserted=total_inserted,
                         base_skipped=total_skipped,
+                        base_media_images=total_media_images,
+                        base_media_audio=total_media_audio,
                         base_earliest_ts=earliest_ts,
                         total_cap_display=cap,
                         progress_cb=progress_cb,
@@ -1187,6 +1220,8 @@ class HistoryPuller:
                     total_fetched += int(gap_res.get("fetched") or 0)
                     total_inserted += int(gap_res.get("inserted") or 0)
                     total_skipped += int(gap_res.get("skipped_duplicate") or 0)
+                    total_media_images += int(gap_res.get("media_images") or 0)
+                    total_media_audio += int(gap_res.get("media_audio") or 0)
                     g_earliest = int(gap_res.get("earliest_ts") or 0)
                     g_latest = int(gap_res.get("latest_ts") or 0)
                     if g_earliest > 0:
@@ -1260,28 +1295,38 @@ class HistoryPuller:
             elif stop_reason == "cancelled":
                 warning = "已手动停止（已保存已拉取部分）"
 
+            total_media_enqueued = total_media_images + total_media_audio
+            media_note = ""
+            if total_media_enqueued > 0:
+                if total_media_images > 0 and total_media_audio > 0:
+                    media_note = f" · 后台正在下载 {total_media_enqueued} 项媒体（{total_media_images} 张图片 / {total_media_audio} 条语音）"
+                elif total_media_images > 0:
+                    media_note = f" · 后台正在下载 {total_media_images} 张图片"
+                else:
+                    media_note = f" · 后台正在下载 {total_media_audio} 条语音"
+
             if stop_reason == "cancelled":
                 summary_msg = (
                     f"⏹️ 补抓已停止（已保存已拉取部分）· 共 {total_pages} 页："
-                    f"拉取 {total_fetched} 条，新增入库 {total_inserted} 条（跳过重复 {total_skipped} 条）"
+                    f"拉取 {total_fetched} 条，新增入库 {total_inserted} 条（跳过重复 {total_skipped} 条）{media_note}"
                 )
             elif incomplete:
                 err_suffix = f"（{last_error}）" if last_error else ""
                 summary_msg = (
                     f"⚠️ 补抓未完全补齐（已保存已拉取部分）· 共 {total_pages} 页："
-                    f"拉取 {total_fetched} 条，新增入库 {total_inserted} 条（跳过重复 {total_skipped} 条）· {reason_text}{err_suffix}"
+                    f"拉取 {total_fetched} 条，新增入库 {total_inserted} 条（跳过重复 {total_skipped} 条）· {reason_text}{err_suffix}{media_note}"
                 )
             else:
                 gap_note = f"，自动回填 {gaps_backfilled} 处断层" if (gaps_backfilled > 0 and gaps_inserted > 0) else ""
                 summary_msg = (
                     f"补抓完成（共 {total_pages} 页{gap_note}）：拉取 {total_fetched} 条，新增入库 {total_inserted} 条"
-                    f"（跳过重复 {total_skipped} 条）· {reason_text}"
+                    f"（跳过重复 {total_skipped} 条）· {reason_text}{media_note}"
                 )
 
             elapsed_total_ms = int((time.perf_counter() - t_start) * 1000)
             logger.info(
                 "群 %s 补抓结束: status=%s, stop_reason=%s, incomplete=%s, pages=%d, fetched=%d, inserted=%d, "
-                "skipped=%d, gaps_detected=%d, gaps_backfilled=%d, gaps_incomplete=%d, elapsed=%dms, err=%s",
+                "skipped=%d, media_enqueued=%d (img=%d, aud=%d), gaps_detected=%d, gaps_backfilled=%d, gaps_incomplete=%d, elapsed=%dms, err=%s",
                 gid,
                 task_status,
                 stop_reason,
@@ -1290,6 +1335,9 @@ class HistoryPuller:
                 total_fetched,
                 total_inserted,
                 total_skipped,
+                total_media_enqueued,
+                total_media_images,
+                total_media_audio,
                 gaps_detected,
                 gaps_backfilled,
                 gaps_incomplete,
@@ -1304,6 +1352,9 @@ class HistoryPuller:
                 "fetched": total_fetched,
                 "inserted": total_inserted,
                 "skipped_duplicate": total_skipped,
+                "media_enqueued": total_media_enqueued,
+                "media_images": total_media_images,
+                "media_audio": total_media_audio,
                 "earliest_ts": earliest_ts,
                 "latest_ts": latest_ts,
                 "stop_reason": stop_reason,
@@ -1324,6 +1375,9 @@ class HistoryPuller:
                 fetched=total_fetched,
                 inserted=total_inserted,
                 skipped_duplicate=total_skipped,
+                media_enqueued=total_media_enqueued,
+                media_images=total_media_images,
+                media_audio=total_media_audio,
                 earliest_ts=earliest_ts,
                 incomplete=incomplete,
                 warning=warning,
@@ -1389,6 +1443,8 @@ class HistoryPuller:
         total_inserted = 0
         total_fetched = 0
         total_skipped = 0
+        total_media_images = 0
+        total_media_audio = 0
         total_gaps_backfilled = 0
         incomplete_notes: List[str] = []
         any_cancelled = False
@@ -1450,6 +1506,8 @@ class HistoryPuller:
                 total_inserted += int(res.get("inserted") or 0)
                 total_fetched += int(res.get("fetched") or 0)
                 total_skipped += int(res.get("skipped_duplicate") or 0)
+                total_media_images += int(res.get("media_images") or 0)
+                total_media_audio += int(res.get("media_audio") or 0)
                 total_gaps_backfilled += int(res.get("gaps_backfilled") or 0)
 
                 g_reason = str(res.get("stop_reason") or "")
@@ -1463,20 +1521,30 @@ class HistoryPuller:
                 if idx < len(targets):
                     await asyncio.sleep(2.0)
 
+            total_media_enqueued = total_media_images + total_media_audio
+            media_note = ""
+            if total_media_enqueued > 0:
+                if total_media_images > 0 and total_media_audio > 0:
+                    media_note = f" · 后台正在下载 {total_media_enqueued} 项媒体（{total_media_images} 张图片 / {total_media_audio} 条语音）"
+                elif total_media_images > 0:
+                    media_note = f" · 后台正在下载 {total_media_images} 张图片"
+                else:
+                    media_note = f" · 后台正在下载 {total_media_audio} 条语音"
+
             has_incomplete = bool(incomplete_notes) or any_cancelled
             if any_cancelled and not incomplete_notes:
                 status = "cancelled"
                 warning = "全部群补抓已手动停止（已保存已拉取部分）"
                 done_msg = (
                     f"⏹️ 全部群补抓已手动停止（已保存已拉取部分）· 已完成 {len(results)}/{len(targets)} 个群："
-                    f"累计拉取 {total_fetched} 条，新增入库 {total_inserted} 条"
+                    f"累计拉取 {total_fetched} 条，新增入库 {total_inserted} 条{media_note}"
                 )
             elif incomplete_notes:
                 status = "partial"
                 warning = f"未完全补齐（已保存已拉取部分）：{'、'.join(incomplete_notes)}"
                 done_msg = (
                     f"⚠️ 全部群补抓未完全补齐（已保存已拉取部分）· 共 {len(results)} 个群："
-                    f"累计拉取 {total_fetched} 条，新增入库 {total_inserted} 条 · 未补齐：{'、'.join(incomplete_notes)}"
+                    f"累计拉取 {total_fetched} 条，新增入库 {total_inserted} 条 · 未补齐：{'、'.join(incomplete_notes)}{media_note}"
                 )
             else:
                 status = "done"
@@ -1484,7 +1552,7 @@ class HistoryPuller:
                 gap_note = f"，自动回填 {total_gaps_backfilled} 处断层" if total_gaps_backfilled > 0 else ""
                 done_msg = (
                     f"全部群补抓完成（共 {len(results)} 个群{gap_note}）："
-                    f"累计拉取 {total_fetched} 条，新增入库 {total_inserted} 条"
+                    f"累计拉取 {total_fetched} 条，新增入库 {total_inserted} 条{media_note}"
                 )
 
             self._update_task(
@@ -1494,6 +1562,9 @@ class HistoryPuller:
                 fetched=total_fetched,
                 inserted=total_inserted,
                 skipped_duplicate=total_skipped,
+                media_enqueued=total_media_enqueued,
+                media_images=total_media_images,
+                media_audio=total_media_audio,
                 incomplete=has_incomplete,
                 warning=warning,
                 message=done_msg,
@@ -1504,6 +1575,9 @@ class HistoryPuller:
                     "fetched": total_fetched,
                     "inserted": total_inserted,
                     "skipped_duplicate": total_skipped,
+                    "media_enqueued": total_media_enqueued,
+                    "media_images": total_media_images,
+                    "media_audio": total_media_audio,
                     "gaps_backfilled": total_gaps_backfilled,
                     "incomplete": has_incomplete,
                     "incomplete_groups": incomplete_notes,

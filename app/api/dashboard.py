@@ -23,4 +23,5 @@ async def get_dashboard(container: AppContainer = Depends(get_container)):
         "llm_map_model": cfg.llm.map_model,
         "llm_base_url": cfg.llm.base_url,
         "backup": container.backup_service.get_status(),
+        "media_queue": container.media_service.get_queue_status(),
     }

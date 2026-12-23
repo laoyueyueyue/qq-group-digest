@@ -16,6 +16,7 @@ from app.services.backup_service import BackupService
 from app.services.cross_profile_service import CrossProfileService
 from app.services.group_service import GroupService
 from app.services.knowledge_service import KnowledgeService
+from app.services.media_backfill_service import MediaBackfillService
 from app.services.media_service import MediaService
 from app.services.monitor_service import MonitorService
 from app.services.profile_service import ProfileService
@@ -66,6 +67,13 @@ class AppContainer:
             self.digest_service,
             task_manager=self.task_manager,
             media_service=self.media_service,
+        )
+        self.media_backfill_service = MediaBackfillService(
+            self.config_manager,
+            self.db,
+            self.onebot_hub,
+            self.media_service,
+            self.task_manager,
         )
         self.profile_service = ProfileService(
             self.config_manager,

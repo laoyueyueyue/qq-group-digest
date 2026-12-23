@@ -166,12 +166,15 @@ class MediaRepository:
         media_type: str = "image",
         original_name: str = "",
         source_url: str = "",
+        reset_failed: bool = False,
     ) -> Tuple[int, str]:
         """写入或复用 (group_id, message_id, media_index) 占位记录，返回 (id, status)。"""
         now = int(time.time())
         gid = str(group_id)
         mid = str(message_id)
         idx = int(media_index)
+        clean_url = str(source_url or "").strip()
+        clean_name = str(original_name or "").strip()
         with self.conn_mgr.write() as conn:
             existing = conn.execute(
                 "SELECT id, status FROM message_media WHERE group_id = ? AND message_id = ? AND media_index = ?",
@@ -180,12 +183,28 @@ class MediaRepository:
             if existing:
                 row_id = int(existing["id"])
                 status = str(existing["status"])
-                if status == "failed" and source_url:
+                if status == "failed" and (reset_failed or clean_url or clean_name):
                     conn.execute(
-                        "UPDATE message_media SET status = 'pending', source_url = ?, original_name = COALESCE(NULLIF(?, ''), original_name) WHERE id = ?",
-                        (source_url, original_name, row_id),
+                        """
+                        UPDATE message_media
+                        SET status = 'pending',
+                            source_url = CASE WHEN ? != '' THEN ? ELSE source_url END,
+                            original_name = CASE WHEN ? != '' THEN ? ELSE original_name END
+                        WHERE id = ?
+                        """,
+                        (clean_url, clean_url, clean_name, clean_name, row_id),
                     )
                     return row_id, "pending"
+                if status == "pending" and (clean_url or clean_name):
+                    conn.execute(
+                        """
+                        UPDATE message_media
+                        SET source_url = CASE WHEN ? != '' THEN ? ELSE source_url END,
+                            original_name = CASE WHEN ? != '' THEN ? ELSE original_name END
+                        WHERE id = ?
+                        """,
+                        (clean_url, clean_url, clean_name, clean_name, row_id),
+                    )
                 return row_id, status
 
             cur = conn.execute(
@@ -195,7 +214,7 @@ class MediaRepository:
                     original_name, source_url, status, keep_forever, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?)
                 """,
-                (gid, mid, idx, str(media_type), str(original_name or ""), str(source_url or ""), now),
+                (gid, mid, idx, str(media_type), clean_name, clean_url, now),
             )
             return int(cur.lastrowid), "pending"
 
@@ -306,6 +325,180 @@ class MediaRepository:
                 (int(media_id),),
             )
             return cur.rowcount > 0
+
+    def mark_failed_for_message(
+        self,
+        group_id: str,
+        message_id: str,
+        *,
+        media_types: Optional[Iterable[str]] = None,
+    ) -> int:
+        """将指定消息下仍停留在 pending 的媒体记录标记为 failed（不触碰 ready 项）。"""
+        params: List[Any] = [str(group_id), str(message_id)]
+        type_clause = ""
+        if media_types is not None:
+            clean_types = [str(t).strip().lower() for t in media_types if str(t).strip()]
+            if not clean_types:
+                return 0
+            placeholders = ",".join(["?"] * len(clean_types))
+            type_clause = f" AND media_type IN ({placeholders})"
+            params.extend(clean_types)
+        with self.conn_mgr.write() as conn:
+            cur = conn.execute(
+                f"UPDATE message_media SET status = 'failed' WHERE group_id = ? AND message_id = ? AND status = 'pending'{type_clause}",
+                params,
+            )
+            return cur.rowcount
+
+    def list_pending_batch(
+        self,
+        *,
+        limit: int = 100,
+        exclude_ids: Optional[Iterable[int]] = None,
+        only_ids: Optional[Iterable[int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """按 id ASC 分批取出待消费的 pending 媒体记录，供队列溢出回落与重启续传使用。"""
+        safe_limit = max(1, min(1000, int(limit)))
+        clauses = ["status = 'pending'"]
+        params: List[Any] = []
+
+        excluded = {int(x) for x in (exclude_ids or []) if int(x) > 0}
+        if only_ids is not None:
+            allowed = [int(x) for x in only_ids if int(x) > 0 and int(x) not in excluded]
+            if not allowed:
+                return []
+            allowed.sort()
+            chunk = allowed[:safe_limit]
+            placeholders = ",".join(["?"] * len(chunk))
+            clauses.append(f"id IN ({placeholders})")
+            params.extend(chunk)
+        elif excluded:
+            # 防止超长排除集超出 SQLite 参数上限，最多在 SQL 层过滤 500 个，其余在 Python 层跳过
+            exc_list = sorted(excluded)[:500]
+            placeholders = ",".join(["?"] * len(exc_list))
+            clauses.append(f"id NOT IN ({placeholders})")
+            params.extend(exc_list)
+
+        params.append(safe_limit)
+        sql = f"SELECT * FROM message_media WHERE {' AND '.join(clauses)} ORDER BY id ASC LIMIT ?"
+        with self.conn_mgr.read() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        results = [dict(r) for r in rows]
+        if excluded:
+            results = [r for r in results if int(r["id"]) not in excluded]
+        return results
+
+    def find_backfill_targets(
+        self,
+        group_id: str,
+        *,
+        since_ts: int,
+        until_ts: Optional[int] = None,
+        include_images: bool = True,
+        include_audio: bool = True,
+        include_failed: bool = True,
+        limit: int = 2000,
+    ) -> List[Dict[str, Any]]:
+        """
+        精准定位指定群与时间窗内需要补拉图片/语音的老消息：
+        1) 文本含 [图片 / [语音] 或 msg_type 为 image / audio 且缺少对应 ready 媒体记录；
+        2) 以及 message_media 中存在 pending（或勾选重试时的 failed）记录的消息。
+        """
+        gid = str(group_id or "").strip()
+        if not gid or (not include_images and not include_audio):
+            return []
+
+        or_clauses: List[str] = []
+        params: List[Any] = [gid, int(since_ts)]
+        time_clause = "m.group_id = ? AND m.timestamp >= ?"
+        if until_ts is not None:
+            time_clause += " AND m.timestamp <= ?"
+            params.append(int(until_ts))
+
+        enabled_types: List[str] = []
+        if include_images:
+            enabled_types.append("image")
+            if include_failed:
+                or_clauses.append(
+                    "("
+                    "(m.msg_type = 'image' OR m.content LIKE '%[图片%') "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM message_media mm "
+                    "  WHERE mm.group_id = m.group_id AND mm.message_id = m.message_id "
+                    "    AND mm.media_type = 'image' AND mm.status = 'ready'"
+                    ")"
+                    ")"
+                )
+            else:
+                or_clauses.append(
+                    "("
+                    "(m.msg_type = 'image' OR m.content LIKE '%[图片%') "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM message_media mm "
+                    "  WHERE mm.group_id = m.group_id AND mm.message_id = m.message_id "
+                    "    AND mm.media_type = 'image' AND mm.status IN ('ready', 'failed')"
+                    ")"
+                    ")"
+                )
+
+        if include_audio:
+            enabled_types.append("audio")
+            if include_failed:
+                or_clauses.append(
+                    "("
+                    "(m.msg_type = 'audio' OR m.content LIKE '%[语音]%') "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM message_media mm "
+                    "  WHERE mm.group_id = m.group_id AND mm.message_id = m.message_id "
+                    "    AND mm.media_type = 'audio' AND mm.status = 'ready'"
+                    ")"
+                    ")"
+                )
+            else:
+                or_clauses.append(
+                    "("
+                    "(m.msg_type = 'audio' OR m.content LIKE '%[语音]%') "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM message_media mm "
+                    "  WHERE mm.group_id = m.group_id AND mm.message_id = m.message_id "
+                    "    AND mm.media_type = 'audio' AND mm.status IN ('ready', 'failed')"
+                    ")"
+                    ")"
+                )
+
+        type_placeholders = ",".join(["?"] * len(enabled_types))
+        retry_statuses = ["pending", "failed"] if include_failed else ["pending"]
+        status_placeholders = ",".join(["?"] * len(retry_statuses))
+        or_clauses.append(
+            f"EXISTS ("
+            f"  SELECT 1 FROM message_media mm "
+            f"  WHERE mm.group_id = m.group_id AND mm.message_id = m.message_id "
+            f"    AND mm.media_type IN ({type_placeholders}) "
+            f"    AND mm.status IN ({status_placeholders})"
+            f")"
+        )
+        params.extend(enabled_types)
+        params.extend(retry_statuses)
+        params.append(max(1, min(10000, int(limit))))
+
+        sql = f"""
+            SELECT
+                m.id,
+                m.group_id,
+                m.message_id,
+                m.msg_type,
+                m.content,
+                m.timestamp,
+                m.source
+            FROM messages m
+            WHERE {time_clause}
+              AND ({' OR '.join(or_clauses)})
+            ORDER BY m.timestamp DESC, m.id DESC
+            LIMIT ?
+        """
+        with self.conn_mgr.read() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
 
     def delete_record(self, media_id: int) -> bool:
         with self.conn_mgr.write() as conn:

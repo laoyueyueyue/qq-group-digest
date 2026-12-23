@@ -775,12 +775,21 @@ class MonitorService:
 
         # 7) 本地聊天图片与语音收纳状态
         media_stats = self.db.media.get_stats()
+        media_queue = (
+            self.onebot_hub.media_service.get_queue_status()
+            if getattr(self.onebot_hub, "media_service", None) is not None
+            else {"pending_total": int(media_stats["pending_count"]), "in_flight": 0}
+        )
         pillow_ok = MediaService.pillow_available()
         ffmpeg_ok = MediaService.ffmpeg_available()
         pilk_ok = MediaService.pilk_available()
         img_cnt = int(media_stats["image_count"])
         aud_cnt = int(media_stats["audio_count"])
         tx_cnt = int(media_stats.get("audio_transcribed_count") or 0)
+        ready_cnt = int(media_stats.get("ready_count") or 0)
+        pending_cnt = int(media_stats.get("pending_count") or 0)
+        failed_cnt = int(media_stats.get("failed_count") or 0)
+        queue_pending = int(media_queue.get("pending_total") or 0)
         if img_cnt > 0 or aud_cnt > 0 or storage["media_files"] > 0:
             media_summary = (
                 f"已收纳 {img_cnt} 张图片（{storage['image_mb']} MB）· {aud_cnt} 条语音（{storage['audio_mb']} MB，已转文字 {tx_cnt} 条）"
@@ -789,14 +798,17 @@ class MonitorService:
         else:
             media_summary = f"暂未收纳聊天图片与语音（{storage['media_mb']} MB）"
         detail_parts = [
+            f"状态分布：就绪(ready) {ready_cnt} · 队列待处理(pending) {pending_cnt} · 失败(failed) {failed_cnt}",
             "WebP 压缩已就绪" if pillow_ok else "未检测到 Pillow（原图降级保存）",
             f"语音转文字：{cfg.asr.mode}"
             + (f" ({cfg.asr.local_engine}/{cfg.asr.local_model})" if cfg.asr.mode == "local" else "")
             + (f" ({cfg.asr.api_model})" if cfg.asr.mode == "openai_api" else ""),
             f"转码工具：ffmpeg {'可用' if ffmpeg_ok else '未装'} / pilk {'可用' if pilk_ok else '未装'}",
         ]
-        if media_stats["failed_count"] > 0:
-            detail_parts.append(f"历史下载失败 {media_stats['failed_count']} 条（不影响原消息阅读）")
+        if queue_pending > 0:
+            detail_parts.append(f"后台队列正在下载 {queue_pending} 项媒体")
+        elif failed_cnt > 0:
+            detail_parts.append(f"有 {failed_cnt} 项历史下载失败，可使用「补拉缺失图片/语音」重试")
         checks.append(
             {
                 "key": "media",
@@ -804,7 +816,13 @@ class MonitorService:
                 "status": "ok",
                 "summary": media_summary,
                 "detail": " · ".join(detail_parts),
-                "action": None,
+                "action": "backfill_media" if ob.get("connected") else None,
+                "metrics": {
+                    "ready_count": ready_cnt,
+                    "pending_count": pending_cnt,
+                    "failed_count": failed_cnt,
+                    "queue_pending": queue_pending,
+                },
             }
         )
 
@@ -823,6 +841,11 @@ class MonitorService:
             "archive_issue_count": issue_count,
             "probe_llm": llm_probe_info,
             "storage": storage,
+            "media": {
+                **media_stats,
+                "queue_pending": queue_pending,
+                "in_flight": int(media_queue.get("in_flight") or 0),
+            },
             "recent_24h": recent,
             "checks": checks,
         }

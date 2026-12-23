@@ -4,7 +4,12 @@ import { test } from "node:test";
 import { createServer } from "vite";
 import { createSSRApp } from "vue";
 import { renderToString } from "vue/server-renderer";
-import { buildPullTaskView, isPullTaskIncomplete, isPullTaskTerminal } from "../src/core/pullStatus.js";
+import {
+  buildMediaBackfillTaskView,
+  buildPullTaskView,
+  isPullTaskIncomplete,
+  isPullTaskTerminal,
+} from "../src/core/pullStatus.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -105,4 +110,65 @@ test("TaskBannerStack 与 ToastContainer 能正确渲染未完全补齐的警告
   const toastHtml = await renderToString(createSSRApp(ToastContainer));
   assert.match(toastHtml, /toast-warning/);
   assert.match(toastHtml, /未完全补齐（已保存已拉取部分）/);
+
+  // 验证后台媒体队列实时提示条与 media_backfill 任务进度条
+  store.mediaQueue.pending_total = 17;
+  store.mediaQueue.session_completed = 5;
+  store.activeTasks.splice(0, store.activeTasks.length, {
+    task_id: "mbf_1",
+    kind: "media_backfill",
+    status: "running",
+    tone: "running",
+    title: "🖼️ 正在补拉缺失图片/语音「测试群」",
+    stepText: "扫描 2 页 · 命中 4/10 条 · 补回 3图/1语音",
+    message: "正在扫描匹配...",
+    pct: 40,
+  });
+  const mediaBannerHtml = await renderToString(createSSRApp(TaskBannerStack));
+  assert.match(mediaBannerHtml, /⏹️ 停止补拉/);
+  assert.match(mediaBannerHtml, /媒体后台收纳中：队列剩余 17 项/);
+  store.mediaQueue.pending_total = 0;
+});
+
+test("buildMediaBackfillTaskView 准确映射运行中、完成、取消与失败视图", () => {
+  const running = buildMediaBackfillTaskView({
+    status: "running",
+    group_name: "AI 实战群",
+    scanned_pages: 3,
+    target_messages: 20,
+    matched_messages: 8,
+    recovered_images: 6,
+    recovered_audio: 2,
+    expired_or_failed: 2,
+    message: "正在分页匹配...",
+  });
+  assert.equal(running.tone, "running");
+  assert.equal(running.pct, 50);
+  assert.match(running.stepText, /扫描 3 页/);
+  assert.match(running.stepText, /补回 6图\/2语音/);
+
+  const done = buildMediaBackfillTaskView({
+    status: "done",
+    group_name: "AI 实战群",
+    scanned_pages: 4,
+    target_messages: 20,
+    matched_messages: 18,
+    recovered_images: 15,
+    recovered_audio: 3,
+    expired_or_failed: 2,
+    message: "媒体补拉完成",
+  });
+  assert.equal(done.tone, "success");
+  assert.equal(done.pct, 100);
+  assert.match(done.badgeText, /2 项已过期/);
+
+  const cancelled = buildMediaBackfillTaskView({
+    status: "cancelled",
+    group_name: "AI 实战群",
+    target_messages: 20,
+    matched_messages: 5,
+    recovered_images: 5,
+  });
+  assert.equal(cancelled.tone, "warning");
+  assert.equal(cancelled.toastType, "warning");
 });
