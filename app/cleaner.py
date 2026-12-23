@@ -41,7 +41,75 @@ class CleanedLine:
     raw_count: int = 1
 
 
+def extract_voice_transcripts(msg: Dict[str, Any]) -> List[Tuple[float, str]]:
+    """提取消息关联的非空语音转写列表 [(duration_sec, text), ...]。"""
+    entries: List[Tuple[float, str]] = []
+    raw_entries = msg.get("audio_transcripts")
+    if isinstance(raw_entries, list):
+        for item in raw_entries:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                txt = str(item[1] or "").strip()
+                if txt:
+                    try:
+                        dur = float(item[0] or 0.0)
+                    except (TypeError, ValueError):
+                        dur = 0.0
+                    entries.append((max(0.0, dur), txt))
+        if entries:
+            return entries
+
+    media_list = msg.get("media")
+    if isinstance(media_list, list):
+        for m in media_list:
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("media_type") or "") != "audio":
+                continue
+            txt = str(m.get("transcript_text") or "").strip()
+            if txt:
+                try:
+                    dur = float(m.get("duration_sec") or 0.0)
+                except (TypeError, ValueError):
+                    dur = 0.0
+                entries.append((max(0.0, dur), txt))
+        if entries:
+            return entries
+
+    single = str(msg.get("voice_transcript") or msg.get("transcript_text") or "").strip()
+    if single:
+        try:
+            dur = float(msg.get("voice_duration_sec") or msg.get("duration_sec") or 0.0)
+        except (TypeError, ValueError):
+            dur = 0.0
+        entries.append((max(0.0, dur), single))
+    return entries
+
+
+def _format_voice_segment(duration_sec: float, transcript: str) -> str:
+    clean = re.sub(r"\s+", " ", str(transcript or "")).strip()
+    if duration_sec > 0:
+        secs = max(1, int(round(duration_sec)))
+        return f"[语音({secs}s): {clean}]"
+    return f"[语音: {clean}]"
+
+
+def expand_voice_content(msg: Dict[str, Any]) -> str:
+    """将带有转写文本的 [语音] 消息展开为可读语料（如 `[语音(28s): ...]`），否则返回原正文。"""
+    content = str(msg.get("content") or "").strip()
+    transcripts = extract_voice_transcripts(msg)
+    if not transcripts:
+        return content
+    formatted = " ".join(_format_voice_segment(dur, txt) for dur, txt in transcripts)
+    if not content or content == "[语音]":
+        return formatted
+    if "[语音]" in content:
+        return content.replace("[语音]", formatted, 1)
+    return f"{content} {formatted}"
+
+
 def is_pure_noise(msg: Dict[str, Any]) -> bool:
+    if extract_voice_transcripts(msg):
+        return False
     content = str(msg.get("content") or "").strip()
     if not content:
         return True
@@ -68,7 +136,7 @@ def _featured_labels(messages: List[Dict[str, Any]], senders: List[str]) -> Dict
         name = str(msg.get("sender_name") or "")
         if (sid or name) not in selected and (name.isdigit() or name not in selected):
             continue
-        if SHORT_CHATTER_RE.fullmatch(str(msg["content"]).strip()):
+        if SHORT_CHATTER_RE.fullmatch(expand_voice_content(msg).strip()):
             continue
         identity = ("id", sid) if sid else ("name", name)
         number = numbers.setdefault(identity, len(numbers) + 1)
@@ -84,7 +152,7 @@ def _format_single_line(
     time_format = "%m-%d %H:%M" if featured or reply_to_featured else "%H:%M"
     t_str = fmt_ts(ts, time_format, tz_name) if ts > 0 else "--:--"
     sender = str(msg.get("sender_name") or "群友").strip()[:20]
-    content = str(msg.get("content") or "").strip()
+    content = expand_voice_content(msg)
     # 压缩过多换行，保留可读性
     content = re.sub(r"\n{3,}", "\n\n", content)
 
@@ -154,7 +222,7 @@ def clean_messages(
     n = len(filtered)
     while i < n:
         cur = filtered[i]
-        cur_text = str(cur.get("content") or "").strip()
+        cur_text = expand_voice_content(cur)
         norm_cur = cur_text.lower()
 
         # 检查后续是否有连续复读（3分钟内相同内容，或同为短水群词）
@@ -164,7 +232,7 @@ def clean_messages(
 
         while j < n and i not in protected and j not in protected:
             nxt = filtered[j]
-            nxt_text = str(nxt.get("content") or "").strip()
+            nxt_text = expand_voice_content(nxt)
             dt = int(nxt.get("timestamp") or 0) - int(filtered[j - 1].get("timestamp") or 0)
             if dt > 180:
                 break

@@ -40,6 +40,9 @@ TASK_TYPE_META: Dict[str, Tuple[str, str, str]] = {
     "member_profile_reduce": ("member_profile", "群友画像", "群友画像 · 融合归档"),
     "qa": ("qa", "智能问答", "智能问答"),
     "qa_stream": ("qa", "智能问答", "流式问答"),
+    "asr_local": ("asr", "语音转文字", "语音转文字 · 本地离线"),
+    "asr_openai_api": ("asr", "语音转文字", "语音转文字 · API"),
+    "asr_test": ("asr", "语音转文字", "语音转文字 · 连通测试"),
     "test": ("test", "连通测试", "连通性测试"),
 }
 
@@ -95,6 +98,8 @@ def get_task_meta(task_type: str) -> Tuple[str, str, str]:
         return ("member_profile", "群友画像", f"群友画像 ({key})")
     if key.startswith("qa"):
         return ("qa", "智能问答", f"智能问答 ({key})")
+    if key.startswith("asr"):
+        return ("asr", "语音转文字", f"语音转文字 ({key})")
     return ("other", "其他任务", key or "未知任务")
 
 
@@ -578,6 +583,9 @@ class MonitorService:
         cache_files, cache_bytes = _dir_stats(self.paths.cache_dir, "*.txt")
         avatar_files, avatar_bytes = _dir_stats(self.paths.avatars_dir)
         media_files, media_bytes = _dir_stats(self.paths.media_dir)
+        media_stats = self.db.media.get_stats()
+        image_bytes = int(media_stats.get("image_bytes") or 0)
+        audio_bytes = int(media_stats.get("audio_bytes") or 0)
         total_bytes = db_bytes + archive_bytes + cache_bytes + avatar_bytes + media_bytes
         return {
             "db_bytes": db_bytes,
@@ -594,6 +602,12 @@ class MonitorService:
             "media_files": media_files,
             "media_bytes": media_bytes,
             "media_mb": round(media_bytes / (1024 * 1024), 2),
+            "image_files": int(media_stats.get("image_count") or 0),
+            "image_bytes": image_bytes,
+            "image_mb": round(image_bytes / (1024 * 1024), 2),
+            "audio_files": int(media_stats.get("audio_count") or 0),
+            "audio_bytes": audio_bytes,
+            "audio_mb": round(audio_bytes / (1024 * 1024), 2),
             "total_bytes": total_bytes,
             "total_mb": round(total_bytes / (1024 * 1024), 2),
         }
@@ -759,28 +773,37 @@ class MonitorService:
             }
         )
 
-        # 7) 本地聊天图片收纳状态
+        # 7) 本地聊天图片与语音收纳状态
         media_stats = self.db.media.get_stats()
         pillow_ok = MediaService.pillow_available()
-        media_summary = (
-            f"已收纳 {media_stats['image_count']} 张图片（去重 {media_stats['unique_files']} 个文件 · {storage['media_mb']} MB）· 永久收藏 {media_stats['kept_count']} 张"
-            if media_stats["image_count"] > 0 or storage["media_files"] > 0
-            else f"暂未收纳聊天图片（{storage['media_mb']} MB）"
-        )
-        media_detail = (
-            "WebP 自动压缩已就绪（Pillow 可用）"
-            if pillow_ok
-            else "未检测到 Pillow，当前以原图格式降级保存（pip install Pillow 后自动启用 WebP 压缩）"
-        )
+        ffmpeg_ok = MediaService.ffmpeg_available()
+        pilk_ok = MediaService.pilk_available()
+        img_cnt = int(media_stats["image_count"])
+        aud_cnt = int(media_stats["audio_count"])
+        tx_cnt = int(media_stats.get("audio_transcribed_count") or 0)
+        if img_cnt > 0 or aud_cnt > 0 or storage["media_files"] > 0:
+            media_summary = (
+                f"已收纳 {img_cnt} 张图片（{storage['image_mb']} MB）· {aud_cnt} 条语音（{storage['audio_mb']} MB，已转文字 {tx_cnt} 条）"
+                f" · 永久收藏 {media_stats['kept_count']} 项"
+            )
+        else:
+            media_summary = f"暂未收纳聊天图片与语音（{storage['media_mb']} MB）"
+        detail_parts = [
+            "WebP 压缩已就绪" if pillow_ok else "未检测到 Pillow（原图降级保存）",
+            f"语音转文字：{cfg.asr.mode}"
+            + (f" ({cfg.asr.local_engine}/{cfg.asr.local_model})" if cfg.asr.mode == "local" else "")
+            + (f" ({cfg.asr.api_model})" if cfg.asr.mode == "openai_api" else ""),
+            f"转码工具：ffmpeg {'可用' if ffmpeg_ok else '未装'} / pilk {'可用' if pilk_ok else '未装'}",
+        ]
         if media_stats["failed_count"] > 0:
-            media_detail += f" · 历史下载失败 {media_stats['failed_count']} 条（不影响原消息阅读）"
+            detail_parts.append(f"历史下载失败 {media_stats['failed_count']} 条（不影响原消息阅读）")
         checks.append(
             {
                 "key": "media",
-                "title": "本地图片收纳状态",
+                "title": "本地图片与语音收纳状态",
                 "status": "ok",
                 "summary": media_summary,
-                "detail": media_detail,
+                "detail": " · ".join(detail_parts),
                 "action": None,
             }
         )

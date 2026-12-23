@@ -4,7 +4,7 @@ import logging
 import re
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
-from app.cleaner import clean_messages
+from app.cleaner import clean_messages, expand_voice_content
 from app.config import ConfigManager
 from app.database import Database
 from app.llm import LLMClient
@@ -328,12 +328,14 @@ class QAService:
                             raw_msgs.append(m)
                 raw_msgs.sort(key=lambda x: (x["timestamp"], x["id"]))
             if raw_msgs:
+                self.db.media.enrich_messages_with_transcripts(raw_msgs)
                 lines: List[str] = []
                 acc = 0
                 for m in raw_msgs:
                     gname = group_name_map.get(str(m["group_id"]), f"群{m['group_id']}")
                     t_str = fmt_ts(int(m["timestamp"]), "%m-%d %H:%M", cfg.timezone)
-                    line = f"[{gname}][{t_str}] {m.get('sender_name') or '群友'}: {m.get('content') or ''}"
+                    body = expand_voice_content(m)
+                    line = f"[{gname}][{t_str}] {m.get('sender_name') or '群友'}: {body}"
                     if acc + len(line) + 1 > 9000:
                         break
                     lines.append(line)
@@ -374,6 +376,7 @@ class QAService:
                 matched.sort(key=lambda x: (x["timestamp"], x["id"]))
 
             if matched:
+                self.db.media.enrich_messages_with_transcripts(matched, group_id=primary_gid)
                 cleaned_lines, _ = clean_messages(matched, tz_name=cfg.timezone)
                 max_ctx = 6000 if context_mode == "hybrid" else min(16000, cfg.llm.chunk_max_chars + 2000)
                 ctx_lines: List[str] = []

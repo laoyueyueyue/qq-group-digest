@@ -11,7 +11,15 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.archive import delete_archive_file, write_profile_markdown
-from app.cleaner import NOISE_EXACT, ONLY_STICKERS_RE, SHORT_CHATTER_RE, clean_messages, is_pure_noise, split_into_chunks
+from app.cleaner import (
+    NOISE_EXACT,
+    ONLY_STICKERS_RE,
+    SHORT_CHATTER_RE,
+    clean_messages,
+    expand_voice_content,
+    is_pure_noise,
+    split_into_chunks,
+)
 from app.config import ConfigManager, WhitelistGroup
 from app.database import Database
 from app.llm import LLMClient
@@ -113,7 +121,7 @@ def _is_effective_raw(
 def _is_effective_msg(msg: Dict[str, Any]) -> bool:
     if is_pure_noise(msg):
         return False
-    content = str(msg.get("content") or "").strip()
+    content = expand_voice_content(msg).strip()
     if not content:
         return False
     if SHORT_CHATTER_RE.fullmatch(content):
@@ -1003,11 +1011,12 @@ class ProfileService:
             after_ts = int(prof["last_analyzed_msg_ts"]) if use_incremental else 0
             after_id = int(prof["last_analyzed_msg_id"]) if use_incremental else 0
             rows = self._fetch_member_rows(group, sid, after_ts=after_ts, after_id=after_id)
+            self.db.media.enrich_messages_with_transcripts(rows, group_id=group.group_id)
             eff_rows = [m for m in rows if _is_effective_msg(m)]
-            non_empty_rows = [m for m in rows if str(m.get("content") or "").strip()]
+            non_empty_rows = [m for m in rows if expand_voice_content(m).strip()]
             raw_cnt = len(rows)
             eff_cnt = len(eff_rows)
-            ch_cnt = sum(len(str(m.get("content") or "").strip()) for m in (eff_rows or (non_empty_rows if force else [])))
+            ch_cnt = sum(len(expand_voice_content(m).strip()) for m in (eff_rows or (non_empty_rows if force else [])))
 
             # 判定是否满足门槛（针对首次建档或全量重算；增量更新只要已有画像且有新消息即可）
             all_eff_cnt = meta["effective_msgs"] if meta else eff_cnt
@@ -1145,6 +1154,7 @@ class ProfileService:
         own_all = self._fetch_member_rows(group, sender_id, after_ts=after_ts, after_id=after_id)
         if not own_all:
             raise ValueError("没有可分析的新增发言")
+        self.db.media.enrich_messages_with_transcripts(own_all, group_id=group.group_id)
 
         own_eff = [m for m in own_all if _is_effective_msg(m)]
         low_data_fallback = False
@@ -1178,8 +1188,9 @@ class ProfileService:
                         f"SELECT * FROM messages WHERE group_id = ? AND message_id IN ({placeholders}){not_blocked}",
                         [group.group_id, *batch, *blocked_params],
                     ).fetchall()
-                    for r in p_rows:
-                        rm = dict(r)
+                    p_dicts = [dict(r) for r in p_rows]
+                    self.db.media.enrich_messages_with_transcripts(p_dicts, group_id=group.group_id)
+                    for rm in p_dicts:
                         mid = str(rm["message_id"])
                         if mid not in sources and not is_pure_noise(rm):
                             sources[mid] = rm
@@ -1193,8 +1204,9 @@ class ProfileService:
                         f"SELECT * FROM messages WHERE group_id = ? AND reply_to_id IN ({placeholders}){not_blocked}",
                         [group.group_id, *batch, *blocked_params],
                     ).fetchall()
-                    for r in c_rows:
-                        rm = dict(r)
+                    c_dicts = [dict(r) for r in c_rows]
+                    self.db.media.enrich_messages_with_transcripts(c_dicts, group_id=group.group_id)
+                    for rm in c_dicts:
                         mid = str(rm["message_id"])
                         if mid not in sources and not is_pure_noise(rm):
                             sources[mid] = rm
@@ -1203,7 +1215,7 @@ class ProfileService:
         for m in sources.values():
             parent = sources.get(str(m.get("reply_to_id") or ""))
             m["reply_preview"] = (
-                f"{parent['sender_name']}: {str(parent['content'] or '')[:100]}" if parent else None
+                f"{parent['sender_name']}: {expand_voice_content(parent)[:100]}" if parent else None
             )
 
         ordered_sources = sorted(
@@ -1238,7 +1250,7 @@ class ProfileService:
         if not chunks:
             raise ValueError("清洗后无有效语料可供分析")
 
-        char_count = sum(len(str(m.get("content") or "").strip()) for m in own_eff)
+        char_count = sum(len(expand_voice_content(m).strip()) for m in own_eff)
         start_ts = int(own_eff[0].get("timestamp") or 0)
         end_ts = int(own_all[-1].get("timestamp") or 0)
         end_id = int(own_all[-1].get("id") or 0)

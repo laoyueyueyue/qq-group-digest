@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from app.cleaner import SHORT_CHATTER_RE, clean_messages, is_pure_noise, split_into_chunks
+from app.cleaner import SHORT_CHATTER_RE, clean_messages, expand_voice_content, is_pure_noise, split_into_chunks
 from app.services.task_manager import TaskCancelledError
 from app.tz import parse_date_bounds_ts
 
@@ -101,10 +101,11 @@ def _prepare(container, group, sender, start_ts, end_ts, discussion, timezone):
     target = {sender}
     scope = (list(allowed | target) if allowed else None) if discussion else [sender]
     rows = container.db.get_messages(group.group_id, start_ts, end_ts, allowed_senders=scope)
+    container.db.media.enrich_messages_with_transcripts(rows, group_id=group.group_id)
     own = [m for m in rows if _matches(m, target)]
     if len({m["sender_id"] for m in own}) > 1:
         raise ValueError("这个昵称对应多个账号，请在精选群友中改用 QQ 号选择具体成员")
-    own = [m for m in own if not is_pure_noise(m) and not SHORT_CHATTER_RE.fullmatch(m["content"].strip())]
+    own = [m for m in own if not is_pure_noise(m) and not SHORT_CHATTER_RE.fullmatch(expand_voice_content(m).strip())]
     if not own:
         raise ValueError("所选日期内没有可分析的本人发言，请调整日期或先补抓历史消息")
     own_ids = {m["message_id"] for m in own}
@@ -121,7 +122,7 @@ def _prepare(container, group, sender, start_ts, end_ts, discussion, timezone):
     # 数据库补全的原始引用可能在区间外，或来自未选择的发言人，按本次来源重建。
     for m in sources.values():
         parent = sources.get(m.get("reply_to_id"))
-        m["reply_preview"] = f"{parent['sender_name']}: {parent['content'][:100]}" if parent else None
+        m["reply_preview"] = f"{parent['sender_name']}: {expand_voice_content(parent)[:100]}" if parent else None
     lines, stats = clean_messages(list(sources.values()), tz_name=timezone, featured_senders=[sender])
     if not stats["featured_messages"]:
         raise ValueError("所选日期内没有可分析的本人发言")

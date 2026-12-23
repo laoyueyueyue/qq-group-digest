@@ -113,8 +113,13 @@ def _is_sticker_image_segment(sdata: Dict[str, Any]) -> bool:
     return False
 
 
-def extract_onebot_image_candidates(event: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """从 OneBot v11 群消息事件中提取正经图片候选列表（自动跳过表情包/贴纸/商城表情）。"""
+def extract_onebot_media_candidates(
+    event: Dict[str, Any],
+    *,
+    include_images: bool = True,
+    include_audio: bool = True,
+) -> List[Dict[str, Any]]:
+    """从 OneBot v11 群消息事件中按顺序提取图片与语音候选列表，保证单条消息内 media_index 唯一不冲突。"""
     post_type = event.get("post_type")
     if post_type not in ("message", "message_sent") or event.get("message_type") != "group":
         return []
@@ -126,32 +131,73 @@ def extract_onebot_image_candidates(event: Dict[str, Any]) -> List[Dict[str, Any
         if not isinstance(seg, dict):
             continue
         stype = seg.get("type", "")
-        if stype != "image":
-            continue
         sdata = seg.get("data") or {}
-        if not isinstance(sdata, dict) or _is_sticker_image_segment(sdata):
+        if not isinstance(sdata, dict):
             continue
-        source_url = str(sdata.get("url") or "").strip()
-        file_key = str(sdata.get("file") or "").strip()
-        original_name = str(sdata.get("filename") or sdata.get("file") or "").strip()
-        try:
-            file_size_hint = int(sdata.get("file_size") or 0)
-        except (TypeError, ValueError):
-            file_size_hint = 0
-        if not source_url and not file_key:
-            continue
-        candidates.append(
-            {
-                "media_index": media_index,
-                "media_type": "image",
-                "source_url": source_url,
-                "file_key": file_key,
-                "original_name": original_name[:255],
-                "file_size_hint": max(0, file_size_hint),
-            }
-        )
-        media_index += 1
+
+        if stype == "image":
+            if _is_sticker_image_segment(sdata):
+                continue
+            source_url = str(sdata.get("url") or "").strip()
+            file_key = str(sdata.get("file") or "").strip()
+            original_name = str(sdata.get("filename") or sdata.get("file") or "").strip()
+            try:
+                file_size_hint = int(sdata.get("file_size") or 0)
+            except (TypeError, ValueError):
+                file_size_hint = 0
+            if not source_url and not file_key:
+                continue
+            if include_images:
+                candidates.append(
+                    {
+                        "media_index": media_index,
+                        "media_type": "image",
+                        "source_url": source_url,
+                        "file_key": file_key,
+                        "original_name": original_name[:255],
+                        "file_size_hint": max(0, file_size_hint),
+                    }
+                )
+            media_index += 1
+        elif stype == "record":
+            source_url = str(sdata.get("url") or "").strip()
+            file_key = str(sdata.get("file") or "").strip()
+            original_name = str(sdata.get("filename") or sdata.get("file") or "").strip()
+            try:
+                file_size_hint = int(sdata.get("file_size") or 0)
+            except (TypeError, ValueError):
+                file_size_hint = 0
+            raw_dur = sdata.get("duration") if sdata.get("duration") is not None else sdata.get("time")
+            try:
+                duration_hint = float(raw_dur or 0)
+            except (TypeError, ValueError):
+                duration_hint = 0.0
+            if not source_url and not file_key:
+                continue
+            if include_audio:
+                candidates.append(
+                    {
+                        "media_index": media_index,
+                        "media_type": "audio",
+                        "source_url": source_url,
+                        "file_key": file_key,
+                        "original_name": original_name[:255],
+                        "file_size_hint": max(0, file_size_hint),
+                        "duration_hint": max(0.0, duration_hint),
+                    }
+                )
+            media_index += 1
     return candidates
+
+
+def extract_onebot_image_candidates(event: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """从 OneBot v11 群消息事件中提取正经图片候选列表（自动跳过表情包/贴纸/商城表情）。"""
+    return extract_onebot_media_candidates(event, include_images=True, include_audio=False)
+
+
+def extract_onebot_audio_candidates(event: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """从 OneBot v11 群消息事件中提取语音 record 候选列表。"""
+    return extract_onebot_media_candidates(event, include_images=False, include_audio=True)
 
 
 def parse_onebot_group_event(

@@ -4,11 +4,35 @@ import logging
 import sqlite3
 import time
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from app.storage.connection import SQLiteConnectionManager
 
 logger = logging.getLogger("qq_digest.storage.media")
+
+BROWSER_PLAYABLE_AUDIO_MIMES = {
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/wave",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/x-m4a",
+    "audio/flac",
+    "audio/webm",
+}
+
+
+def is_browser_playable_media(media_type: str, mime_type: str) -> bool:
+    mtype = str(media_type or "image").strip().lower()
+    mime = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if mtype == "image":
+        return True
+    if mtype == "audio":
+        return mime in BROWSER_PLAYABLE_AUDIO_MIMES
+    return False
 
 
 def is_safe_rel_path(rel_path: str) -> bool:
@@ -50,16 +74,37 @@ def resolve_media_path(media_dir: Path, rel_path: str) -> Optional[Path]:
     return resolved
 
 
-def serialize_media_dto(row: Dict[str, Any]) -> Dict[str, Any]:
+def serialize_media_dto(
+    row: Dict[str, Any],
+    *,
+    asr_state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """面向前端的安全媒体 DTO（绝不泄露本地磁盘路径或已过期的 QQ 外链）。"""
     mid = int(row["id"])
+    mtype = str(row.get("media_type") or "image")
+    mime = str(row.get("mime_type") or "")
+    transcript = str(row.get("transcript_text") or "")
+    analysis_model = str(row.get("analysis_model") or "")
+    analyzed_at = int(row.get("analyzed_at") or 0)
+
+    asr_status = "idle"
+    asr_error = ""
+    if mtype == "audio":
+        if asr_state and asr_state.get("status"):
+            asr_status = str(asr_state["status"])
+            asr_error = str(asr_state.get("error") or "")
+        elif transcript.strip():
+            asr_status = "done"
+        elif analyzed_at > 0:
+            asr_status = "empty"
+
     return {
         "id": mid,
         "group_id": str(row.get("group_id") or ""),
         "message_id": str(row.get("message_id") or ""),
         "media_index": int(row.get("media_index") or 0),
-        "media_type": str(row.get("media_type") or "image"),
-        "mime_type": str(row.get("mime_type") or ""),
+        "media_type": mtype,
+        "mime_type": mime,
         "file_size": int(row.get("file_size") or 0),
         "width": int(row.get("width") or 0),
         "height": int(row.get("height") or 0),
@@ -68,6 +113,12 @@ def serialize_media_dto(row: Dict[str, Any]) -> Dict[str, Any]:
         "keep_forever": bool(row.get("keep_forever")),
         "url": f"/api/media/files/{mid}",
         "created_at": int(row.get("created_at") or 0),
+        "transcript_text": transcript,
+        "analysis_model": analysis_model,
+        "analyzed_at": analyzed_at,
+        "playable": is_browser_playable_media(mtype, mime),
+        "asr_status": asr_status,
+        "asr_error": asr_error,
     }
 
 
@@ -90,6 +141,21 @@ class MediaRepository:
 
     def __init__(self, conn_mgr: SQLiteConnectionManager):
         self.conn_mgr = conn_mgr
+        self._asr_status_provider: Optional[Callable[[int], Optional[Dict[str, Any]]]] = None
+
+    def set_asr_status_provider(
+        self, provider: Optional[Callable[[int], Optional[Dict[str, Any]]]]
+    ) -> None:
+        self._asr_status_provider = provider
+
+    def serialize_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        asr_state = None
+        if self._asr_status_provider is not None and str(row.get("media_type") or "") == "audio":
+            try:
+                asr_state = self._asr_status_provider(int(row["id"]))
+            except Exception:
+                asr_state = None
+        return serialize_media_dto(row, asr_state=asr_state)
 
     def upsert_pending(
         self,
@@ -260,12 +326,94 @@ class MediaRepository:
                 """
                 SELECT * FROM message_media
                 WHERE sha256 = ? AND status = 'ready' AND rel_path != ''
-                ORDER BY id ASC
+                ORDER BY CASE WHEN transcript_text != '' THEN 0 ELSE 1 END, id ASC
                 LIMIT 1
                 """,
                 (digest,),
             ).fetchone()
             return dict(row) if row else None
+
+    def update_transcript(
+        self,
+        media_id: int,
+        *,
+        transcript_text: str,
+        analysis_model: str,
+        analyzed_at: Optional[int] = None,
+    ) -> bool:
+        ts = int(analyzed_at if analyzed_at is not None else time.time())
+        with self.conn_mgr.write() as conn:
+            cur = conn.execute(
+                """
+                UPDATE message_media
+                SET transcript_text = ?, analysis_model = ?, analyzed_at = ?
+                WHERE id = ?
+                """,
+                (str(transcript_text or "").strip(), str(analysis_model or "").strip(), ts, int(media_id)),
+            )
+            return cur.rowcount > 0
+
+    def enrich_messages_with_transcripts(
+        self,
+        items: List[Dict[str, Any]],
+        group_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """零 N+1 批量为语音消息补全已转写文本，供语料清洗、日报总结、画像与问答直接展开使用。"""
+        if not items:
+            return items
+
+        by_group: Dict[str, List[str]] = {}
+        seen: set[Tuple[str, str]] = set()
+        for item in items:
+            mtype = str(item.get("msg_type") or "")
+            content = str(item.get("content") or "")
+            if mtype != "audio" and "[语音]" not in content:
+                continue
+            gid = str(group_id or item.get("group_id") or "").strip()
+            mid = str(item.get("message_id") or "").strip()
+            if gid and mid and (gid, mid) not in seen:
+                seen.add((gid, mid))
+                by_group.setdefault(gid, []).append(mid)
+
+        if not by_group:
+            return items
+
+        tx_map: Dict[Tuple[str, str], List[Tuple[float, str]]] = {}
+        with self.conn_mgr.read() as conn:
+            for gid, mids in by_group.items():
+                for i in range(0, len(mids), 200):
+                    batch = mids[i : i + 200]
+                    placeholders = ",".join(["?"] * len(batch))
+                    rows = conn.execute(
+                        f"""
+                        SELECT message_id, duration_sec, transcript_text
+                        FROM message_media
+                        WHERE group_id = ?
+                          AND message_id IN ({placeholders})
+                          AND media_type = 'audio'
+                          AND status = 'ready'
+                          AND transcript_text != ''
+                        ORDER BY media_index ASC, id ASC
+                        """,
+                        [gid, *batch],
+                    ).fetchall()
+                    for r in rows:
+                        txt = str(r["transcript_text"] or "").strip()
+                        if txt:
+                            tx_map.setdefault((gid, str(r["message_id"])), []).append(
+                                (float(r["duration_sec"] or 0.0), txt)
+                            )
+
+        if tx_map:
+            for item in items:
+                gid = str(group_id or item.get("group_id") or "").strip()
+                mid = str(item.get("message_id") or "").strip()
+                entries = tx_map.get((gid, mid))
+                if entries:
+                    item["audio_transcripts"] = entries
+                    item["voice_transcript"] = " ".join(t for _, t in entries)
+                    item["voice_duration_sec"] = entries[0][0]
+        return items
 
     def list_by_message(
         self, group_id: str, message_id: str, *, ready_only: bool = True
@@ -333,9 +481,9 @@ class MediaRepository:
         key: str = "media",
         msg_id_field: str = "message_id",
         group_id_field: str = "group_id",
-        media_type: str = "image",
+        media_type: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """零 N+1 批量为消息列表挂载已就绪的媒体 DTO 列表。"""
+        """零 N+1 批量为消息列表挂载已就绪的媒体 DTO 列表（默认同时挂载图片与语音）。"""
         if not items:
             return items
 
@@ -358,19 +506,24 @@ class MediaRepository:
                 for i in range(0, len(mids), 200):
                     batch = mids[i : i + 200]
                     placeholders = ",".join(["?"] * len(batch))
+                    params: List[Any] = [gid, *batch]
+                    type_clause = ""
+                    if media_type:
+                        type_clause = "AND media_type = ?"
+                        params.append(media_type)
                     rows = conn.execute(
                         f"""
                         SELECT * FROM message_media
                         WHERE group_id = ?
                           AND message_id IN ({placeholders})
                           AND status = 'ready'
-                          AND media_type = ?
+                          {type_clause}
                         ORDER BY media_index ASC, id ASC
                         """,
-                        [gid, *batch, media_type],
+                        params,
                     ).fetchall()
                     for r in rows:
-                        dto = serialize_media_dto(dict(r))
+                        dto = self.serialize_row(dict(r))
                         media_map.setdefault((gid, str(r["message_id"])), []).append(dto)
 
         if media_map:
@@ -411,7 +564,7 @@ class MediaRepository:
                 for r in rows:
                     row_dict = dict(r)
                     fid = int(row_dict.pop("favorite_id"))
-                    fav_map.setdefault(fid, []).append(serialize_media_dto(row_dict))
+                    fav_map.setdefault(fid, []).append(self.serialize_row(row_dict))
 
         for item in items:
             fid = int(item["id"])
@@ -489,7 +642,7 @@ class MediaRepository:
         }
 
     def get_stats(self) -> Dict[str, Any]:
-        """汇总本地多媒体库统计信息，供系统体检与监控展示。"""
+        """汇总本地多媒体库统计信息（区分图片与语音数量、去重文件与磁盘占用），供系统体检与监控展示。"""
         with self.conn_mgr.read() as conn:
             row = conn.execute(
                 """
@@ -500,10 +653,27 @@ class MediaRepository:
                     COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count,
                     COALESCE(SUM(CASE WHEN status = 'ready' AND keep_forever = 1 THEN 1 ELSE 0 END), 0) AS kept_count,
                     COUNT(DISTINCT CASE WHEN status = 'ready' AND rel_path != '' THEN rel_path END) AS unique_files,
-                    COALESCE(SUM(CASE WHEN status = 'ready' AND media_type = 'image' THEN 1 ELSE 0 END), 0) AS image_count
+                    COALESCE(SUM(CASE WHEN status = 'ready' AND media_type = 'image' THEN 1 ELSE 0 END), 0) AS image_count,
+                    COALESCE(SUM(CASE WHEN status = 'ready' AND media_type = 'audio' THEN 1 ELSE 0 END), 0) AS audio_count,
+                    COALESCE(SUM(CASE WHEN status = 'ready' AND media_type = 'audio' AND transcript_text != '' THEN 1 ELSE 0 END), 0) AS audio_transcribed_count,
+                    COUNT(DISTINCT CASE WHEN status = 'ready' AND media_type = 'image' AND rel_path != '' THEN rel_path END) AS image_unique_files,
+                    COUNT(DISTINCT CASE WHEN status = 'ready' AND media_type = 'audio' AND rel_path != '' THEN rel_path END) AS audio_unique_files
                 FROM message_media
                 """
             ).fetchone()
+            size_rows = conn.execute(
+                """
+                SELECT media_type, COALESCE(SUM(file_size), 0) AS total_bytes
+                FROM (
+                    SELECT media_type, rel_path, MAX(file_size) AS file_size
+                    FROM message_media
+                    WHERE status = 'ready' AND rel_path != ''
+                    GROUP BY media_type, rel_path
+                )
+                GROUP BY media_type
+                """
+            ).fetchall()
+        bytes_by_type = {str(r["media_type"]): int(r["total_bytes"] or 0) for r in size_rows}
         return {
             "total_rows": int(row["total_rows"] or 0),
             "ready_count": int(row["ready_count"] or 0),
@@ -512,4 +682,10 @@ class MediaRepository:
             "kept_count": int(row["kept_count"] or 0),
             "unique_files": int(row["unique_files"] or 0),
             "image_count": int(row["image_count"] or 0),
+            "audio_count": int(row["audio_count"] or 0),
+            "audio_transcribed_count": int(row["audio_transcribed_count"] or 0),
+            "image_unique_files": int(row["image_unique_files"] or 0),
+            "audio_unique_files": int(row["audio_unique_files"] or 0),
+            "image_bytes": bytes_by_type.get("image", 0),
+            "audio_bytes": bytes_by_type.get("audio", 0),
         }

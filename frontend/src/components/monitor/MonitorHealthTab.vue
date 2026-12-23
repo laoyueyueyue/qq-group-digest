@@ -273,7 +273,11 @@ onMounted(() => {
         </span>
         <span>
           <i class="legend-dot storage-seg-media"></i>
-          聊天图片: {{ healthData.storage.media_mb ?? 0 }} MB ({{ healthData.storage.media_files ?? 0 }} 张)
+          聊天图片: {{ healthData.storage.image_mb ?? 0 }} MB ({{ healthData.storage.image_files ?? 0 }} 张)
+        </span>
+        <span>
+          <i class="legend-dot storage-seg-audio"></i>
+          群聊语音: {{ healthData.storage.audio_mb ?? 0 }} MB ({{ healthData.storage.audio_files ?? 0 }} 条)
         </span>
         <span>
           <i class="legend-dot storage-seg-cache"></i>

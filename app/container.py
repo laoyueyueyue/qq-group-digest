@@ -10,6 +10,7 @@ from app.onebot import OneBotHub
 from app.paths import AppPaths
 from app.scheduler import DigestScheduler
 from app.service import DigestService
+from app.services.asr_service import ASRService
 from app.services.avatar_service import AvatarService
 from app.services.backup_service import BackupService
 from app.services.cross_profile_service import CrossProfileService
@@ -43,6 +44,14 @@ class AppContainer:
             self.db,
             self.paths.media_dir,
         )
+        self.asr_service = ASRService(
+            self.config_manager,
+            self.db,
+            self.paths.media_dir,
+            self.paths.models_dir,
+        )
+        self.db.media.set_asr_status_provider(self.asr_service.get_status_for_media)
+        self.media_service.set_audio_ready_callback(self.asr_service.enqueue_if_enabled)
         self.llm_client = LLMClient(self.db, cache_dir=self.paths.cache_dir)
         self.digest_service = DigestService(
             self.config_manager,

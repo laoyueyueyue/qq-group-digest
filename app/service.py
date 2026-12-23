@@ -155,6 +155,8 @@ class DigestService:
             group_id, start, end, allowed_senders=allowed_senders, pending_only=incremental,
             include_progress=preflight and not incremental,
         )
+        if not preflight and messages:
+            self.db.media.enrich_messages_with_transcripts(messages, group_id=group_id)
         if incremental and messages:
             start, end = messages[0]["timestamp"], messages[-1]["timestamp"]
             tz = self.cfg_mgr.config.timezone
@@ -526,6 +528,7 @@ class DigestService:
                 "model": cfg.llm.model,
             }
 
+        self.db.media.enrich_messages_with_transcripts(matched, group_id=group_id)
         cleaned_lines, _ = clean_messages(matched, tz_name=cfg.timezone)
         # 限制问答上下文长度，优先保留最新
         context_lines: List[str] = []

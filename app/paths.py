@@ -12,6 +12,7 @@ from app.config import (
     DATA_DIR,
     DB_PATH,
     MEDIA_DIR,
+    MODELS_DIR,
 )
 
 
@@ -25,6 +26,7 @@ class AppPaths:
     cache_dir: Path
     avatars_dir: Path
     media_dir: Path
+    models_dir: Path
     config_path: Path
     db_path: Path
     static_dir: Path
@@ -38,6 +40,7 @@ class AppPaths:
             cache_dir=CACHE_DIR,
             avatars_dir=AVATARS_DIR,
             media_dir=MEDIA_DIR,
+            models_dir=MODELS_DIR,
             config_path=CONFIG_PATH,
             db_path=DB_PATH,
             static_dir=BASE_DIR / "static",
@@ -54,6 +57,7 @@ class AppPaths:
             cache_dir=data / "chunk_cache",
             avatars_dir=data / "avatars",
             media_dir=data / "media",
+            models_dir=data / "models",
             config_path=data / "config.json",
             db_path=data / "qq_digest.db",
             static_dir=static_dir if static_dir is not None else (BASE_DIR / "static"),
@@ -65,4 +69,5 @@ class AppPaths:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.avatars_dir.mkdir(parents=True, exist_ok=True)
         self.media_dir.mkdir(parents=True, exist_ok=True)
+        self.models_dir.mkdir(parents=True, exist_ok=True)
         self.static_dir.mkdir(parents=True, exist_ok=True)

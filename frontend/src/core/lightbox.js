@@ -22,16 +22,25 @@ export function normalizeMediaEntry(m, meta = {}) {
     file_size: Number(m.file_size || 0),
     width: Number(m.width || 0),
     height: Number(m.height || 0),
+    duration_sec: Number(m.duration_sec || 0),
     original_name: m.original_name || "",
     keep_forever: Boolean(m.keep_forever),
     created_at: Number(m.created_at || 0),
+    transcript_text: String(m.transcript_text || ""),
+    analysis_model: String(m.analysis_model || ""),
+    analyzed_at: Number(m.analyzed_at || 0),
+    playable: m.playable !== false,
+    asr_status: String(m.asr_status || (m.transcript_text ? "done" : "idle")),
+    asr_error: String(m.asr_error || ""),
     sender_name: m.sender_name || meta.sender_name || "",
     timestamp: Number(m.timestamp || meta.timestamp || m.created_at || 0),
   };
 }
 
 export function openLightbox(items, startIndex = 0) {
-  const list = (items || []).map((x) => normalizeMediaEntry(x)).filter(Boolean);
+  const list = (items || [])
+    .map((x) => normalizeMediaEntry(x))
+    .filter((x) => x && x.media_type !== "audio");
   if (!list.length) return false;
   const clamped = Math.max(0, Math.min(list.length - 1, Number(startIndex) || 0));
   lightboxState.items = list;

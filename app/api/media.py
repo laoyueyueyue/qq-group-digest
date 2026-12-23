@@ -6,9 +6,12 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel
 
 from app.api.deps import get_container
+from app.config import ASRConfig
 from app.container import AppContainer
+from app.services.asr_service import ASRUnavailableError
 from app.storage.media_repo import is_safe_rel_path, resolve_media_path
 
 router = APIRouter(prefix="/api", tags=["media"])
@@ -20,7 +23,34 @@ _MIME_EXT_MAP = {
     "image/png": ".png",
     "image/gif": ".gif",
     "image/bmp": ".bmp",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/ogg": ".ogg",
+    "audio/mp4": ".m4a",
+    "audio/aac": ".aac",
+    "audio/flac": ".flac",
+    "audio/silk": ".silk",
+    "audio/amr": ".amr",
 }
+
+
+class TranscribeMediaRequest(BaseModel):
+    force: bool = True
+
+
+class ASRTestRequest(BaseModel):
+    mode: Optional[str] = None
+    local_engine: Optional[str] = None
+    local_model: Optional[str] = None
+    local_device: Optional[str] = None
+    local_compute_type: Optional[str] = None
+    language: Optional[str] = None
+    api_base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    api_model: Optional[str] = None
+    timeout_seconds: Optional[int] = None
 
 
 def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
@@ -38,12 +68,15 @@ def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
     return False
 
 
-def _build_download_name(media_id: int, original_name: str, mime_type: str, file_path: Path) -> str:
+def _build_download_name(
+    media_id: int, original_name: str, mime_type: str, file_path: Path, media_type: str = "image"
+) -> str:
     ext = _MIME_EXT_MAP.get(mime_type) or file_path.suffix or ".bin"
     raw_base = Path(str(original_name or "")).stem
     safe_base = _SAFE_FILENAME_RE.sub("_", raw_base).strip("._")[:60]
     if not safe_base:
-        safe_base = f"chat-image-{media_id}"
+        prefix = "chat-audio" if media_type == "audio" else "chat-image"
+        safe_base = f"{prefix}-{media_id}"
     return f"{safe_base}{ext}"
 
 
@@ -107,6 +140,7 @@ async def get_media_file(
             original_name=str(row.get("original_name") or ""),
             mime_type=mime_type,
             file_path=resolved,
+            media_type=str(row.get("media_type") or "image"),
         )
         return FileResponse(
             path=str(resolved),
@@ -120,3 +154,48 @@ async def get_media_file(
         media_type=mime_type,
         headers=cache_headers,
     )
+
+
+@router.post("/media/{media_id}/transcribe")
+async def transcribe_audio_media(
+    media_id: int,
+    req: Optional[TranscribeMediaRequest] = None,
+    container: AppContainer = Depends(get_container),
+):
+    """手动触发单条语音转文字或重新转写，完成后直接返回更新后的安全媒体 DTO。"""
+    force = req.force if req is not None else True
+    try:
+        return await container.asr_service.transcribe_media(media_id, force=force)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ASRUnavailableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"语音转文字失败：{exc}") from exc
+
+
+@router.get("/asr/status")
+async def get_asr_status(container: AppContainer = Depends(get_container)):
+    """查询语音转文字引擎状态、本地可选依赖安装情况与后台队列负载。"""
+    return container.asr_service.get_environment_status()
+
+
+@router.post("/asr/test")
+async def test_asr_connection(
+    req: Optional[ASRTestRequest] = None,
+    container: AppContainer = Depends(get_container),
+):
+    """测试 OpenAI 兼容语音转写 API 或本地离线引擎可用性（不修改已保存配置）。"""
+    base = container.config_manager.config.asr.model_dump()
+    if req is not None:
+        patch = req.model_dump(exclude_none=True)
+        base.update(patch)
+    try:
+        draft_cfg = ASRConfig.model_validate(base)
+        return await container.asr_service.test_connection(draft_cfg)
+    except ASRUnavailableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"语音转写测试失败：{exc}") from exc

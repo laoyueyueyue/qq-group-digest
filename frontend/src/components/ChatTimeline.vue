@@ -4,7 +4,7 @@ import { collectMessage } from "@/core/knowledge";
 import { normalizeMediaEntry } from "@/core/lightbox";
 import { store, showToast } from "@/core/store";
 import { formatClock, formatTime, getDatePartsInTz } from "@/core/time";
-import { buildSenderCounts, formatSourceText, isBareImagePlaceholder, isNoiseMessage } from "@/core/utils";
+import { buildSenderCounts, formatSourceText, isBareMediaPlaceholder, isNoiseMessage } from "@/core/utils";
 import ChatAvatar from "./ChatAvatar.vue";
 import MediaThumbGrid from "./MediaThumbGrid.vue";
 
@@ -68,7 +68,11 @@ const filteredItems = computed(() => {
     if (hideNoise.value && isNoiseMessage(m)) return false;
     if (senderFilter.value && m.sender_name !== senderFilter.value) return false;
     if (kw) {
-      const hay = `${m.sender_name}\n${m.content}\n${m.reply_preview || ""}`.toLowerCase();
+      const audioTx = (m.media || [])
+        .map((it) => it?.transcript_text || "")
+        .filter(Boolean)
+        .join("\n");
+      const hay = `${m.sender_name}\n${m.content}\n${m.reply_preview || ""}\n${audioTx}`.toLowerCase();
       if (!hay.includes(kw)) return false;
     }
     return true;
@@ -171,10 +175,11 @@ const timelineModel = computed(() => {
           .filter(Boolean)
       : [];
     if (bubbleMedia.length) {
-      allMedia.push(...bubbleMedia);
+      allMedia.push(...bubbleMedia.filter((it) => it.media_type !== "audio"));
     }
 
     const activeKw = props.highlight || keyword.value.trim();
+    const hasAudio = bubbleMedia.some((it) => it.media_type === "audio");
     const bubble = {
       source: m,
       key: bubbleKey,
@@ -186,7 +191,8 @@ const timelineModel = computed(() => {
       replyPreview: m.reply_preview || "",
       html: formatSourceText(m.content, activeKw),
       media: bubbleMedia,
-      hideText: Boolean(bubbleMedia.length && !activeKw && isBareImagePlaceholder(m.content)),
+      highlight: activeKw,
+      hideText: Boolean(bubbleMedia.length && (hasAudio || !activeKw) && isBareMediaPlaceholder(m.content)),
     };
 
     const canMerge =
@@ -548,6 +554,7 @@ defineExpose({
                     <MediaThumbGrid
                       :media="b.media"
                       :gallery="timelineModel.allMedia"
+                      :highlight="b.highlight"
                       :sender-name="blk.data.sender_name"
                       :timestamp="b.source.timestamp"
                     />
@@ -559,6 +566,7 @@ defineExpose({
                   v-if="b.media.length && !b.hideText"
                   :media="b.media"
                   :gallery="timelineModel.allMedia"
+                  :highlight="b.highlight"
                   :sender-name="blk.data.sender_name"
                   :timestamp="b.source.timestamp"
                 />

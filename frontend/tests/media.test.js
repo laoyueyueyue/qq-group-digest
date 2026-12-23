@@ -7,6 +7,15 @@ import { effectScope, reactive } from "vue";
 import { compileScript, parse } from "vue/compiler-sfc";
 
 import {
+  audioPlayerState,
+  formatAudioClock,
+  formatAudioDuration,
+  seekAudio,
+  setAudioFactory,
+  stopAudio,
+  toggleAudio,
+} from "../src/core/audioPlayer.js";
+import {
   closeLightbox,
   lightboxState,
   markMediaKept,
@@ -14,7 +23,7 @@ import {
   openLightbox,
   stepLightbox,
 } from "../src/core/lightbox.js";
-import { isBareImagePlaceholder, isNoiseMessage } from "../src/core/utils.js";
+import { isBareAudioPlaceholder, isBareImagePlaceholder, isBareMediaPlaceholder, isNoiseMessage } from "../src/core/utils.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -208,5 +217,104 @@ test("media components enforce lazy loading, top-layer dialog lightbox, and zero
   assert.match(lightboxSrc, /@cancel\.prevent="closeLightbox"/);
   assert.doesNotMatch(lightboxSrc, /https?:\/\//i);
   assert.match(settingsSrc, /row\.save_images/);
+  assert.match(settingsSrc, /row\.save_audio/);
+  assert.match(settingsSrc, /form\.asr\.mode/);
   assert.match(healthSrc, /storage-seg-media/);
+  assert.match(healthSrc, /storage-seg-audio/);
+
+  const audioBubbleSrc = readFileSync(new URL("../src/components/AudioBubble.vue", import.meta.url), "utf-8");
+  assert.doesNotMatch(audioBubbleSrc, /https?:\/\//i);
+  assert.match(audioBubbleSrc, /\/api\/media\/\$\{id\}\/transcribe/);
+  assert.match(thumbSrc, /AudioBubble/);
+});
+
+test("audioPlayer enforces single active track, pause/resume, seeking, and duration formatting", async () => {
+  assert.equal(formatAudioDuration(0), "语音");
+  assert.equal(formatAudioDuration(28.4), '28"');
+  assert.equal(formatAudioDuration(65), `1'05"`);
+  assert.equal(formatAudioClock(75), "1:15");
+
+  const fakeEvents = [];
+  const fakeEl = {
+    src: "",
+    currentTime: 0,
+    duration: 20,
+    paused: true,
+    load() {
+      fakeEvents.push("load:" + this.src);
+    },
+    play() {
+      this.paused = false;
+      fakeEvents.push("play:" + this.src);
+      return Promise.resolve();
+    },
+    pause() {
+      this.paused = true;
+      fakeEvents.push("pause:" + this.src);
+    },
+    addEventListener() {},
+  };
+  setAudioFactory(() => fakeEl);
+
+  const a1 = { id: 1, url: "/api/media/files/1", duration_sec: 20 };
+  const a2 = { id: 2, url: "/api/media/files/2", duration_sec: 35 };
+
+  await toggleAudio(a1);
+  assert.equal(audioPlayerState.activeKey, "media:1");
+  assert.equal(audioPlayerState.playing, true);
+
+  // 点击另一条语音自动暂停上一条并切换
+  await toggleAudio(a2);
+  assert.equal(audioPlayerState.activeKey, "media:2");
+  assert.equal(audioPlayerState.playing, true);
+  assert.ok(fakeEvents.includes("pause:/api/media/files/1"));
+
+  // 拖动进度条
+  assert.equal(seekAudio(a2, 0.5), true);
+  assert.equal(audioPlayerState.currentTime, 10);
+
+  // 再次点击当前播放条暂停
+  await toggleAudio(a2);
+  assert.equal(audioPlayerState.playing, false);
+
+  stopAudio();
+  setAudioFactory(null);
+});
+
+test("lightbox ignores audio items and media placeholders match [语音]", () => {
+  closeLightbox();
+  assert.equal(
+    openLightbox([
+      { id: 1, media_type: "audio", url: "/api/media/files/1", duration_sec: 12 },
+    ]),
+    false
+  );
+  assert.equal(
+    openLightbox([
+      { id: 1, media_type: "audio", url: "/api/media/files/1", duration_sec: 12 },
+      { id: 2, media_type: "image", url: "/api/media/files/2", width: 400, height: 300 },
+    ]),
+    true
+  );
+  assert.equal(lightboxState.items.length, 1);
+  assert.equal(lightboxState.items[0].id, 2);
+  closeLightbox();
+
+  const audioDto = normalizeMediaEntry({
+    id: 7,
+    media_type: "audio",
+    duration_sec: 28,
+    transcript_text: "测试转写",
+    asr_status: "done",
+    playable: true,
+  });
+  assert.equal(audioDto.media_type, "audio");
+  assert.equal(audioDto.duration_sec, 28);
+  assert.equal(audioDto.transcript_text, "测试转写");
+  assert.equal(audioDto.asr_status, "done");
+  assert.equal(audioDto.playable, true);
+
+  assert.equal(isBareAudioPlaceholder("[语音]"), true);
+  assert.equal(isBareMediaPlaceholder("[语音]"), true);
+  assert.equal(isBareMediaPlaceholder("看这段语音 [语音]"), false);
 });

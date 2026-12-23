@@ -1,0 +1,763 @@
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import io
+import logging
+import shutil
+import struct
+import tempfile
+import threading
+import time
+import wave
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+
+import httpx
+
+from app.config import ASRConfig, ConfigManager
+from app.database import Database
+from app.services.media_service import (
+    MediaService,
+    _transcode_via_ffmpeg,
+    process_audio_bytes,
+)
+from app.storage.media_repo import is_browser_playable_media, resolve_media_path
+
+logger = logging.getLogger("qq_digest.asr")
+
+DEFAULT_ASR_QUEUE_MAXSIZE = 1000
+MAX_TRACKED_ERRORS = 500
+
+
+class ASRUnavailableError(RuntimeError):
+    """本地 ASR 依赖缺失、模型未就绪或音频格式无法解码时抛出的友好异常。"""
+
+
+def _module_installed(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except Exception:
+        return False
+
+
+def _make_silent_wav_bytes(duration_sec: float = 0.5, sample_rate: int = 16000) -> bytes:
+    """用 Python 标准库生成极小的合法静音 WAV（供 API/本地引擎连通性测试使用，零外部依赖）。"""
+    n_frames = max(1600, int(sample_rate * max(0.2, duration_sec)))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * n_frames)
+    return buf.getvalue()
+
+
+def _classify_http_error(exc: Exception, status_code: Optional[int] = None) -> str:
+    if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
+        return "timeout"
+    if isinstance(exc, httpx.ConnectError):
+        return "connect"
+    if status_code in (401, 403):
+        return "auth_error"
+    if status_code == 429:
+        return "rate_limit"
+    if status_code is not None and 500 <= status_code < 600:
+        return "server_error"
+    if status_code is not None and 400 <= status_code < 500:
+        return "bad_request"
+    return "unknown"
+
+
+def _find_sherpa_model_files(models_dir: Path, local_model: str) -> Optional[Tuple[Path, Path]]:
+    """在 data/models/ 下定位 sherpa-onnx SenseVoice 模型与词表文件。"""
+    candidates = []
+    model_hint = str(local_model or "").strip()
+    if model_hint:
+        candidates.append(models_dir / model_hint)
+    candidates.extend(
+        [
+            models_dir / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+            models_dir / "sherpa-onnx-sense-voice",
+            models_dir / "sense-voice",
+        ]
+    )
+    if models_dir.is_dir():
+        for child in sorted(models_dir.iterdir()):
+            if child.is_dir() and "sense" in child.name.lower():
+                candidates.append(child)
+
+    seen = set()
+    for d in candidates:
+        try:
+            resolved = d.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        tokens = resolved / "tokens.txt"
+        if not tokens.is_file():
+            continue
+        for fname in ("model.int8.onnx", "model.onnx"):
+            mfile = resolved / fname
+            if mfile.is_file():
+                return mfile, tokens
+    return None
+
+
+def _read_wav_as_float32(wav_path: Path) -> Tuple[List[float], int]:
+    with wave.open(str(wav_path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sample_rate = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    if sampwidth != 2:
+        raise ASRUnavailableError(f"不支持的 WAV 采样位宽: {sampwidth * 8}bit")
+    total_samples = len(raw) // 2
+    ints = struct.unpack(f"<{total_samples}h", raw)
+    if channels == 1:
+        samples = [v / 32768.0 for v in ints]
+    else:
+        samples = [
+            sum(ints[i : i + channels]) / (channels * 32768.0)
+            for i in range(0, len(ints), channels)
+        ]
+    return samples, sample_rate
+
+
+class ASRService:
+    """
+    双模式语音转文字服务（ASR）：
+    - 模式 A (`local`)：本地离线免费模型（优先 faster-whisper / 可选 sherpa-onnx SenseVoice-Small），按需延迟加载，模型保存在 data/models/
+    - 模式 B (`openai_api`)：OpenAI 兼容 `/audio/transcriptions` 接口（支持 SiliconFlow SenseVoice / Whisper / Groq 等），完整遥测记账
+    - 模式 C (`disabled`)：关闭自动转写，仅收纳播放
+    """
+
+    def __init__(
+        self,
+        cfg_mgr: ConfigManager,
+        db: Database,
+        media_dir: Path,
+        models_dir: Path,
+        *,
+        local_transcribe_fn: Optional[Callable[[Path, ASRConfig], Tuple[str, str]]] = None,
+        api_transcribe_fn: Optional[Callable[[bytes, str, str, ASRConfig], Awaitable[str]]] = None,
+        queue_maxsize: int = DEFAULT_ASR_QUEUE_MAXSIZE,
+    ):
+        self.cfg_mgr = cfg_mgr
+        self.db = db
+        self.media_dir = Path(media_dir)
+        self.models_dir = Path(models_dir)
+        self._local_transcribe_fn = local_transcribe_fn
+        self._api_transcribe_fn = api_transcribe_fn
+        self.queue_maxsize = max(16, int(queue_maxsize))
+
+        self._queue: Optional[asyncio.Queue[Tuple[int, bool]]] = None
+        self._workers: List[asyncio.Task[Any]] = []
+        self._running = False
+
+        self._state_lock = threading.Lock()
+        self._in_flight: set[int] = set()
+        self._failed_errors: Dict[int, str] = {}
+
+        self._model_lock = threading.Lock()
+        self._whisper_sig: Optional[Tuple[str, str, str]] = None
+        self._whisper_model: Any = None
+        self._sherpa_sig: Optional[Tuple[str, str]] = None
+        self._sherpa_recognizer: Any = None
+
+        self.completed_count: int = 0
+        self.failed_count: int = 0
+
+    # ---------- 依赖探测与状态 ----------
+
+    def get_environment_status(self) -> Dict[str, Any]:
+        cfg = self.cfg_mgr.config.asr
+        fw_ok = _module_installed("faster_whisper")
+        sherpa_ok = _module_installed("sherpa_onnx")
+        sherpa_files = _find_sherpa_model_files(self.models_dir, cfg.local_model)
+        ffmpeg_ok = MediaService.ffmpeg_available()
+        pilk_ok = MediaService.pilk_available()
+        with self._state_lock:
+            in_flight_ids = sorted(self._in_flight)
+        return {
+            "mode": cfg.mode,
+            "local_engine": cfg.local_engine,
+            "local_model": cfg.local_model,
+            "api_configured": bool(cfg.api_base_url.strip() and cfg.api_model.strip()),
+            "running": self._running,
+            "queue_size": self.queue_size(),
+            "active_media_ids": in_flight_ids,
+            "completed_count": self.completed_count,
+            "failed_count": self.failed_count,
+            "models_dir": str(self.models_dir),
+            "engines": {
+                "faster_whisper": {
+                    "installed": fw_ok,
+                    "ready": fw_ok,
+                    "install_cmd": "pip install faster-whisper",
+                    "note": "首次转写会自动下载选定模型至 data/models/faster-whisper",
+                },
+                "sherpa_onnx": {
+                    "installed": sherpa_ok,
+                    "model_ready": sherpa_files is not None,
+                    "ready": bool(sherpa_ok and sherpa_files is not None),
+                    "install_cmd": "pip install sherpa-onnx",
+                    "note": "需将 SenseVoice-Small 模型（model.int8.onnx + tokens.txt）解压至 data/models/sherpa-onnx-sense-voice/",
+                },
+            },
+            "transcoders": {
+                "ffmpeg": ffmpeg_ok,
+                "pilk": pilk_ok,
+            },
+        }
+
+    def get_status_for_media(self, media_id: int) -> Optional[Dict[str, Any]]:
+        mid = int(media_id)
+        with self._state_lock:
+            if mid in self._in_flight:
+                return {"status": "transcribing", "error": ""}
+            if mid in self._failed_errors:
+                return {"status": "failed", "error": self._failed_errors[mid]}
+        return None
+
+    def _set_in_flight(self, media_id: int, active: bool) -> None:
+        mid = int(media_id)
+        with self._state_lock:
+            if active:
+                self._in_flight.add(mid)
+                self._failed_errors.pop(mid, None)
+            else:
+                self._in_flight.discard(mid)
+
+    def _set_failed(self, media_id: int, message: str) -> None:
+        mid = int(media_id)
+        with self._state_lock:
+            self._in_flight.discard(mid)
+            if len(self._failed_errors) >= MAX_TRACKED_ERRORS:
+                oldest = next(iter(self._failed_errors))
+                self._failed_errors.pop(oldest, None)
+            self._failed_errors[mid] = str(message or "转写失败")[:240]
+
+    def _clear_failed(self, media_id: int) -> None:
+        with self._state_lock:
+            self._failed_errors.pop(int(media_id), None)
+
+    # ---------- 后台低并发队列生命周期 ----------
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        self._queue = asyncio.Queue(maxsize=self.queue_maxsize)
+        self._running = True
+        concurrency = max(1, min(4, int(self.cfg_mgr.config.asr.max_concurrency or 1)))
+        self._workers = [
+            asyncio.create_task(self._worker_loop(i), name=f"asr-worker-{i}")
+            for i in range(concurrency)
+        ]
+
+    async def stop(self) -> None:
+        self._running = False
+        for task in self._workers:
+            if not task.done():
+                task.cancel()
+        if self._workers:
+            await asyncio.gather(*self._workers, return_exceptions=True)
+        self._workers = []
+        self._queue = None
+        with self._state_lock:
+            self._in_flight.clear()
+
+    async def drain(self, timeout: float = 15.0) -> None:
+        if self._queue is None:
+            return
+        await asyncio.wait_for(self._queue.join(), timeout=timeout)
+
+    def queue_size(self) -> int:
+        return self._queue.qsize() if self._queue is not None else 0
+
+    def enqueue_if_enabled(self, media_id: int) -> bool:
+        """语音落盘 ready 后自动调用：仅当 ASR 模式非 disabled 时静默入队。"""
+        if self.cfg_mgr.config.asr.mode == "disabled":
+            return False
+        return self.enqueue(media_id, force=False)
+
+    def enqueue(self, media_id: int, *, force: bool = False) -> bool:
+        mid = int(media_id)
+        if mid <= 0:
+            return False
+        with self._state_lock:
+            if mid in self._in_flight:
+                return False
+            self._in_flight.add(mid)
+            self._failed_errors.pop(mid, None)
+
+        if self._queue is not None and self._running:
+            try:
+                self._queue.put_nowait((mid, bool(force)))
+                return True
+            except asyncio.QueueFull:
+                self._set_failed(mid, "语音转写队列已满，请稍后手动重试")
+                return False
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._run_background_item(mid, force=bool(force)))
+            return True
+        except RuntimeError:
+            self._set_in_flight(mid, False)
+            return False
+
+    async def _run_background_item(self, media_id: int, *, force: bool = False) -> None:
+        try:
+            await self.transcribe_media(media_id, force=force)
+        except Exception as exc:
+            logger.warning("后台语音转写失败 (media_id=%d): %s", media_id, exc)
+            self._set_failed(media_id, str(exc))
+            self.failed_count += 1
+
+    async def _worker_loop(self, worker_idx: int) -> None:
+        assert self._queue is not None
+        while self._running:
+            try:
+                media_id, force = await self._queue.get()
+            except asyncio.CancelledError:
+                break
+            try:
+                await self.transcribe_media(media_id, force=force)
+            except asyncio.CancelledError:
+                self._set_in_flight(media_id, False)
+                self._queue.task_done()
+                raise
+            except Exception as exc:
+                logger.warning("ASR Worker #%d 转写失败 (media_id=%d): %s", worker_idx, media_id, exc)
+                self._set_failed(media_id, str(exc))
+                self.failed_count += 1
+            finally:
+                self._queue.task_done()
+
+    # ---------- 本地离线引擎 ----------
+
+    def _get_faster_whisper_model(self, cfg: ASRConfig) -> Any:
+        if not _module_installed("faster_whisper"):
+            raise ASRUnavailableError(
+                "尚未安装本地转写依赖 faster-whisper。请运行 `pip install faster-whisper` 后重试，或切换为 OpenAI 兼容 API 模式。"
+            )
+        model_name = (cfg.local_model or "small").strip() or "small"
+        device = (cfg.local_device or "auto").strip()
+        compute_type = (cfg.local_compute_type or "int8").strip()
+        sig = (model_name, device, compute_type)
+
+        with self._model_lock:
+            if self._whisper_model is not None and self._whisper_sig == sig:
+                return self._whisper_model
+            from faster_whisper import WhisperModel  # type: ignore
+
+            fw_dir = self.models_dir / "faster-whisper"
+            fw_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                model = WhisperModel(
+                    model_name,
+                    device=device,
+                    compute_type=compute_type,
+                    download_root=str(fw_dir),
+                )
+            except Exception as exc:
+                if device != "cpu":
+                    logger.warning("faster-whisper 初始化 (%s/%s) 失败，降级 CPU int8: %s", device, compute_type, exc)
+                    model = WhisperModel(
+                        model_name,
+                        device="cpu",
+                        compute_type="int8",
+                        download_root=str(fw_dir),
+                    )
+                else:
+                    raise ASRUnavailableError(f"加载 faster-whisper 模型失败：{exc}") from exc
+            self._whisper_model = model
+            self._whisper_sig = sig
+            return model
+
+    def _get_sherpa_recognizer(self, cfg: ASRConfig) -> Any:
+        if not _module_installed("sherpa_onnx"):
+            raise ASRUnavailableError(
+                "尚未安装 sherpa-onnx。请运行 `pip install sherpa-onnx`，并将 SenseVoice-Small 模型解压到 data/models/sherpa-onnx-sense-voice/。"
+            )
+        found = _find_sherpa_model_files(self.models_dir, cfg.local_model)
+        if found is None:
+            raise ASRUnavailableError(
+                f"未在 {self.models_dir} 中找到 SenseVoice-Small 模型文件（需要 model.int8.onnx 或 model.onnx 与 tokens.txt）。"
+            )
+        model_file, tokens_file = found
+        lang = (cfg.language or "auto").strip() or "auto"
+        sig = (str(model_file), lang)
+        with self._model_lock:
+            if self._sherpa_recognizer is not None and self._sherpa_sig == sig:
+                return self._sherpa_recognizer
+            import sherpa_onnx  # type: ignore
+
+            rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(model_file),
+                tokens=str(tokens_file),
+                language=lang,
+                use_itn=True,
+                num_threads=2,
+            )
+            self._sherpa_recognizer = rec
+            self._sherpa_sig = sig
+            return rec
+
+    def _transcribe_local_sync(self, audio_path: Path, cfg: ASRConfig) -> Tuple[str, str]:
+        if self._local_transcribe_fn is not None:
+            return self._local_transcribe_fn(audio_path, cfg)
+
+        engine = (cfg.local_engine or "faster_whisper").strip().lower()
+        if engine == "sherpa_onnx":
+            rec = self._get_sherpa_recognizer(cfg)
+            wav_to_read = audio_path
+            tmp_wav: Optional[Path] = None
+            try:
+                if audio_path.suffix.lower() != ".wav":
+                    ff = _transcode_via_ffmpeg(audio_path.read_bytes(), audio_path.suffix, target_format="wav")
+                    if ff is None:
+                        raise ASRUnavailableError("sherpa-onnx 需要 WAV 音频或本机安装 ffmpeg 进行解码")
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                        tmp_wav = Path(tf.name)
+                        tf.write(ff[0])
+                    wav_to_read = tmp_wav
+                samples, sample_rate = _read_wav_as_float32(wav_to_read)
+                stream = rec.create_stream()
+                stream.accept_waveform(sample_rate, samples)
+                rec.decode_stream(stream)
+                text = str(getattr(stream.result, "text", "") or "").strip()
+                return text, f"local:sherpa-onnx/{cfg.local_model or 'sense-voice'}"
+            finally:
+                if tmp_wav is not None:
+                    tmp_wav.unlink(missing_ok=True)
+
+        # 默认 faster-whisper
+        model = self._get_faster_whisper_model(cfg)
+        lang = (cfg.language or "").strip() or None
+        segments, _info = model.transcribe(
+            str(audio_path),
+            language=lang,
+            vad_filter=True,
+            beam_size=5,
+        )
+        parts = [str(getattr(seg, "text", "") or "").strip() for seg in segments]
+        text = "".join(parts).strip()
+        return text, f"local:faster-whisper/{cfg.local_model or 'small'}"
+
+    # ---------- OpenAI 兼容 API ----------
+
+    async def _transcribe_openai_api(
+        self,
+        audio_bytes: bytes,
+        filename: str,
+        mime_type: str,
+        cfg: ASRConfig,
+        *,
+        group_id: str = "",
+        task_type: str = "asr_openai_api",
+    ) -> Tuple[str, str]:
+        base_url = (cfg.api_base_url or "").strip().rstrip("/")
+        model_name = (cfg.api_model or "").strip() or "whisper-1"
+        if not base_url:
+            raise ASRUnavailableError("请先在「系统设置 → 语音转文字」填写 OpenAI 兼容 API Base URL")
+
+        t0 = time.perf_counter()
+        if self._api_transcribe_fn is not None:
+            try:
+                text = await self._api_transcribe_fn(audio_bytes, filename, mime_type, cfg)
+                dur_ms = int((time.perf_counter() - t0) * 1000)
+                self.db.tokens.record_token_usage(
+                    task_type=task_type,
+                    group_id=group_id,
+                    model=model_name,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    duration_ms=dur_ms,
+                    status="ok",
+                )
+                return str(text or "").strip(), f"api:{model_name}"
+            except Exception as exc:
+                dur_ms = int((time.perf_counter() - t0) * 1000)
+                self.db.tokens.record_token_usage(
+                    task_type=task_type,
+                    group_id=group_id,
+                    model=model_name,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    duration_ms=dur_ms,
+                    status="error",
+                    error_type=_classify_http_error(exc),
+                    error_message=str(exc),
+                )
+                raise
+
+        endpoint = f"{base_url}/audio/transcriptions"
+        headers: Dict[str, str] = {}
+        api_key = (cfg.api_key or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        data: Dict[str, str] = {
+            "model": model_name,
+            "response_format": "json",
+        }
+        lang = (cfg.language or "").strip()
+        if lang:
+            data["language"] = lang
+
+        timeout = httpx.Timeout(
+            connect=10.0,
+            read=float(max(10, int(cfg.timeout_seconds or 60))),
+            write=30.0,
+            pool=10.0,
+        )
+        status_code: Optional[int] = None
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                resp = await client.post(
+                    endpoint,
+                    headers=headers,
+                    data=data,
+                    files={"file": (filename, audio_bytes, mime_type or "audio/mpeg")},
+                )
+                status_code = resp.status_code
+                if resp.status_code >= 400:
+                    err_detail = resp.text.strip()[:300]
+                    raise RuntimeError(f"HTTP {resp.status_code}: {err_detail}")
+                try:
+                    payload = resp.json()
+                    text = str(payload.get("text") or "").strip() if isinstance(payload, dict) else str(payload).strip()
+                except ValueError:
+                    text = resp.text.strip()
+
+            dur_ms = int((time.perf_counter() - t0) * 1000)
+            self.db.tokens.record_token_usage(
+                task_type=task_type,
+                group_id=group_id,
+                model=model_name,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                duration_ms=dur_ms,
+                status="ok",
+            )
+            return text, f"api:{model_name}"
+        except Exception as exc:
+            dur_ms = int((time.perf_counter() - t0) * 1000)
+            self.db.tokens.record_token_usage(
+                task_type=task_type,
+                group_id=group_id,
+                model=model_name,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                duration_ms=dur_ms,
+                status="error",
+                error_type=_classify_http_error(exc, status_code),
+                error_message=str(exc),
+            )
+            raise
+
+    # ---------- 统一转写入口 ----------
+
+    def _prepare_audio_for_asr(
+        self, file_path: Path, mime_type: str
+    ) -> Tuple[Path, bytes, str, str, Optional[Path]]:
+        """确保送入 ASR 的音频为标准可解码格式；若为原始 SILK/AMR，尝试按需转码至临时文件。"""
+        raw = file_path.read_bytes()
+        if is_browser_playable_media("audio", mime_type):
+            return file_path, raw, file_path.name, mime_type, None
+
+        converted = process_audio_bytes(raw, original_name=file_path.name)
+        if converted and converted.get("playable"):
+            ext = str(converted["ext"] or ".wav")
+            out_bytes: bytes = converted["data"]
+            out_mime = str(converted["mime_type"] or "audio/wav")
+            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
+                tmp_path = Path(tf.name)
+                tf.write(out_bytes)
+            return tmp_path, out_bytes, f"audio{ext}", out_mime, tmp_path
+
+        raise ASRUnavailableError(
+            f"该语音为原始 {mime_type or file_path.suffix} 格式且本机缺少转码工具（ffmpeg / pilk），暂无法自动转文字。"
+        )
+
+    async def transcribe_media(
+        self,
+        media_id: int,
+        *,
+        force: bool = False,
+        cfg_override: Optional[ASRConfig] = None,
+    ) -> Dict[str, Any]:
+        """转写指定音频媒体并落库 `transcript_text`、`analysis_model`、`analyzed_at`，返回最新 DTO。"""
+        mid = int(media_id)
+        row = self.db.media.get_by_id(mid)
+        if not row or row.get("status") != "ready":
+            raise ValueError("语音记录不存在或尚未就绪")
+        if str(row.get("media_type") or "") != "audio":
+            raise ValueError("仅支持对语音类型媒体执行语音转文字")
+
+        if not force and str(row.get("transcript_text") or "").strip():
+            self._set_in_flight(mid, False)
+            return {
+                "ok": True,
+                "cached": True,
+                "media": self.db.media.serialize_row(row),
+                "transcript_text": str(row.get("transcript_text") or ""),
+                "analysis_model": str(row.get("analysis_model") or ""),
+                "duration_ms": 0,
+            }
+
+        asr_cfg = cfg_override or self.cfg_mgr.config.asr
+        if asr_cfg.mode == "disabled":
+            self._set_in_flight(mid, False)
+            raise ASRUnavailableError(
+                "当前语音转文字模式为「关闭」，请先前往「系统设置 → 语音转文字」选择本地离线模型或 OpenAI 兼容 API 模式。"
+            )
+
+        dur_sec = float(row.get("duration_sec") or 0.0)
+        if dur_sec > float(asr_cfg.max_audio_duration_sec):
+            self._set_in_flight(mid, False)
+            raise ASRUnavailableError(
+                f"该语音时长 {dur_sec:.0f}s 超过上限 {asr_cfg.max_audio_duration_sec}s，已跳过自动转写。"
+            )
+
+        rel_path = str(row.get("rel_path") or "").strip()
+        resolved = resolve_media_path(self.media_dir, rel_path)
+        if resolved is None or not resolved.is_file():
+            self._set_in_flight(mid, False)
+            raise FileNotFoundError("本地语音文件缺失，无法转写")
+
+        self._set_in_flight(mid, True)
+        tmp_path: Optional[Path] = None
+        t0 = time.perf_counter()
+        try:
+            work_path, work_bytes, work_name, work_mime, tmp_path = await asyncio.to_thread(
+                self._prepare_audio_for_asr,
+                resolved,
+                str(row.get("mime_type") or ""),
+            )
+            group_id = str(row.get("group_id") or "")
+            if asr_cfg.mode == "local":
+                try:
+                    text, model_label = await asyncio.to_thread(
+                        self._transcribe_local_sync, work_path, asr_cfg
+                    )
+                    dur_ms = int((time.perf_counter() - t0) * 1000)
+                    self.db.tokens.record_token_usage(
+                        task_type="asr_local",
+                        group_id=group_id,
+                        model=model_label,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        total_tokens=0,
+                        duration_ms=dur_ms,
+                        status="ok",
+                    )
+                except Exception as exc:
+                    dur_ms = int((time.perf_counter() - t0) * 1000)
+                    self.db.tokens.record_token_usage(
+                        task_type="asr_local",
+                        group_id=group_id,
+                        model=f"local:{asr_cfg.local_engine}/{asr_cfg.local_model}",
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        total_tokens=0,
+                        duration_ms=dur_ms,
+                        status="error",
+                        error_type="unknown",
+                        error_message=str(exc),
+                    )
+                    raise
+            else:
+                text, model_label = await self._transcribe_openai_api(
+                    work_bytes,
+                    work_name,
+                    work_mime,
+                    asr_cfg,
+                    group_id=group_id,
+                    task_type="asr_openai_api",
+                )
+                dur_ms = int((time.perf_counter() - t0) * 1000)
+
+            now_ts = int(time.time())
+            self.db.media.update_transcript(
+                mid,
+                transcript_text=text,
+                analysis_model=model_label,
+                analyzed_at=now_ts,
+            )
+            self._clear_failed(mid)
+            self._set_in_flight(mid, False)
+            self.completed_count += 1
+            updated_row = self.db.media.get_by_id(mid) or row
+            return {
+                "ok": True,
+                "cached": False,
+                "media": self.db.media.serialize_row(updated_row),
+                "transcript_text": text,
+                "analysis_model": model_label,
+                "duration_ms": dur_ms,
+                "mode": asr_cfg.mode,
+            }
+        except Exception as exc:
+            self._set_failed(mid, str(exc))
+            raise
+        finally:
+            self._set_in_flight(mid, False)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    async def test_connection(self, draft_cfg: Optional[ASRConfig] = None) -> Dict[str, Any]:
+        """测试当前或表单草稿中的 ASR 配置连通性与可用性。"""
+        cfg = draft_cfg or self.cfg_mgr.config.asr
+        if cfg.mode == "disabled":
+            raise ASRUnavailableError("当前 ASR 模式为「关闭」，请先选择「本地离线免费模型」或「OpenAI 兼容 API」")
+
+        wav_bytes = _make_silent_wav_bytes(0.5)
+        t0 = time.perf_counter()
+
+        if cfg.mode == "openai_api":
+            text, model_label = await self._transcribe_openai_api(
+                wav_bytes,
+                "asr-connectivity-test.wav",
+                "audio/wav",
+                cfg,
+                group_id="",
+                task_type="asr_test",
+            )
+            dur_ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "ok": True,
+                "mode": "openai_api",
+                "model": model_label,
+                "duration_ms": dur_ms,
+                "text_preview": text[:120],
+                "message": f"语音转写 API 连通成功（{model_label}，耗时 {dur_ms}ms）",
+            }
+
+        # 本地离线引擎测试
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                tmp_path = Path(tf.name)
+                tf.write(wav_bytes)
+            text, model_label = await asyncio.to_thread(self._transcribe_local_sync, tmp_path, cfg)
+            dur_ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "ok": True,
+                "mode": "local",
+                "model": model_label,
+                "duration_ms": dur_ms,
+                "text_preview": text[:120],
+                "message": f"本地离线引擎就绪（{model_label}，试跑耗时 {dur_ms}ms）",
+            }
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)

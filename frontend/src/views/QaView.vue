@@ -1,6 +1,7 @@
 <script setup>
 import { collectMessage } from "@/core/knowledge";
 import { computed, ref } from "vue";
+import MediaThumbGrid from "@/components/MediaThumbGrid.vue";
 import QaThreadPanel from "@/components/QaThreadPanel.vue";
 import { api } from "@/core/api";
 import {
@@ -13,7 +14,7 @@ import {
   store,
 } from "@/core/store";
 import { formatTime } from "@/core/time";
-import { formatSourceText } from "@/core/utils";
+import { formatSourceText, isBareMediaPlaceholder } from "@/core/utils";
 
 const activeSubTab = ref("search"); // "search" | "chat"
 const groups = computed(() => store.dashboard?.groups || []);
@@ -323,9 +324,18 @@ function onChatCreated(sess) {
                 ↪ 回复 {{ m.reply_preview }}
               </div>
               <div
+                v-if="!(m.media?.length && isBareMediaPlaceholder(m.content))"
                 class="search-result-snippet"
-                v-html="formatSourceText(m.content, searchResult.keywords[0] || '')"
+                v-html="formatSourceText(m.snippet || m.content, searchResult.keywords[0] || '')"
               ></div>
+              <MediaThumbGrid
+                v-if="m.media?.length"
+                :media="m.media"
+                :highlight="searchResult.keywords[0] || ''"
+                compact
+                :sender-name="m.sender_name"
+                :timestamp="m.timestamp"
+              />
             </div>
           </div>
         </div>

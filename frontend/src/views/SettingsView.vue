@@ -19,8 +19,26 @@ const loading = ref(false);
 const saving = ref(false);
 const fetchingModels = ref(false);
 const testingLlm = ref(false);
+const testingAsr = ref(false);
+const loadingAsrStatus = ref(false);
+const asrStatus = ref(null);
 const fetchedModels = ref([]);
 const pendingMapPromptReset = ref(null);
+
+const asrDefaults = {
+  mode: "disabled",
+  local_engine: "faster_whisper",
+  local_model: "small",
+  local_device: "auto",
+  local_compute_type: "int8",
+  language: "zh",
+  api_base_url: "",
+  api_key: "",
+  api_model: "FunAudioLLM/SenseVoiceSmall",
+  timeout_seconds: 60,
+  max_concurrency: 1,
+  max_audio_duration_sec: 600,
+};
 
 const form = reactive({
   timezone: "Asia/Shanghai",
@@ -56,6 +74,7 @@ const form = reactive({
     auto_summary_hour: 23,
     auto_summary_minute: 0,
   },
+  asr: { ...asrDefaults },
   whitelist_groups: [],
   summary_prompt: "",
 });
@@ -105,6 +124,7 @@ async function loadSettings() {
       auto_summary_hour: cfg.schedule.auto_summary_hour,
       auto_summary_minute: cfg.schedule.auto_summary_minute,
     });
+    Object.assign(form.asr, asrDefaults, cfg.asr || {});
     form.whitelist_groups = (cfg.whitelist_groups || []).map((g) => ({
       group_id: g.group_id || "",
       name: g.name || "",
@@ -112,6 +132,7 @@ async function loadSettings() {
       summary_style: g.summary_style || "auto",
       enabled: g.enabled !== false,
       save_images: g.save_images !== false,
+      save_audio: g.save_audio !== false,
       auto_profile: Boolean(g.auto_profile),
       auto_summary: g.auto_summary !== false,
       senders_text: (g.allowed_senders || []).join(", "),
@@ -134,6 +155,7 @@ function addGroupRow() {
     summary_style: "auto",
     enabled: true,
     save_images: true,
+    save_audio: true,
     auto_profile: false,
     auto_summary: true,
     senders_text: "",
@@ -208,6 +230,46 @@ async function testLlm() {
   }
 }
 
+async function loadAsrStatus() {
+  loadingAsrStatus.value = true;
+  try {
+    asrStatus.value = await api("/api/asr/status");
+  } catch (_) {
+    asrStatus.value = null;
+  } finally {
+    loadingAsrStatus.value = false;
+  }
+}
+
+async function copyInstallCmd(cmd) {
+  const ok = await copyToClipboard(cmd);
+  showToast(ok ? `已复制安装命令：${cmd}` : "复制失败", ok ? "success" : "error");
+}
+
+async function testAsr() {
+  testingAsr.value = true;
+  try {
+    const res = await apiJson("/api/asr/test", "POST", {
+      mode: form.asr.mode,
+      local_engine: form.asr.local_engine,
+      local_model: form.asr.local_model.trim() || "small",
+      local_device: form.asr.local_device,
+      local_compute_type: form.asr.local_compute_type,
+      language: form.asr.language.trim(),
+      api_base_url: form.asr.api_base_url.trim(),
+      api_key: form.asr.api_key,
+      api_model: form.asr.api_model.trim() || "FunAudioLLM/SenseVoiceSmall",
+      timeout_seconds: parseNumberOr(form.asr.timeout_seconds, 60),
+    });
+    showToast(res.message || `语音转写测试成功（耗时 ${res.duration_ms}ms）`, "success");
+    await loadAsrStatus();
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    testingAsr.value = false;
+  }
+}
+
 async function resetPrompt() {
   try {
     const res = await api("/api/config/default-prompt");
@@ -233,6 +295,7 @@ async function saveConfig() {
         summary_style: r.summary_style || "auto",
         enabled: Boolean(r.enabled),
         save_images: Boolean(r.save_images),
+        save_audio: Boolean(r.save_audio),
         auto_summary: Boolean(r.auto_summary),
         auto_profile: Boolean(r.auto_profile),
         allowed_senders: parseSenderList(r.senders_text),
@@ -280,6 +343,20 @@ async function saveConfig() {
         auto_summary_hour: parseNumberOr(form.schedule.auto_summary_hour, 23),
         auto_summary_minute: parseNumberOr(form.schedule.auto_summary_minute, 0),
       },
+      asr: {
+        mode: form.asr.mode || "disabled",
+        local_engine: form.asr.local_engine || "faster_whisper",
+        local_model: form.asr.local_model.trim() || "small",
+        local_device: form.asr.local_device || "auto",
+        local_compute_type: form.asr.local_compute_type || "int8",
+        language: form.asr.language.trim(),
+        api_base_url: form.asr.api_base_url.trim(),
+        api_key: form.asr.api_key,
+        api_model: form.asr.api_model.trim() || "FunAudioLLM/SenseVoiceSmall",
+        timeout_seconds: parseNumberOr(form.asr.timeout_seconds, 60),
+        max_concurrency: parseNumberOr(form.asr.max_concurrency, 1),
+        max_audio_duration_sec: parseNumberOr(form.asr.max_audio_duration_sec, 600),
+      },
       whitelist_groups: groups,
       summary_prompt: form.summary_prompt,
     };
@@ -292,6 +369,7 @@ async function saveConfig() {
     pendingMapPromptReset.value = null;
     showToast("设置已保存并立即生效！", "success");
     await loadSettings();
+    await loadAsrStatus();
     await loadDashboard();
   } catch (err) {
     showToast(`保存失败: ${err.message}`, "error");
@@ -302,6 +380,7 @@ async function saveConfig() {
 
 onMounted(() => {
   loadSettings();
+  loadAsrStatus();
 });
 </script>
 
@@ -519,6 +598,9 @@ onMounted(() => {
             <label class="checkbox-label" title="开启后自动收纳正经聊天图片并自动过滤表情包，关闭后不再下载落盘">
               <input v-model="row.save_images" type="checkbox" /> 收纳群聊图片（自动过滤表情包）
             </label>
+            <label class="checkbox-label" title="开启后后台异步收纳该群语音消息并支持浏览器播放与自动转文字">
+              <input v-model="row.save_audio" type="checkbox" /> 收纳群聊语音
+            </label>
             <label class="checkbox-label"><input v-model="row.auto_profile" type="checkbox" /> 自动画像</label>
             <span class="wl-senders-label">🎨 风格：</span>
             <select v-model="row.summary_style" class="wl-style">
@@ -553,6 +635,156 @@ onMounted(() => {
             />
             <button type="button" class="btn btn-secondary btn-sm" @click="openPickerForRow(row, true)">
               ⭐ 选择精选群友
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3.5 语音转文字（ASR）配置 -->
+    <div class="card">
+      <div class="section-head" style="margin-top: 0;">
+        <h3>🎙️ 语音转文字（ASR · 收到语音后台静默转写）</h3>
+        <button type="button" class="btn btn-ghost btn-sm" :disabled="loadingAsrStatus" @click="loadAsrStatus">
+          {{ loadingAsrStatus ? "检测中..." : "🔄 刷新环境状态" }}
+        </button>
+      </div>
+      <p class="muted small" style="margin-top: 0;">
+        语音落盘后自动进入后台低并发队列静默转文字，转写内容会自动融入日报总结、群友画像、个人深度报告与跨群搜索；任意单条语音也可在聊天记录里随时手动点击「转文字 / 重转」。
+      </p>
+
+      <div class="asr-mode-grid">
+        <label class="asr-mode-card" :class="{ active: form.asr.mode === 'local' }">
+          <input v-model="form.asr.mode" type="radio" value="local" />
+          <div>
+            <strong>🖥️ 本地离线免费模型</strong>
+            <div class="small muted">0 费用、数据不出本机，支持 faster-whisper / sherpa-onnx（模型存 data/models/）</div>
+          </div>
+        </label>
+        <label class="asr-mode-card" :class="{ active: form.asr.mode === 'openai_api' }">
+          <input v-model="form.asr.mode" type="radio" value="openai_api" />
+          <div>
+            <strong>☁️ OpenAI 兼容语音 API</strong>
+            <div class="small muted">标准 /audio/transcriptions 接口（支持硅基流动 SenseVoiceSmall / Whisper 等）</div>
+          </div>
+        </label>
+        <label class="asr-mode-card" :class="{ active: form.asr.mode === 'disabled' }">
+          <input v-model="form.asr.mode" type="radio" value="disabled" />
+          <div>
+            <strong>🔇 关闭自动转写</strong>
+            <div class="small muted">仅收纳并支持浏览器播放微信式语音条，不触发自动转文字</div>
+          </div>
+        </label>
+      </div>
+
+      <!-- 环境依赖提示条 -->
+      <div v-if="asrStatus" class="asr-env-bar">
+        <span class="pill pill-compact" :class="asrStatus.engines?.faster_whisper?.installed ? 'status-ok' : 'pill-warn'">
+          faster-whisper：{{ asrStatus.engines?.faster_whisper?.installed ? "已就绪" : "未安装" }}
+        </span>
+        <span class="pill pill-compact" :class="asrStatus.engines?.sherpa_onnx?.ready ? 'status-ok' : 'pill-info'">
+          sherpa-onnx：{{ asrStatus.engines?.sherpa_onnx?.installed ? (asrStatus.engines?.sherpa_onnx?.model_ready ? "已就绪" : "已装包·待放模型") : "未安装" }}
+        </span>
+        <span class="pill pill-compact" :class="asrStatus.transcoders?.ffmpeg ? 'status-ok' : 'pill-info'">
+          ffmpeg：{{ asrStatus.transcoders?.ffmpeg ? "可用" : "未检测到" }}
+        </span>
+        <span class="pill pill-compact" :class="asrStatus.transcoders?.pilk ? 'status-ok' : 'pill-info'">
+          pilk(SILK)：{{ asrStatus.transcoders?.pilk ? "可用" : "未安装" }}
+        </span>
+        <button
+          v-if="form.asr.mode === 'local' && !asrStatus.engines?.[form.asr.local_engine]?.installed"
+          type="button"
+          class="btn btn-secondary btn-sm"
+          @click="copyInstallCmd(asrStatus.engines?.[form.asr.local_engine]?.install_cmd || 'pip install faster-whisper')"
+        >
+          📋 复制安装命令：{{ asrStatus.engines?.[form.asr.local_engine]?.install_cmd || "pip install faster-whisper" }}
+        </button>
+      </div>
+
+      <!-- 本地离线引擎参数 -->
+      <div v-if="form.asr.mode === 'local'" class="asr-subpanel">
+        <div class="form-row">
+          <div class="field">
+            <label>本地引擎</label>
+            <select v-model="form.asr.local_engine">
+              <option value="faster_whisper">faster-whisper（推荐 · 一行安装自动下模型）</option>
+              <option value="sherpa_onnx">sherpa-onnx（SenseVoice-Small 极速离线）</option>
+            </select>
+          </div>
+          <div class="field flex-1">
+            <label>模型规格（faster-whisper 填 tiny/base/small/medium/large-v3-turbo；sherpa 填 data/models/ 子目录名）</label>
+            <input v-model="form.asr.local_model" type="text" placeholder="small" />
+          </div>
+          <div class="field" style="max-width: 130px;">
+            <label>推理设备</label>
+            <select v-model="form.asr.local_device">
+              <option value="auto">自动 (auto)</option>
+              <option value="cpu">CPU</option>
+              <option value="cuda">CUDA GPU</option>
+            </select>
+          </div>
+          <div class="field" style="max-width: 145px;">
+            <label>计算精度</label>
+            <select v-model="form.asr.local_compute_type">
+              <option value="int8">int8（CPU 推荐）</option>
+              <option value="float16">float16（GPU 推荐）</option>
+              <option value="float32">float32</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row" style="margin-bottom: 0;">
+          <div class="field" style="max-width: 150px;">
+            <label>识别语言（zh / 留空自动）</label>
+            <input v-model="form.asr.language" type="text" placeholder="zh" />
+          </div>
+          <div class="field" style="max-width: 150px;">
+            <label>后台并发数（1-4）</label>
+            <input v-model.number="form.asr.max_concurrency" type="number" min="1" max="4" />
+          </div>
+          <div class="field" style="max-width: 170px;">
+            <label>单条语音最长（秒）</label>
+            <input v-model.number="form.asr.max_audio_duration_sec" type="number" min="30" max="3600" />
+          </div>
+          <div class="field field-btn">
+            <button type="button" class="btn btn-secondary" :disabled="testingAsr" @click="testAsr">
+              {{ testingAsr ? "⏳ 测试中（首次会下载模型）..." : "⚡ 测试本地引擎" }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- OpenAI 兼容 API 参数 -->
+      <div v-if="form.asr.mode === 'openai_api'" class="asr-subpanel">
+        <div class="form-row">
+          <div class="field flex-1">
+            <label>API Base URL（例如 <code>https://api.siliconflow.cn/v1</code> 或 <code>https://api.openai.com/v1</code>）</label>
+            <input v-model="form.asr.api_base_url" type="text" placeholder="https://api.siliconflow.cn/v1" />
+          </div>
+          <div class="field flex-1">
+            <label>API Key（独立配置，不与上方主模型冲突）</label>
+            <input v-model="form.asr.api_key" type="password" placeholder="sk-..." />
+          </div>
+        </div>
+        <div class="form-row" style="margin-bottom: 0;">
+          <div class="field flex-1">
+            <label>语音转写模型（如 <code>FunAudioLLM/SenseVoiceSmall</code> / <code>whisper-1</code>）</label>
+            <input v-model="form.asr.api_model" type="text" placeholder="FunAudioLLM/SenseVoiceSmall" />
+          </div>
+          <div class="field" style="max-width: 120px;">
+            <label>语种</label>
+            <input v-model="form.asr.language" type="text" placeholder="zh" />
+          </div>
+          <div class="field" style="max-width: 120px;">
+            <label>超时（秒）</label>
+            <input v-model.number="form.asr.timeout_seconds" type="number" min="10" max="300" />
+          </div>
+          <div class="field" style="max-width: 115px;">
+            <label>并发（1-4）</label>
+            <input v-model.number="form.asr.max_concurrency" type="number" min="1" max="4" />
+          </div>
+          <div class="field field-btn">
+            <button type="button" class="btn btn-secondary" :disabled="testingAsr" @click="testAsr">
+              {{ testingAsr ? "⏳ 测试中..." : "⚡ 测试连通" }}
             </button>
           </div>
         </div>

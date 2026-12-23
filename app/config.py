@@ -22,6 +22,7 @@ ARCHIVES_DIR = BASE_DIR / "archives"
 CACHE_DIR = DATA_DIR / "chunk_cache"
 AVATARS_DIR = DATA_DIR / "avatars"
 MEDIA_DIR = DATA_DIR / "media"
+MODELS_DIR = DATA_DIR / "models"
 CONFIG_PATH = DATA_DIR / "config.json"
 DB_PATH = DATA_DIR / "qq_digest.db"
 
@@ -33,6 +34,10 @@ class WhitelistGroup(BaseModel):
     save_images: bool = Field(
         default=True,
         description="是否收纳该群的正经聊天图片（自动跳过表情包/贴纸；关闭后不再下载落盘）",
+    )
+    save_audio: bool = Field(
+        default=True,
+        description="是否收纳该群聊语音消息（后台异步拉取并本地落盘；关闭后不再下载与转写）",
     )
     auto_profile: bool = False
     auto_summary: bool = Field(default=True, description="是否参与每日定时自动总结")
@@ -125,6 +130,68 @@ class ScheduleConfig(BaseModel):
     backup_snooze_until_ts: int = Field(default=0, description="稍后提醒截止时间戳")
 
 
+class ASRConfig(BaseModel):
+    mode: Literal["disabled", "local", "openai_api"] = Field(
+        default="disabled",
+        description="自动语音转文字模式: disabled(仅收纳播放) | local(本地免费离线模型) | openai_api(OpenAI 兼容 API)",
+    )
+    local_engine: Literal["faster_whisper", "sherpa_onnx"] = Field(
+        default="faster_whisper",
+        description="本地离线转写引擎: faster_whisper(推荐, 一行安装) | sherpa_onnx(SenseVoice-Small)",
+    )
+    local_model: str = Field(
+        default="small",
+        max_length=160,
+        description="本地模型规格（faster-whisper 如 tiny/base/small/medium/large-v3-turbo；sherpa-onnx 为 data/models/ 下模型目录名）",
+    )
+    local_device: Literal["auto", "cpu", "cuda"] = Field(
+        default="auto",
+        description="本地推理设备: auto | cpu | cuda",
+    )
+    local_compute_type: Literal["int8", "float16", "float32"] = Field(
+        default="int8",
+        description="本地推理精度: int8(CPU 推荐) | float16(GPU 推荐) | float32",
+    )
+    language: str = Field(
+        default="zh",
+        max_length=16,
+        description="识别语种代码（zh 为中文，留空自动检测）",
+    )
+    api_base_url: str = Field(
+        default="",
+        max_length=300,
+        description="OpenAI 兼容语音转写接口 Base URL（如 https://api.siliconflow.cn/v1）",
+    )
+    api_key: str = Field(
+        default="",
+        max_length=300,
+        description="OpenAI 兼容语音转写接口 API Key",
+    )
+    api_model: str = Field(
+        default="FunAudioLLM/SenseVoiceSmall",
+        max_length=160,
+        description="OpenAI 兼容语音转写模型名称（如 FunAudioLLM/SenseVoiceSmall 或 whisper-1）",
+    )
+    timeout_seconds: int = Field(
+        default=60,
+        ge=10,
+        le=300,
+        description="单次语音转写 API 请求超时（秒）",
+    )
+    max_concurrency: int = Field(
+        default=1,
+        ge=1,
+        le=4,
+        description="后台语音转写并发数（本地引擎建议保持 1）",
+    )
+    max_audio_duration_sec: int = Field(
+        default=600,
+        ge=30,
+        le=3600,
+        description="允许自动转写的单条语音最大时长（秒）",
+    )
+
+
 class AppConfig(BaseModel):
     host: str = Field(default="127.0.0.1")
     port: int = Field(default=8000)
@@ -135,6 +202,7 @@ class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     onebot: OneBotConfig = Field(default_factory=OneBotConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
+    asr: ASRConfig = Field(default_factory=ASRConfig)
     whitelist_groups: List[WhitelistGroup] = Field(default_factory=list)
     summary_prompt: str = Field(default=DEFAULT_SUMMARY_PROMPT)
     map_prompt: str = Field(default=DEFAULT_MAP_PROMPT)
@@ -255,7 +323,7 @@ class ConfigManager:
             for key, value in patch.items():
                 if value is None:
                     continue
-                if key in ("llm", "onebot", "schedule") and isinstance(value, dict) and isinstance(merged.get(key), dict):
+                if key in ("llm", "onebot", "schedule", "asr") and isinstance(value, dict) and isinstance(merged.get(key), dict):
                     merged[key] = {**merged[key], **value}
                 else:
                     merged[key] = value

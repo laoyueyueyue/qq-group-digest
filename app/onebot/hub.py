@@ -40,6 +40,7 @@ class OneBotHub:
         self.transport = OneBotTransport(cfg_mgr)
         if self.media_service is not None:
             self.media_service.set_onebot_image_resolver(self.resolve_image_readonly)
+            self.media_service.set_onebot_record_resolver(self.resolve_record_readonly)
         self.puller = HistoryPuller(
             cfg_mgr=cfg_mgr,
             get_db=lambda: self.db,
@@ -249,6 +250,23 @@ class OneBotHub:
         if not key or not self.is_connected:
             return None
         resp = await self.call_action("get_image", {"file": key}, timeout=10.0)
+        if not resp or resp.get("status") == "failed":
+            return None
+        data = resp.get("data")
+        return data if isinstance(data, dict) else None
+
+    async def resolve_record_readonly(
+        self, file_key: str, out_format: str = "mp3"
+    ) -> Optional[Dict[str, Any]]:
+        """只读调用 OneBot get_record 获取语音本地路径 / URL / base64，绝不外发任何消息。"""
+        key = str(file_key or "").strip()
+        if not key or not self.is_connected:
+            return None
+        params: Dict[str, Any] = {"file": key}
+        fmt = str(out_format or "").strip().lower()
+        if fmt:
+            params["out_format"] = fmt
+        resp = await self.call_action("get_record", params, timeout=15.0)
         if not resp or resp.get("status") == "failed":
             return None
         data = resp.get("data")

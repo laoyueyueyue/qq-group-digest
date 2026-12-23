@@ -5,6 +5,7 @@ import re
 import sqlite3
 from collections import defaultdict
 
+from app.cleaner import expand_voice_content
 from app.tz import DEFAULT_TIMEZONE, fmt_ts
 
 _QUOTE = re.compile(
@@ -39,7 +40,9 @@ def index_quotes(conn: sqlite3.Connection, sid: int, content: str, messages,
         candidates = by_name.get(name.strip(), []) if name else messages
         hits = []
         for m in candidates:
-            if quote not in m["content"]:
+            body = str(m.get("content") or "")
+            expanded = expand_voice_content(m)
+            if quote not in body and quote not in expanded:
                 continue
             if clock and fmt_ts(m["timestamp"], "%H:%M", tz_name) != clock.zfill(5):
                 continue

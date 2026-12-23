@@ -28,6 +28,7 @@ class ConfigPatchRequest(BaseModel):
     llm: Optional[Dict[str, Any]] = None
     onebot: Optional[Dict[str, Any]] = None
     schedule: Optional[Dict[str, Any]] = None
+    asr: Optional[Dict[str, Any]] = None
     whitelist_groups: Optional[List[Dict[str, Any]]] = None
     summary_prompt: Optional[str] = None
     map_prompt: Optional[str] = None

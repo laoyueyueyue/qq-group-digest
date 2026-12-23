@@ -66,6 +66,18 @@ export function isBareImagePlaceholder(text) {
   return /^(?:\s|\[图片[^\]]*\])+$/.test(c);
 }
 
+export function isBareAudioPlaceholder(text) {
+  const c = String(text || "").trim();
+  if (!c) return true;
+  return /^(?:\s|\[语音\])+$/.test(c);
+}
+
+export function isBareMediaPlaceholder(text) {
+  const c = String(text || "").trim();
+  if (!c) return true;
+  return /^(?:\s|\[图片[^\]]*\]|\[语音\])+$/.test(c);
+}
+
 export function isNoiseMessage(m) {
   if (Array.isArray(m?.media) && m.media.length > 0) return false;
   if (typeof m.is_noise === "boolean") return m.is_noise;

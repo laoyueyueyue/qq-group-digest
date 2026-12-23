@@ -302,8 +302,17 @@ class MessageRepository:
             clauses.append("timestamp <= ?")
             params.append(end_ts)
         if keyword:
-            clauses.append("instr(lower(content), lower(?)) > 0")
-            params.append(keyword)
+            clauses.append(
+                "(instr(lower(content), lower(?)) > 0 OR EXISTS ("
+                "SELECT 1 FROM message_media mm "
+                "WHERE mm.group_id = messages.group_id "
+                "AND mm.message_id = messages.message_id "
+                "AND mm.media_type = 'audio' "
+                "AND mm.status = 'ready' "
+                "AND mm.transcript_text != '' "
+                "AND instr(lower(mm.transcript_text), lower(?)) > 0))"
+            )
+            params.extend([keyword, keyword])
         where = " AND ".join(clauses)
         with self.conn_mgr.read() as conn:
             total = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {where}", params).fetchone()[0]
@@ -344,6 +353,22 @@ class MessageRepository:
             )
             pattern = f"%{kw}%"
             params.extend([pattern, pattern, pattern, pattern])
+
+        # 同时检索已转写语音消息的 transcript_text（复用 Schema v10 索引 idx_message_media_group_msg，无需升 Schema）
+        if clean_kws:
+            tx_conds = " OR ".join(["instr(lower(mm.transcript_text), lower(?)) > 0"] * len(clean_kws))
+            or_parts.append(
+                f"EXISTS ("
+                f"SELECT 1 FROM message_media mm "
+                f"WHERE mm.group_id = {alias}.group_id "
+                f"AND mm.message_id = {alias}.message_id "
+                f"AND mm.media_type = 'audio' "
+                f"AND mm.status = 'ready' "
+                f"AND mm.transcript_text != '' "
+                f"AND ({tx_conds})"
+                f")"
+            )
+            params.extend(clean_kws)
 
         if not or_parts:
             return "", []

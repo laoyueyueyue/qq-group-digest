@@ -350,3 +350,328 @@
     font-size: 24px;
   }
 }
+
+/* ==================== 微信式语音播放条 & 转写区 ==================== */
+.media-attach-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.media-audio-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.audio-bubble {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  max-width: 100%;
+}
+
+.audio-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 38px;
+  padding: 6px 12px 6px 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: linear-gradient(135deg, #ecfdf5 0%, #dcfce7 100%);
+  color: #065f46;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.audio-bubble.is-compact .audio-bar {
+  min-height: 34px;
+  padding: 4px 10px 4px 6px;
+}
+
+.audio-bubble.is-playing .audio-bar {
+  border-color: rgba(5, 150, 105, 0.65);
+  box-shadow: 0 2px 8px rgba(16, 185, 129, 0.18);
+}
+
+.audio-bubble.is-unplayable .audio-bar {
+  border-color: rgba(148, 163, 184, 0.45);
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.audio-play-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 999px;
+  background: #10b981;
+  color: #ffffff;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.15s ease;
+}
+
+.audio-play-btn:hover:not(:disabled) {
+  background: #059669;
+  transform: scale(1.05);
+}
+
+.audio-play-btn:disabled {
+  background: #94a3b8;
+  cursor: not-allowed;
+}
+
+.audio-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.4);
+  border-top-color: #ffffff;
+  border-radius: 50%;
+  animation: audioSpin 0.7s linear infinite;
+}
+
+@keyframes audioSpin {
+  to { transform: rotate(360deg); }
+}
+
+.audio-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.audio-wave span {
+  display: block;
+  width: 2.5px;
+  height: 5px;
+  border-radius: 2px;
+  background: #10b981;
+  opacity: 0.55;
+}
+
+.audio-wave span:nth-child(2) {
+  height: 10px;
+}
+
+.audio-wave span:nth-child(3) {
+  height: 7px;
+}
+
+.audio-wave.active span {
+  opacity: 1;
+  animation: audioWavePulse 0.9s ease-in-out infinite;
+}
+
+.audio-wave.active span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.audio-wave.active span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes audioWavePulse {
+  0%, 100% { transform: scaleY(0.5); }
+  50% { transform: scaleY(1.25); }
+}
+
+.audio-progress-wrap {
+  flex: 1 1 auto;
+  min-width: 54px;
+  display: flex;
+  align-items: center;
+}
+
+.audio-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    #10b981 0%,
+    #10b981 var(--audio-pct, 0%),
+    rgba(6, 95, 70, 0.18) var(--audio-pct, 0%),
+    rgba(6, 95, 70, 0.18) 100%
+  );
+  cursor: pointer;
+  outline: none;
+}
+
+.audio-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #059669;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+.audio-duration {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.audio-unplayable-note {
+  font-size: 12px;
+  font-weight: 600;
+  flex: 1 1 auto;
+}
+
+.audio-dl-link {
+  font-size: 12px;
+  font-weight: 600;
+  color: #2563eb;
+  text-decoration: none;
+}
+
+.audio-dl-link:hover {
+  text-decoration: underline;
+}
+
+.audio-kept-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #ffffff;
+  background: rgba(217, 119, 6, 0.88);
+  white-space: nowrap;
+}
+
+.audio-error-line {
+  font-size: 11.5px;
+  color: #dc2626;
+}
+
+.audio-transcript-row {
+  max-width: min(520px, 100%);
+}
+
+.audio-tx-card {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: rgba(248, 250, 252, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text, #1e293b);
+}
+
+.audio-tx-text {
+  word-break: break-word;
+}
+
+.audio-tx-state {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.audio-tx-action {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.4);
+  background: #ffffff;
+  color: #334155;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.audio-tx-action:hover {
+  border-color: #10b981;
+  color: #047857;
+  background: #ecfdf5;
+}
+
+.audio-tx-action.is-subtle {
+  padding: 1px 6px;
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.audio-tx-action.is-subtle:hover {
+  opacity: 1;
+}
+
+.audio-tx-err {
+  font-size: 11.5px;
+  color: #dc2626;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==================== 系统设置 ASR 卡片 & 存储图例 ==================== */
+.asr-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin: 10px 0 12px;
+}
+
+.asr-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border, #e2e8f0);
+  background: var(--bg-soft, #f8fafc);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.asr-mode-card.active {
+  border-color: #10b981;
+  background: #ecfdf5;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.15);
+}
+
+.asr-mode-card input[type="radio"] {
+  margin-top: 3px;
+}
+
+.asr-env-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px dashed rgba(148, 163, 184, 0.45);
+  margin-bottom: 12px;
+}
+
+.asr-subpanel {
+  padding-top: 4px;
+}
+
+.storage-seg-audio {
+  background: #10b981;
+}

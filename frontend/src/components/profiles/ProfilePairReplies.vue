@@ -8,7 +8,7 @@ import { lightboxState, normalizeMediaEntry } from "@/core/lightbox";
 import { buildPairTimeline } from "@/core/pairChat";
 import { store } from "@/core/store";
 import { formatClock } from "@/core/time";
-import { formatSourceText, isBareImagePlaceholder } from "@/core/utils";
+import { formatSourceText, isBareMediaPlaceholder } from "@/core/utils";
 
 const props = defineProps({
   groupId: { type: String, required: true },
@@ -65,7 +65,7 @@ const pairGallery = computed(() => {
   const pushList = (list, sender, ts) => {
     for (const raw of list || []) {
       const item = normalizeMediaEntry(raw, { sender_name: sender, timestamp: ts, group_id: props.groupId });
-      if (!item) continue;
+      if (!item || item.media_type === "audio") continue;
       const key = item.id != null ? `id:${item.id}` : item.url;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -324,13 +324,14 @@ watch(
                   class="prof-chat-quote-media"
                   :media="entry.item.target_media"
                   :gallery="pairGallery"
+                  :highlight="keyword.trim()"
                   compact
                   :sender-name="entry.item.to_name"
                   :timestamp="entry.item.target_timestamp"
                 />
 
                 <div
-                  v-if="!(entry.item.media?.length && !keyword.trim() && isBareImagePlaceholder(entry.displayContent))"
+                  v-if="!(entry.item.media?.length && !keyword.trim() && isBareMediaPlaceholder(entry.displayContent))"
                   class="prof-chat-text"
                   v-html="formatSourceText(entry.displayContent, keyword.trim())"
                 />
@@ -338,6 +339,7 @@ watch(
                   v-if="entry.item.media?.length"
                   :media="entry.item.media"
                   :gallery="pairGallery"
+                  :highlight="keyword.trim()"
                   compact
                   :sender-name="entry.item.from_name"
                   :timestamp="entry.item.timestamp"

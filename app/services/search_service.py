@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional
 
+from app.cleaner import expand_voice_content
 from app.config import ConfigManager
 from app.database import Database
 from app.services.profile_insights import profile_fields, visible_profile
@@ -125,13 +126,15 @@ class SearchService:
                 limit=lim,
                 allowed_senders_by_group=wl_map or None,
             )
+            self.db.media.attach_to_messages(raw_msgs)
             for m in raw_msgs:
                 gid = str(m["group_id"])
+                expanded_body = expand_voice_content(m)
                 messages_out.append(
                     {
                         **m,
                         "group_name": group_name_map.get(gid, f"群{gid}"),
-                        "snippet": _make_snippet(m.get("content", ""), keywords),
+                        "snippet": _make_snippet(expanded_body, keywords),
                     }
                 )
 

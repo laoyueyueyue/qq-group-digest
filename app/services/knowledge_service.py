@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 
+from app.cleaner import expand_voice_content
 from app.config import ConfigManager
 from app.database import Database
 from app.tz import fmt_ts
@@ -63,11 +64,14 @@ class KnowledgeService:
                 )
             elif kind == "media":
                 if row.get("status") != "ready":
-                    raise ValueError("该图片尚未就绪或已失效，无法收藏")
+                    raise ValueError("该媒体尚未就绪或已失效，无法收藏")
                 gid = str(row["group_id"])
                 group_ids = [gid]
                 group = self.cfg_mgr.config.get_group(gid)
                 group_name = group.name if group else gid
+                is_audio = str(row.get("media_type") or "") == "audio"
+                fallback_label = "[聊天语音]" if is_audio else "[聊天图片]"
+                tx_text = str(row.get("transcript_text") or "").strip() if is_audio else ""
                 parent_msg = conn.execute(
                     "SELECT id, sender_name, content, timestamp FROM messages WHERE group_id=? AND message_id=? LIMIT 1",
                     (gid, str(row["message_id"])),
@@ -78,13 +82,20 @@ class KnowledgeService:
                         source_label=f"{group_name} · {parent_msg['sender_name']}",
                         source_ts=int(parent_msg["timestamp"]),
                     )
-                    content = excerpt.strip() or str(parent_msg["content"] or "").strip() or "[聊天图片]"
+                    parent_body = str(parent_msg["content"] or "").strip()
+                    if is_audio and tx_text:
+                        parent_body = expand_voice_content({
+                            "content": parent_body or "[语音]",
+                            "voice_transcript": tx_text,
+                            "voice_duration_sec": float(row.get("duration_sec") or 0.0),
+                        })
+                    content = excerpt.strip() or parent_body or fallback_label
                 else:
                     fields.update(
-                        source_label=f"{group_name} · 聊天图片",
+                        source_label=f"{group_name} · {'聊天语音' if is_audio else '聊天图片'}",
                         source_ts=int(row["created_at"]),
                     )
-                    content = excerpt.strip() or str(row.get("original_name") or "").strip() or "[聊天图片]"
+                    content = excerpt.strip() or tx_text or str(row.get("original_name") or "").strip() or fallback_label
                 media_ids = [int(row["id"])]
             else:
                 group_ids = [row["group_id"]]
@@ -115,16 +126,16 @@ class KnowledgeService:
                 else:
                     group = self.cfg_mgr.config.get_group(row["group_id"])
                     name = group.name if group else row["group_id"]
-                    content = row["content"]
+                    msg_media_rows = conn.execute(
+                        "SELECT id, media_type, duration_sec, transcript_text FROM message_media WHERE group_id=? AND message_id=? AND status IN ('ready', 'pending') ORDER BY media_index ASC, id ASC",
+                        (str(row["group_id"]), str(row["message_id"])),
+                    ).fetchall()
+                    media_ids = [int(r["id"]) for r in msg_media_rows]
+                    msg_dict = dict(row)
+                    msg_dict["media"] = [dict(r) for r in msg_media_rows]
+                    content = expand_voice_content(msg_dict)
                     fields.update(message_row=source_id, source_label=f"{name} · {row['sender_name']}",
                                   source_ts=row["timestamp"])
-                    media_ids = [
-                        int(r["id"])
-                        for r in conn.execute(
-                            "SELECT id FROM message_media WHERE group_id=? AND message_id=? AND status IN ('ready', 'pending')",
-                            (str(row["group_id"]), str(row["message_id"])),
-                        ).fetchall()
-                    ]
             if not content.strip():
                 raise ValueError("不能收藏空内容")
             fields["content"] = content
