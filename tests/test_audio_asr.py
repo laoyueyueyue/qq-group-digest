@@ -522,3 +522,12 @@ def test_audio_file_endpoint_supports_http_range_and_health_backup(tmp_path: Pat
     maintenance.backup(tmp_path, snap_dir)
     maintenance.restore(snap_dir, restored_dir)
     assert (restored_dir / "data" / "media" / rel).read_bytes() == wav
+
+
+def test_whisper_audio_decoder_returns_16k_float32_bypassing_pyav_metadata_errors(tmp_path: Path):
+    wav_path = tmp_path / "sample.wav"
+    wav_path.write_bytes(_make_wav(duration_sec=0.5, sample_rate=16000))
+    arr = asr_mod._decode_audio_for_whisper(wav_path)
+    assert hasattr(arr, "dtype")
+    assert str(arr.dtype) == "float32"
+    assert len(arr) == 8000

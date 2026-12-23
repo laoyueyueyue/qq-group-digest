@@ -106,6 +106,64 @@ def _find_sherpa_model_files(models_dir: Path, local_model: str) -> Optional[Tup
     return None
 
 
+def _decode_audio_for_whisper(audio_path: Path) -> Any:
+    """
+    将音频安全解码为 16kHz 单声道 float32 numpy 数组供 faster-whisper 直接消费，
+    规避 faster-whisper 1.2.x 与 PyAV 19+ 中 av.open(metadata_errors=...) 的上游不兼容。
+    """
+    try:
+        import numpy as np  # type: ignore
+    except Exception:
+        return str(audio_path)
+
+    # 1) 若本身已是 16kHz 16-bit WAV，零依赖直接读取
+    if audio_path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(audio_path), "rb") as wf:
+                if wf.getframerate() == 16000 and wf.getsampwidth() == 2:
+                    channels = wf.getnchannels()
+                    pcm = wf.readframes(wf.getnframes())
+                    arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                    if channels > 1:
+                        arr = arr.reshape(-1, channels).mean(axis=1)
+                    return arr
+        except Exception:
+            pass
+
+    # 2) 优先用 ffmpeg 直接解码为 16kHz 单声道 16-bit WAV
+    ff_wav = _transcode_via_ffmpeg(audio_path.read_bytes(), audio_path.suffix, target_format="wav")
+    if ff_wav is not None:
+        try:
+            with wave.open(io.BytesIO(ff_wav[0]), "rb") as wf:
+                pcm = wf.readframes(wf.getnframes())
+                channels = wf.getnchannels()
+                arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                if channels > 1:
+                    arr = arr.reshape(-1, channels).mean(axis=1)
+                return arr
+        except Exception:
+            pass
+
+    # 3) 无 ffmpeg 时直接用 PyAV（不传已废弃的 metadata_errors 参数）重采样至 16kHz mono
+    try:
+        import av  # type: ignore
+
+        resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=16000)
+        chunks = []
+        with av.open(str(audio_path), mode="r") as container:
+            for frame in container.decode(audio=0):
+                frame.pts = None
+                for resampled in resampler.resample(frame):
+                    chunks.append(resampled.to_ndarray().reshape(-1))
+            for resampled in resampler.resample(None):
+                chunks.append(resampled.to_ndarray().reshape(-1))
+        if chunks:
+            return np.concatenate(chunks).astype(np.float32) / 32768.0
+        return np.zeros(0, dtype=np.float32)
+    except Exception:
+        return str(audio_path)
+
+
 def _read_wav_as_float32(wav_path: Path) -> Tuple[List[float], int]:
     with wave.open(str(wav_path), "rb") as wf:
         channels = wf.getnchannels()
@@ -438,8 +496,9 @@ class ASRService:
         # 默认 faster-whisper
         model = self._get_faster_whisper_model(cfg)
         lang = (cfg.language or "").strip() or None
+        audio_input = _decode_audio_for_whisper(audio_path)
         segments, _info = model.transcribe(
-            str(audio_path),
+            audio_input,
             language=lang,
             vad_filter=True,
             beam_size=5,
