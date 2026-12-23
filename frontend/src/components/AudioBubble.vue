@@ -1,6 +1,7 @@
 <script setup>
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { apiJson } from "@/core/api";
+import { subscribeAsrStatus } from "@/core/asrPoller";
 import {
   audioPlayerState,
   formatAudioClock,
@@ -19,18 +20,67 @@ const props = defineProps({
   showKeptBadge: { type: Boolean, default: false },
 });
 
+const SLOW_WAIT_MS = 20000;
+
+function resolveInitialStatus(val) {
+  if (!val) return "idle";
+  if (val.asr_status) return String(val.asr_status);
+  if (String(val.transcript_text || "").trim()) return "done";
+  if (Number(val.analyzed_at || 0) > 0) return "empty";
+  return "idle";
+}
+
 const localTranscript = ref(String(props.item?.transcript_text || ""));
-const localStatus = ref(String(props.item?.asr_status || (localTranscript.value ? "done" : "idle")));
+const localStatus = ref(resolveInitialStatus(props.item));
 const localError = ref(String(props.item?.asr_error || ""));
 const localModel = ref(String(props.item?.analysis_model || ""));
 const busyTranscribing = ref(false);
+const waitingTooLong = ref(false);
+
+let unsubscribePoll = null;
+let slowWaitTimer = null;
+let isMounted = false;
+
+function stopPolling() {
+  if (unsubscribePoll) {
+    unsubscribePoll();
+    unsubscribePoll = null;
+  }
+}
+
+function clearSlowWaitTimer() {
+  if (slowWaitTimer !== null) {
+    clearTimeout(slowWaitTimer);
+    slowWaitTimer = null;
+  }
+  waitingTooLong.value = false;
+}
+
+function applyStatusUpdate(entry) {
+  if (!entry || typeof entry !== "object") return;
+  const text = String(entry.transcript_text || "").trim();
+  const status = String(entry.asr_status || (text ? "done" : Number(entry.analyzed_at || 0) > 0 ? "empty" : "idle"));
+  const error = String(entry.asr_error || "");
+  const model = String(entry.analysis_model || "");
+  localTranscript.value = text;
+  localStatus.value = status;
+  localError.value = error;
+  if (model) localModel.value = model;
+  if (props.item) {
+    props.item.transcript_text = text;
+    props.item.asr_status = status;
+    props.item.asr_error = error;
+    if (model) props.item.analysis_model = model;
+    if (entry.analyzed_at !== undefined) props.item.analyzed_at = entry.analyzed_at;
+  }
+}
 
 watch(
   () => props.item,
   (val) => {
     if (!val) return;
     localTranscript.value = String(val.transcript_text || "");
-    localStatus.value = String(val.asr_status || (localTranscript.value ? "done" : "idle"));
+    localStatus.value = resolveInitialStatus(val);
     localError.value = String(val.asr_error || "");
     localModel.value = String(val.analysis_model || "");
   },
@@ -87,8 +137,46 @@ const downloadUrl = computed(() =>
 const effectiveStatus = computed(() => {
   if (busyTranscribing.value) return "transcribing";
   if (localStatus.value === "transcribing") return "transcribing";
+  if (localStatus.value === "queued") return "queued";
   if (localTranscript.value.trim()) return "done";
   return localStatus.value || "idle";
+});
+
+function syncPollingState() {
+  stopPolling();
+  const id = props.item?.id;
+  const status = effectiveStatus.value;
+  const busy = busyTranscribing.value;
+  const isPending = status === "queued" || status === "transcribing";
+  if (isMounted && id && isPending && !busy) {
+    unsubscribePoll = subscribeAsrStatus(id, applyStatusUpdate);
+    if (slowWaitTimer === null && !waitingTooLong.value) {
+      slowWaitTimer = setTimeout(() => {
+        slowWaitTimer = null;
+        waitingTooLong.value = true;
+      }, SLOW_WAIT_MS);
+    }
+  } else if (!isPending || busy) {
+    clearSlowWaitTimer();
+  }
+}
+
+watch(
+  [() => props.item?.id, effectiveStatus, busyTranscribing],
+  () => {
+    syncPollingState();
+  }
+);
+
+onMounted(() => {
+  isMounted = true;
+  syncPollingState();
+});
+
+onBeforeUnmount(() => {
+  isMounted = false;
+  stopPolling();
+  clearSlowWaitTimer();
 });
 
 const transcriptHtml = computed(() =>
@@ -211,8 +299,30 @@ async function triggerTranscribe() {
 
     <!-- 紧凑转写文字区 -->
     <div class="audio-transcript-row">
-      <div v-if="effectiveStatus === 'transcribing'" class="audio-tx-state muted">
-        ⏳ 转写中…
+      <div v-if="effectiveStatus === 'queued'" class="audio-tx-state is-queued muted">
+        <span>🕒 排队转写中…</span>
+        <button
+          v-if="item.id"
+          type="button"
+          class="audio-tx-action is-subtle"
+          :title="waitingTooLong ? '排队耗时较久，点击立即重试转写' : '不等后台排队，立即转写该语音'"
+          @click.stop="triggerTranscribe"
+        >
+          {{ waitingTooLong ? "🔄 重试转写" : "⚡ 立即转写" }}
+        </button>
+      </div>
+
+      <div v-else-if="effectiveStatus === 'transcribing'" class="audio-tx-state is-transcribing muted">
+        <span>⏳ 转写中…</span>
+        <button
+          v-if="item.id && waitingTooLong && !busyTranscribing"
+          type="button"
+          class="audio-tx-action is-subtle"
+          title="转写耗时较长，点击重新触发转写"
+          @click.stop="triggerTranscribe"
+        >
+          🔄 重试转写
+        </button>
       </div>
 
       <div v-else-if="effectiveStatus === 'done'" class="audio-tx-card">
@@ -241,19 +351,31 @@ async function triggerTranscribe() {
         </button>
       </div>
 
+      <div v-else-if="effectiveStatus === 'failed'" class="audio-tx-state is-failed">
+        <button
+          v-if="item.id"
+          type="button"
+          class="audio-tx-action is-retry"
+          :title="localError || '点击重新触发语音转写'"
+          @click.stop="triggerTranscribe"
+        >
+          🔄 重试转写
+        </button>
+        <span v-if="localError" class="audio-tx-err" :title="localError">
+          {{ localError }}
+        </span>
+      </div>
+
       <div v-else class="audio-tx-state">
         <button
           v-if="item.id"
           type="button"
           class="audio-tx-action"
-          :title="localError || '调用语音转文字（可在系统设置切换本地免费模型或 API）'"
+          title="调用语音转文字（可在系统设置切换本地免费模型或 API）"
           @click.stop="triggerTranscribe"
         >
-          🎙️ {{ effectiveStatus === 'failed' ? '重试转文字' : '转文字' }}
+          🎙️ 转文字
         </button>
-        <span v-if="effectiveStatus === 'failed' && localError" class="audio-tx-err" :title="localError">
-          {{ localError }}
-        </span>
       </div>
     </div>
   </div>

@@ -531,3 +531,203 @@ def test_whisper_audio_decoder_returns_16k_float32_bypassing_pyav_metadata_error
     assert hasattr(arr, "dtype")
     assert str(arr.dtype) == "float32"
     assert len(arr) == 8000
+
+
+def test_asr_queue_distinguishes_queued_vs_transcribing_and_batch_status_api(tmp_path: Path):
+    app = create_app(root_dir=tmp_path)
+    with TestClient(app) as client:
+        c: AppContainer = app.state.container
+        c.config_manager.update_partial(
+            {
+                "whitelist_groups": [
+                    WhitelistGroup(group_id="10001", name="语音测试群", enabled=True, save_audio=True).model_dump()
+                ],
+                "asr": {
+                    "mode": "openai_api",
+                    "api_base_url": "https://mock.asr/v1",
+                    "api_key": "k",
+                    "api_model": "whisper-1",
+                    "max_concurrency": 1,
+                },
+            }
+        )
+
+        mids: List[int] = []
+        for idx in range(1, 4):
+            wav = _make_wav(duration_sec=1.0, fill=bytes([idx, 0]))
+            rel = f"aa/q{idx}.wav"
+            fp = c.paths.media_dir / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(wav)
+            mid = c.db.media.create_ready(
+                group_id="10001",
+                message_id=f"m_q_{idx}",
+                media_type="audio",
+                sha256=hashlib.sha256(wav).hexdigest(),
+                rel_path=rel,
+                mime_type="audio/wav",
+                file_size=len(wav),
+                duration_sec=1.0,
+            )
+            mids.append(mid)
+
+        m1, m2, m3 = mids
+        import threading
+
+        first_started = threading.Event()
+        release_first = threading.Event()
+        all_done = threading.Event()
+        finished_files: List[str] = []
+
+        async def fake_api(audio_bytes: bytes, filename: str, mime_type: str, cfg: ASRConfig) -> str:
+            if filename.endswith("q1.wav"):
+                first_started.set()
+                await asyncio.to_thread(release_first.wait, 5.0)
+                finished_files.append("q1")
+                return "第一条语音"
+            if filename.endswith("q2.wav"):
+                finished_files.append("q2")
+                return ""
+            finished_files.append("q3")
+            all_done.set()
+            return "第三条语音"
+
+        # 复用 TestClient lifespan 已启动的后台 asr_service worker（在真实 HTTP 端点下验证流转）
+        c.asr_service._api_transcribe_fn = fake_api
+        # 通过 portal 线程安全入队（asyncio.Queue.put_nowait 需在事件循环线程执行）
+        assert client.portal is not None
+        assert client.portal.call(c.asr_service.enqueue, m1) is True
+        assert client.portal.call(c.asr_service.enqueue, m2) is True
+        assert client.portal.call(c.asr_service.enqueue, m3) is True
+        assert client.portal.call(c.asr_service.enqueue, m2) is False  # 去重不重复入队
+
+        assert first_started.wait(timeout=3.0) is True
+
+        # 实时通过 HTTP 批量状态接口验证：m1 正在转写，m2 / m3 明确处于 queued 排队中
+        mid_resp = client.get(f"/api/media/asr-status?ids={m1},{m2},{m3}")
+        assert mid_resp.status_code == 200
+        mid_batch = mid_resp.json()
+        assert mid_batch["by_id"][str(m1)]["asr_status"] == "transcribing"
+        assert mid_batch["by_id"][str(m2)]["asr_status"] == "queued"
+        assert mid_batch["by_id"][str(m3)]["asr_status"] == "queued"
+        assert mid_batch["asr_queue_size"] == 3
+        assert mid_batch["asr_active_count"] == 1
+        assert mid_batch["asr_queued_count"] == 2
+
+        # /api/media/status 同步暴露 ASR 队列余量
+        mq_resp = client.get("/api/media/status")
+        assert mq_resp.status_code == 200
+        mq = mq_resp.json()
+        assert mq["asr_queue_size"] == 3
+        assert mq["asr_active_count"] == 1
+        assert mq["asr_queued_count"] == 2
+
+        release_first.set()
+        assert all_done.wait(timeout=5.0) is True
+        client.portal.call(c.asr_service.drain, 5.0)
+
+        # 终态校验：done / empty / done 及全局 asr_queue_size 归零
+        resp = client.get(f"/api/media/asr-status?ids={m1},{m2},{m3},bad,999999")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["asr_queue_size"] == 0
+        assert data["asr_completed_count"] == 3
+        assert data["by_id"][str(m1)]["asr_status"] == "done"
+        assert data["by_id"][str(m1)]["transcript_text"] == "第一条语音"
+        assert data["by_id"][str(m1)]["analysis_model"] == "api:whisper-1"
+        assert data["by_id"][str(m2)]["asr_status"] == "empty"
+        assert data["by_id"][str(m2)]["transcript_text"] == ""
+        assert data["by_id"][str(m3)]["asr_status"] == "done"
+        assert data["by_id"][str(m3)]["transcript_text"] == "第三条语音"
+
+        single_resp = client.get(f"/api/media/{m1}/status")
+        assert single_resp.status_code == 200
+        assert single_resp.json()["asr_status"] == "done"
+        assert single_resp.json()["asr_queue_size"] == 0
+        assert client.get("/api/media/999999/status").status_code == 404
+
+
+def test_asr_single_item_timeout_and_error_release_queue_for_next_items(tmp_path: Path):
+    c = AppContainer.from_root(tmp_path)
+    try:
+        c.config_manager.update_partial(
+            {
+                "whitelist_groups": [
+                    WhitelistGroup(group_id="10001", name="超时测试群", enabled=True, save_audio=True).model_dump()
+                ],
+                "asr": {
+                    "mode": "local",
+                    "local_engine": "faster_whisper",
+                    "local_model": "small",
+                    "max_concurrency": 1,
+                },
+            }
+        )
+
+        mids: List[int] = []
+        for idx, tag in enumerate(["timeout", "error", "ok"], start=1):
+            wav = _make_wav(duration_sec=1.0, fill=bytes([idx + 10, 0]))
+            rel = f"tt/{tag}.wav"
+            fp = c.paths.media_dir / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(wav)
+            mid = c.db.media.create_ready(
+                group_id="10001",
+                message_id=f"m_t_{tag}",
+                media_type="audio",
+                sha256=hashlib.sha256(wav).hexdigest(),
+                rel_path=rel,
+                mime_type="audio/wav",
+                file_size=len(wav),
+                duration_sec=1.0,
+            )
+            mids.append(mid)
+
+        m_timeout, m_error, m_ok = mids
+
+        def fake_local(path: Path, cfg: ASRConfig) -> Tuple[str, str]:
+            if path.name == "timeout.wav":
+                time.sleep(0.5)
+                return "不应落库", "local:faster-whisper/small"
+            if path.name == "error.wav":
+                raise RuntimeError("模拟音频解码损坏")
+            return "后续语音正常转写", "local:faster-whisper/small"
+
+        asr = ASRService(
+            c.config_manager,
+            c.db,
+            c.paths.media_dir,
+            c.paths.models_dir,
+            local_transcribe_fn=fake_local,
+            item_timeout_sec=0.12,
+        )
+        c.db.media.set_asr_status_provider(asr.get_status_for_media)
+
+        async def _run():
+            await asr.start()
+            try:
+                assert asr.enqueue(m_timeout) is True
+                assert asr.enqueue(m_error) is True
+                assert asr.enqueue(m_ok) is True
+                await asr.drain(timeout=5.0)
+            finally:
+                await asr.stop()
+
+        asyncio.run(_run())
+
+        batch = asr.get_batch_media_status([m_timeout, m_error, m_ok])
+        assert batch["asr_queue_size"] == 0
+        assert batch["asr_completed_count"] == 1
+        assert batch["asr_failed_count"] == 2
+        assert batch["by_id"][str(m_timeout)]["asr_status"] == "failed"
+        assert "超时" in batch["by_id"][str(m_timeout)]["asr_error"]
+        assert batch["by_id"][str(m_error)]["asr_status"] == "failed"
+        assert "解码损坏" in batch["by_id"][str(m_error)]["asr_error"]
+        assert batch["by_id"][str(m_ok)]["asr_status"] == "done"
+        assert batch["by_id"][str(m_ok)]["transcript_text"] == "后续语音正常转写"
+
+        total_logs, logs = c.db.tokens.query_call_logs(task_type="asr_local")
+        assert total_logs >= 2
+        assert any(log["error_type"] == "timeout" for log in logs)
+    finally:
+        c.db.close()

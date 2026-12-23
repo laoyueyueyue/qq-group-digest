@@ -61,6 +61,7 @@ let toastSeq = 0;
 const taskPollTimers = new Map();
 let mediaQueuePollTimer = null;
 let mediaQueueWasActive = false;
+let asrQueueWasActive = false;
 
 export const store = reactive({
   activeTab: "dashboard",
@@ -96,6 +97,11 @@ export const store = reactive({
     audio_count: 0,
     session_completed: 0,
     session_failed: 0,
+    asr_queue_size: 0,
+    asr_queued_count: 0,
+    asr_active_count: 0,
+    asr_completed_count: 0,
+    asr_failed_count: 0,
   },
 
   // 近期缺失图片/语音补拉弹窗
@@ -326,10 +332,27 @@ export async function loadMeta() {
   } catch (_) {}
 }
 
+export function syncAsrQueueStatus(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return;
+  const nextAsrSize = Number(snapshot.asr_queue_size ?? snapshot.pending_total ?? 0);
+  Object.assign(store.mediaQueue, {
+    asr_queue_size: nextAsrSize,
+    asr_queued_count: Number(snapshot.asr_queued_count ?? snapshot.queued_count ?? 0),
+    asr_active_count: Number(snapshot.asr_active_count ?? snapshot.active_count ?? 0),
+    asr_completed_count: Number(snapshot.asr_completed_count ?? snapshot.completed_count ?? 0),
+    asr_failed_count: Number(snapshot.asr_failed_count ?? snapshot.failed_count ?? 0),
+  });
+  if (nextAsrSize > 0) {
+    asrQueueWasActive = true;
+  } else if (asrQueueWasActive) {
+    asrQueueWasActive = false;
+  }
+}
+
 export function syncMediaQueueStatus(snapshot, { fromPoll = false } = {}) {
   if (!snapshot || typeof snapshot !== "object") return;
   const prevPending = Number(store.mediaQueue.pending_total || 0);
-  Object.assign(store.mediaQueue, {
+  const next = {
     running: Boolean(snapshot.running),
     in_memory_queued: Number(snapshot.in_memory_queued || 0),
     in_flight: Number(snapshot.in_flight || 0),
@@ -343,25 +366,38 @@ export function syncMediaQueueStatus(snapshot, { fromPoll = false } = {}) {
     audio_count: Number(snapshot.audio_count || 0),
     session_completed: Number(snapshot.session_completed || 0),
     session_failed: Number(snapshot.session_failed || 0),
-  });
+  };
+  if (snapshot.asr_queue_size !== undefined) {
+    next.asr_queue_size = Number(snapshot.asr_queue_size || 0);
+    next.asr_queued_count = Number(snapshot.asr_queued_count || 0);
+    next.asr_active_count = Number(snapshot.asr_active_count || 0);
+    next.asr_completed_count = Number(snapshot.asr_completed_count || 0);
+    next.asr_failed_count = Number(snapshot.asr_failed_count || 0);
+  }
+  Object.assign(store.mediaQueue, next);
 
   const curPending = store.mediaQueue.pending_total;
-  if (curPending > 0) {
-    mediaQueueWasActive = true;
+  const curAsr = Number(store.mediaQueue.asr_queue_size || 0);
+  if (curPending > 0) mediaQueueWasActive = true;
+  if (curAsr > 0) asrQueueWasActive = true;
+
+  if (curPending === 0 && fromPoll && (mediaQueueWasActive || prevPending > 0)) {
+    mediaQueueWasActive = false;
+    showToast("🖼️ 后台媒体下载队列已全部完成，刷新即可查看最新图片与语音", "success");
+  }
+  if (curAsr === 0 && asrQueueWasActive) {
+    asrQueueWasActive = false;
+  }
+
+  if (curPending > 0 || curAsr > 0) {
     if (!mediaQueuePollTimer) {
       mediaQueuePollTimer = setInterval(() => {
         refreshMediaQueueStatus({ fromPoll: true });
       }, 2500);
     }
-  } else {
-    if (mediaQueuePollTimer) {
-      clearInterval(mediaQueuePollTimer);
-      mediaQueuePollTimer = null;
-    }
-    if (fromPoll && (mediaQueueWasActive || prevPending > 0)) {
-      mediaQueueWasActive = false;
-      showToast("🖼️ 后台媒体下载队列已全部完成，刷新即可查看最新图片与语音", "success");
-    }
+  } else if (mediaQueuePollTimer) {
+    clearInterval(mediaQueuePollTimer);
+    mediaQueuePollTimer = null;
   }
 }
 

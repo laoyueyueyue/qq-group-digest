@@ -169,9 +169,22 @@ async function onPullGap(gf) {
             <span>{{ modal.activePullWarning }}</span>
             <button type="button" class="btn btn-ghost btn-sm" @click="dismissPullWarning">✕ 知道了</button>
           </div>
-          <div v-if="store.mediaQueue.pending_total > 0" class="modal-pull-banner is-media-queue" role="status">
+          <div
+            v-if="store.mediaQueue.pending_total > 0 || store.mediaQueue.asr_queue_size > 0"
+            class="modal-pull-banner is-media-queue"
+            role="status"
+          >
             <span>
-              🖼️ 媒体后台收纳中：队列剩余 {{ store.mediaQueue.pending_total }} 项（下载完成后刷新即可看到新图片/语音）
+              <template v-if="store.mediaQueue.pending_total > 0">
+                🖼️ 媒体后台收纳中：队列剩余 {{ store.mediaQueue.pending_total }} 项
+              </template>
+              <template v-if="store.mediaQueue.pending_total > 0 && store.mediaQueue.asr_queue_size > 0"> · </template>
+              <template v-if="store.mediaQueue.asr_queue_size > 0">
+                🎙️ 语音转写中：剩余 {{ store.mediaQueue.asr_queue_size }} 条（完成后自动更新文字）
+              </template>
+              <template v-else>
+                （下载完成后刷新即可看到新图片/语音）
+              </template>
             </span>
             <button type="button" class="btn btn-ghost btn-sm" @click="onRefreshPreview">🔄 刷新</button>
           </div>

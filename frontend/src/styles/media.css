@@ -617,10 +617,22 @@
   opacity: 1;
 }
 
+.audio-tx-action.is-retry {
+  border-color: rgba(220, 38, 38, 0.35);
+  color: #b91c1c;
+  background: #fef2f2;
+}
+
+.audio-tx-action.is-retry:hover {
+  border-color: #dc2626;
+  color: #991b1b;
+  background: #fee2e2;
+}
+
 .audio-tx-err {
   font-size: 11.5px;
   color: #dc2626;
-  max-width: 320px;
+  max-width: 360px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

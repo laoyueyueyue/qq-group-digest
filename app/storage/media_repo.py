@@ -510,6 +510,27 @@ class MediaRepository:
             row = conn.execute("SELECT * FROM message_media WHERE id = ?", (int(media_id),)).fetchone()
             return dict(row) if row else None
 
+    def get_by_ids(self, media_ids: Iterable[int]) -> Dict[int, Dict[str, Any]]:
+        clean_ids: List[int] = []
+        seen = set()
+        for raw in media_ids:
+            try:
+                mid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0 and mid not in seen:
+                seen.add(mid)
+                clean_ids.append(mid)
+        if not clean_ids:
+            return {}
+        placeholders = ",".join("?" * len(clean_ids))
+        with self.conn_mgr.read() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM message_media WHERE id IN ({placeholders})",
+                clean_ids,
+            ).fetchall()
+        return {int(r["id"]): dict(r) for r in rows}
+
     def find_ready_by_sha256(self, sha256: str) -> Optional[Dict[str, Any]]:
         digest = str(sha256 or "").strip()
         if not digest:

@@ -331,3 +331,122 @@ test("lightbox ignores audio items and media placeholders match [语音]", () =>
   assert.equal(isBareMediaPlaceholder("[语音]"), true);
   assert.equal(isBareMediaPlaceholder("看这段语音 [语音]"), false);
 });
+
+test("asrPoller batches queued/transcribing audio ids, syncs queue size, and stops when unsubscribed", async (t) => {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const server = await createServer({
+    root,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(async () => {
+    await server.close();
+  });
+
+  const { store } = await server.ssrLoadModule("/src/core/store.js");
+  const {
+    subscribeAsrStatus,
+    pollAsrStatusesNow,
+    getSubscribedAsrIds,
+    resetAsrPoller,
+  } = await server.ssrLoadModule("/src/core/asrPoller.js");
+
+  t.after(() => resetAsrPoller());
+  resetAsrPoller();
+
+  const requestedUrls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    requestedUrls.push(String(url));
+    return Response.json({
+      items: [
+        { id: 101, asr_status: "done", transcript_text: "转写完成文本", asr_error: "", analysis_model: "api:whisper-1", analyzed_at: 1700000100 },
+        { id: 102, asr_status: "failed", transcript_text: "", asr_error: "语音转写超时", analysis_model: "", analyzed_at: 0 },
+      ],
+      by_id: {
+        "101": { id: 101, asr_status: "done", transcript_text: "转写完成文本", asr_error: "", analysis_model: "api:whisper-1", analyzed_at: 1700000100 },
+        "102": { id: 102, asr_status: "failed", transcript_text: "", asr_error: "语音转写超时", analysis_model: "", analyzed_at: 0 },
+      },
+      asr_queue_size: 2,
+      asr_queued_count: 1,
+      asr_active_count: 1,
+      asr_completed_count: 5,
+      asr_failed_count: 1,
+    });
+  });
+
+  const received101 = [];
+  const received102 = [];
+  const unsub1 = subscribeAsrStatus(101, (entry) => received101.push(entry));
+  const unsub2 = subscribeAsrStatus(102, (entry) => received102.push(entry));
+  assert.deepEqual(getSubscribedAsrIds(), [101, 102]);
+
+  await pollAsrStatusesNow();
+  assert.equal(requestedUrls.length, 1);
+  assert.equal(requestedUrls[0], "/api/media/asr-status?ids=101,102");
+  assert.equal(received101.length, 1);
+  assert.equal(received101[0].asr_status, "done");
+  assert.equal(received101[0].transcript_text, "转写完成文本");
+  assert.equal(received102.length, 1);
+  assert.equal(received102[0].asr_status, "failed");
+  assert.equal(received102[0].asr_error, "语音转写超时");
+  assert.equal(store.mediaQueue.asr_queue_size, 2);
+  assert.equal(store.mediaQueue.asr_completed_count, 5);
+
+  unsub1();
+  unsub2();
+  assert.deepEqual(getSubscribedAsrIds(), []);
+});
+
+test("AudioBubble distinguishes queued/transcribing/failed states and TaskBannerStack displays ASR remaining count", async (t) => {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const server = await createServer({
+    root,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => server.close());
+
+  const { createSSRApp } = await import("vue");
+  const { renderToString } = await import("vue/server-renderer");
+  const { store } = await server.ssrLoadModule("/src/core/store.js");
+  const { default: AudioBubble } = await server.ssrLoadModule("/src/components/AudioBubble.vue");
+  const { default: TaskBannerStack } = await server.ssrLoadModule("/src/components/TaskBannerStack.vue");
+
+  const queuedHtml = await renderToString(
+    createSSRApp(AudioBubble, {
+      item: { id: 11, media_type: "audio", url: "/api/media/files/11", playable: true, asr_status: "queued" },
+    })
+  );
+  assert.match(queuedHtml, /排队转写中/);
+  assert.match(queuedHtml, /立即转写/);
+
+  const txHtml = await renderToString(
+    createSSRApp(AudioBubble, {
+      item: { id: 12, media_type: "audio", url: "/api/media/files/12", playable: true, asr_status: "transcribing" },
+    })
+  );
+  assert.match(txHtml, /⏳ 转写中/);
+
+  const failedHtml = await renderToString(
+    createSSRApp(AudioBubble, {
+      item: {
+        id: 13,
+        media_type: "audio",
+        url: "/api/media/files/13",
+        playable: true,
+        asr_status: "failed",
+        asr_error: "语音转写超时（超过 120s）",
+      },
+    })
+  );
+  assert.match(failedHtml, /重试转写/);
+  assert.match(failedHtml, /语音转写超时/);
+
+  store.mediaQueue.pending_total = 0;
+  store.mediaQueue.asr_queue_size = 4;
+  store.mediaQueue.asr_completed_count = 3;
+  const bannerHtml = await renderToString(createSSRApp(TaskBannerStack));
+  assert.match(bannerHtml, /语音转写中：剩余 4 条/);
+  store.mediaQueue.asr_queue_size = 0;
+  store.mediaQueue.asr_completed_count = 0;
+});

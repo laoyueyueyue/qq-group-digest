@@ -11,7 +11,7 @@ import threading
 import time
 import wave
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
 import httpx
 
@@ -28,6 +28,9 @@ logger = logging.getLogger("qq_digest.asr")
 
 DEFAULT_ASR_QUEUE_MAXSIZE = 1000
 MAX_TRACKED_ERRORS = 500
+DEFAULT_LOCAL_LOADED_TIMEOUT_SEC = 120.0
+DEFAULT_LOCAL_COLD_LOAD_TIMEOUT_SEC = 300.0
+MAX_BATCH_STATUS_IDS = 200
 
 
 class ASRUnavailableError(RuntimeError):
@@ -202,6 +205,7 @@ class ASRService:
         local_transcribe_fn: Optional[Callable[[Path, ASRConfig], Tuple[str, str]]] = None,
         api_transcribe_fn: Optional[Callable[[bytes, str, str, ASRConfig], Awaitable[str]]] = None,
         queue_maxsize: int = DEFAULT_ASR_QUEUE_MAXSIZE,
+        item_timeout_sec: Optional[float] = None,
     ):
         self.cfg_mgr = cfg_mgr
         self.db = db
@@ -210,13 +214,15 @@ class ASRService:
         self._local_transcribe_fn = local_transcribe_fn
         self._api_transcribe_fn = api_transcribe_fn
         self.queue_maxsize = max(16, int(queue_maxsize))
+        self._item_timeout_sec = float(item_timeout_sec) if item_timeout_sec is not None else None
 
         self._queue: Optional[asyncio.Queue[Tuple[int, bool]]] = None
         self._workers: List[asyncio.Task[Any]] = []
         self._running = False
 
         self._state_lock = threading.Lock()
-        self._in_flight: set[int] = set()
+        self._queued_ids: set[int] = set()
+        self._active_ids: set[int] = set()
         self._failed_errors: Dict[int, str] = {}
 
         self._model_lock = threading.Lock()
@@ -238,15 +244,19 @@ class ASRService:
         ffmpeg_ok = MediaService.ffmpeg_available()
         pilk_ok = MediaService.pilk_available()
         with self._state_lock:
-            in_flight_ids = sorted(self._in_flight)
+            queued_ids = sorted(self._queued_ids)
+            active_ids = sorted(self._active_ids)
         return {
             "mode": cfg.mode,
             "local_engine": cfg.local_engine,
             "local_model": cfg.local_model,
             "api_configured": bool(cfg.api_base_url.strip() and cfg.api_model.strip()),
             "running": self._running,
-            "queue_size": self.queue_size(),
-            "active_media_ids": in_flight_ids,
+            "queue_size": len(queued_ids),
+            "active_count": len(active_ids),
+            "pending_total": len(queued_ids) + len(active_ids),
+            "queued_media_ids": queued_ids,
+            "active_media_ids": active_ids,
             "completed_count": self.completed_count,
             "failed_count": self.failed_count,
             "models_dir": str(self.models_dir),
@@ -271,28 +281,96 @@ class ASRService:
             },
         }
 
+    def get_queue_summary(self) -> Dict[str, Any]:
+        with self._state_lock:
+            queued_count = len(self._queued_ids)
+            active_count = len(self._active_ids)
+        return {
+            "running": self._running,
+            "queued_count": queued_count,
+            "active_count": active_count,
+            "pending_total": queued_count + active_count,
+            "completed_count": self.completed_count,
+            "failed_count": self.failed_count,
+        }
+
     def get_status_for_media(self, media_id: int) -> Optional[Dict[str, Any]]:
         mid = int(media_id)
         with self._state_lock:
-            if mid in self._in_flight:
+            if mid in self._active_ids:
                 return {"status": "transcribing", "error": ""}
+            if mid in self._queued_ids:
+                return {"status": "queued", "error": ""}
             if mid in self._failed_errors:
                 return {"status": "failed", "error": self._failed_errors[mid]}
         return None
 
-    def _set_in_flight(self, media_id: int, active: bool) -> None:
+    def get_batch_media_status(self, media_ids: Iterable[int]) -> Dict[str, Any]:
+        clean_ids: List[int] = []
+        seen = set()
+        for raw in media_ids:
+            try:
+                mid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0 and mid not in seen:
+                seen.add(mid)
+                clean_ids.append(mid)
+                if len(clean_ids) >= MAX_BATCH_STATUS_IDS:
+                    break
+
+        rows = self.db.media.get_by_ids(clean_ids)
+        items: List[Dict[str, Any]] = []
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for mid in clean_ids:
+            row = rows.get(mid)
+            if not row:
+                continue
+            dto = self.db.media.serialize_row(row)
+            entry = {
+                "id": mid,
+                "transcript_text": dto["transcript_text"],
+                "asr_status": dto["asr_status"],
+                "asr_error": dto["asr_error"],
+                "analysis_model": dto["analysis_model"],
+                "analyzed_at": dto["analyzed_at"],
+            }
+            items.append(entry)
+            by_id[str(mid)] = entry
+
+        summary = self.get_queue_summary()
+        return {
+            "items": items,
+            "by_id": by_id,
+            "asr_queue_size": summary["pending_total"],
+            "asr_queued_count": summary["queued_count"],
+            "asr_active_count": summary["active_count"],
+            "asr_completed_count": summary["completed_count"],
+            "asr_failed_count": summary["failed_count"],
+        }
+
+    def _set_queued(self, media_id: int) -> None:
+        mid = int(media_id)
+        with self._state_lock:
+            self._queued_ids.add(mid)
+            self._failed_errors.pop(mid, None)
+
+    def _set_active(self, media_id: int, active: bool) -> None:
         mid = int(media_id)
         with self._state_lock:
             if active:
-                self._in_flight.add(mid)
+                self._queued_ids.discard(mid)
+                self._active_ids.add(mid)
                 self._failed_errors.pop(mid, None)
             else:
-                self._in_flight.discard(mid)
+                self._queued_ids.discard(mid)
+                self._active_ids.discard(mid)
 
     def _set_failed(self, media_id: int, message: str) -> None:
         mid = int(media_id)
         with self._state_lock:
-            self._in_flight.discard(mid)
+            self._queued_ids.discard(mid)
+            self._active_ids.discard(mid)
             if len(self._failed_errors) >= MAX_TRACKED_ERRORS:
                 oldest = next(iter(self._failed_errors))
                 self._failed_errors.pop(oldest, None)
@@ -326,7 +404,8 @@ class ASRService:
         self._workers = []
         self._queue = None
         with self._state_lock:
-            self._in_flight.clear()
+            self._queued_ids.clear()
+            self._active_ids.clear()
 
     async def drain(self, timeout: float = 15.0) -> None:
         if self._queue is None:
@@ -334,7 +413,12 @@ class ASRService:
         await asyncio.wait_for(self._queue.join(), timeout=timeout)
 
     def queue_size(self) -> int:
-        return self._queue.qsize() if self._queue is not None else 0
+        with self._state_lock:
+            return len(self._queued_ids)
+
+    def pending_total(self) -> int:
+        with self._state_lock:
+            return len(self._queued_ids) + len(self._active_ids)
 
     def enqueue_if_enabled(self, media_id: int) -> bool:
         """语音落盘 ready 后自动调用：仅当 ASR 模式非 disabled 时静默入队。"""
@@ -347,14 +431,20 @@ class ASRService:
         if mid <= 0:
             return False
         with self._state_lock:
-            if mid in self._in_flight:
+            if mid in self._queued_ids or mid in self._active_ids:
                 return False
-            self._in_flight.add(mid)
+            self._queued_ids.add(mid)
             self._failed_errors.pop(mid, None)
 
         if self._queue is not None and self._running:
             try:
                 self._queue.put_nowait((mid, bool(force)))
+                logger.info(
+                    "ASR 已入队 (media_id=%d, queued=%d, active=%d)",
+                    mid,
+                    len(self._queued_ids),
+                    len(self._active_ids),
+                )
                 return True
             except asyncio.QueueFull:
                 self._set_failed(mid, "语音转写队列已满，请稍后手动重试")
@@ -364,7 +454,7 @@ class ASRService:
             loop.create_task(self._run_background_item(mid, force=bool(force)))
             return True
         except RuntimeError:
-            self._set_in_flight(mid, False)
+            self._set_active(mid, False)
             return False
 
     async def _run_background_item(self, media_id: int, *, force: bool = False) -> None:
@@ -385,8 +475,7 @@ class ASRService:
             try:
                 await self.transcribe_media(media_id, force=force)
             except asyncio.CancelledError:
-                self._set_in_flight(media_id, False)
-                self._queue.task_done()
+                self._set_active(media_id, False)
                 raise
             except Exception as exc:
                 logger.warning("ASR Worker #%d 转写失败 (media_id=%d): %s", worker_idx, media_id, exc)
@@ -414,6 +503,14 @@ class ASRService:
 
             fw_dir = self.models_dir / "faster-whisper"
             fw_dir.mkdir(parents=True, exist_ok=True)
+            t_load = time.perf_counter()
+            logger.info(
+                "正在加载本地 faster-whisper 模型 (model=%s, device=%s, compute_type=%s, dir=%s)",
+                model_name,
+                device,
+                compute_type,
+                fw_dir,
+            )
             try:
                 model = WhisperModel(
                     model_name,
@@ -434,6 +531,11 @@ class ASRService:
                     raise ASRUnavailableError(f"加载 faster-whisper 模型失败：{exc}") from exc
             self._whisper_model = model
             self._whisper_sig = sig
+            logger.info(
+                "本地 faster-whisper 模型就绪 (model=%s, 耗时=%dms)",
+                model_name,
+                int((time.perf_counter() - t_load) * 1000),
+            )
             return model
 
     def _get_sherpa_recognizer(self, cfg: ASRConfig) -> Any:
@@ -454,6 +556,8 @@ class ASRService:
                 return self._sherpa_recognizer
             import sherpa_onnx  # type: ignore
 
+            t_load = time.perf_counter()
+            logger.info("正在加载本地 sherpa-onnx SenseVoice 模型 (model=%s, lang=%s)", model_file, lang)
             rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=str(model_file),
                 tokens=str(tokens_file),
@@ -463,6 +567,10 @@ class ASRService:
             )
             self._sherpa_recognizer = rec
             self._sherpa_sig = sig
+            logger.info(
+                "本地 sherpa-onnx 模型就绪 (耗时=%dms)",
+                int((time.perf_counter() - t_load) * 1000),
+            )
             return rec
 
     def _transcribe_local_sync(self, audio_path: Path, cfg: ASRConfig) -> Tuple[str, str]:
@@ -647,6 +755,27 @@ class ASRService:
             f"该语音为原始 {mime_type or file_path.suffix} 格式且本机缺少转码工具（ffmpeg / pilk），暂无法自动转文字。"
         )
 
+    def _is_local_model_loaded(self, cfg: ASRConfig) -> bool:
+        if self._local_transcribe_fn is not None:
+            return True
+        engine = (cfg.local_engine or "faster_whisper").strip().lower()
+        if engine == "sherpa_onnx":
+            return self._sherpa_recognizer is not None
+        return self._whisper_model is not None
+
+    def _resolve_item_timeout(self, cfg: ASRConfig) -> float:
+        if self._item_timeout_sec is not None:
+            return max(0.05, self._item_timeout_sec)
+        cfg_timeout = float(max(10, int(cfg.timeout_seconds or 60)))
+        if cfg.mode == "local":
+            floor = (
+                DEFAULT_LOCAL_LOADED_TIMEOUT_SEC
+                if self._is_local_model_loaded(cfg)
+                else DEFAULT_LOCAL_COLD_LOAD_TIMEOUT_SEC
+            )
+            return max(cfg_timeout, floor)
+        return cfg_timeout + 15.0
+
     async def transcribe_media(
         self,
         media_id: int,
@@ -658,12 +787,14 @@ class ASRService:
         mid = int(media_id)
         row = self.db.media.get_by_id(mid)
         if not row or row.get("status") != "ready":
+            self._set_active(mid, False)
             raise ValueError("语音记录不存在或尚未就绪")
         if str(row.get("media_type") or "") != "audio":
+            self._set_active(mid, False)
             raise ValueError("仅支持对语音类型媒体执行语音转文字")
 
         if not force and str(row.get("transcript_text") or "").strip():
-            self._set_in_flight(mid, False)
+            self._set_active(mid, False)
             return {
                 "ok": True,
                 "cached": True,
@@ -675,14 +806,14 @@ class ASRService:
 
         asr_cfg = cfg_override or self.cfg_mgr.config.asr
         if asr_cfg.mode == "disabled":
-            self._set_in_flight(mid, False)
+            self._set_active(mid, False)
             raise ASRUnavailableError(
                 "当前语音转文字模式为「关闭」，请先前往「系统设置 → 语音转文字」选择本地离线模型或 OpenAI 兼容 API 模式。"
             )
 
         dur_sec = float(row.get("duration_sec") or 0.0)
         if dur_sec > float(asr_cfg.max_audio_duration_sec):
-            self._set_in_flight(mid, False)
+            self._set_active(mid, False)
             raise ASRUnavailableError(
                 f"该语音时长 {dur_sec:.0f}s 超过上限 {asr_cfg.max_audio_duration_sec}s，已跳过自动转写。"
             )
@@ -690,37 +821,85 @@ class ASRService:
         rel_path = str(row.get("rel_path") or "").strip()
         resolved = resolve_media_path(self.media_dir, rel_path)
         if resolved is None or not resolved.is_file():
-            self._set_in_flight(mid, False)
+            self._set_active(mid, False)
             raise FileNotFoundError("本地语音文件缺失，无法转写")
 
-        self._set_in_flight(mid, True)
+        self._set_active(mid, True)
         tmp_path: Optional[Path] = None
         t0 = time.perf_counter()
+        timeout_sec = self._resolve_item_timeout(asr_cfg)
+        group_id = str(row.get("group_id") or "")
+        logger.info(
+            "ASR 开始转写 (media_id=%d, group_id=%s, mode=%s, duration=%.1fs, timeout=%.1fs)",
+            mid,
+            group_id,
+            asr_cfg.mode,
+            dur_sec,
+            timeout_sec,
+        )
         try:
-            work_path, work_bytes, work_name, work_mime, tmp_path = await asyncio.to_thread(
-                self._prepare_audio_for_asr,
-                resolved,
-                str(row.get("mime_type") or ""),
-            )
-            group_id = str(row.get("group_id") or "")
-            if asr_cfg.mode == "local":
-                try:
-                    text, model_label = await asyncio.to_thread(
-                        self._transcribe_local_sync, work_path, asr_cfg
-                    )
-                    dur_ms = int((time.perf_counter() - t0) * 1000)
-                    self.db.tokens.record_token_usage(
-                        task_type="asr_local",
-                        group_id=group_id,
-                        model=model_label,
-                        prompt_tokens=0,
-                        completion_tokens=0,
-                        total_tokens=0,
-                        duration_ms=dur_ms,
-                        status="ok",
-                    )
-                except Exception as exc:
-                    dur_ms = int((time.perf_counter() - t0) * 1000)
+            async def _execute() -> Tuple[str, str]:
+                nonlocal tmp_path
+                work_path, work_bytes, work_name, work_mime, tmp_path = await asyncio.to_thread(
+                    self._prepare_audio_for_asr,
+                    resolved,
+                    str(row.get("mime_type") or ""),
+                )
+                if asr_cfg.mode == "local":
+                    try:
+                        local_text, local_label = await asyncio.to_thread(
+                            self._transcribe_local_sync, work_path, asr_cfg
+                        )
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        self.db.tokens.record_token_usage(
+                            task_type="asr_local",
+                            group_id=group_id,
+                            model=local_label,
+                            prompt_tokens=0,
+                            completion_tokens=0,
+                            total_tokens=0,
+                            duration_ms=elapsed_ms,
+                            status="ok",
+                        )
+                        return local_text, local_label
+                    except Exception as exc:
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        self.db.tokens.record_token_usage(
+                            task_type="asr_local",
+                            group_id=group_id,
+                            model=f"local:{asr_cfg.local_engine}/{asr_cfg.local_model}",
+                            prompt_tokens=0,
+                            completion_tokens=0,
+                            total_tokens=0,
+                            duration_ms=elapsed_ms,
+                            status="error",
+                            error_type="unknown",
+                            error_message=str(exc),
+                        )
+                        raise
+                return await self._transcribe_openai_api(
+                    work_bytes,
+                    work_name,
+                    work_mime,
+                    asr_cfg,
+                    group_id=group_id,
+                    task_type="asr_openai_api",
+                )
+
+            try:
+                text, model_label = await asyncio.wait_for(_execute(), timeout=timeout_sec)
+            except asyncio.TimeoutError as exc:
+                dur_ms = int((time.perf_counter() - t0) * 1000)
+                timeout_label = f"{timeout_sec:.0f}s" if timeout_sec >= 1 else f"{timeout_sec:g}s"
+                msg = f"语音转写超时（超过 {timeout_label}），已自动跳过，可点击重试"
+                logger.warning(
+                    "ASR 转写超时 (media_id=%d, mode=%s, timeout=%.2fs, elapsed=%dms)",
+                    mid,
+                    asr_cfg.mode,
+                    timeout_sec,
+                    dur_ms,
+                )
+                if asr_cfg.mode == "local":
                     self.db.tokens.record_token_usage(
                         task_type="asr_local",
                         group_id=group_id,
@@ -730,21 +909,25 @@ class ASRService:
                         total_tokens=0,
                         duration_ms=dur_ms,
                         status="error",
-                        error_type="unknown",
-                        error_message=str(exc),
+                        error_type="timeout",
+                        error_message=msg,
                     )
-                    raise
-            else:
-                text, model_label = await self._transcribe_openai_api(
-                    work_bytes,
-                    work_name,
-                    work_mime,
-                    asr_cfg,
-                    group_id=group_id,
-                    task_type="asr_openai_api",
-                )
-                dur_ms = int((time.perf_counter() - t0) * 1000)
+                else:
+                    self.db.tokens.record_token_usage(
+                        task_type="asr_openai_api",
+                        group_id=group_id,
+                        model=(asr_cfg.api_model or "").strip() or "whisper-1",
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        total_tokens=0,
+                        duration_ms=dur_ms,
+                        status="error",
+                        error_type="timeout",
+                        error_message=msg,
+                    )
+                raise TimeoutError(msg) from exc
 
+            dur_ms = int((time.perf_counter() - t0) * 1000)
             now_ts = int(time.time())
             self.db.media.update_transcript(
                 mid,
@@ -753,8 +936,15 @@ class ASRService:
                 analyzed_at=now_ts,
             )
             self._clear_failed(mid)
-            self._set_in_flight(mid, False)
+            self._set_active(mid, False)
             self.completed_count += 1
+            logger.info(
+                "ASR 转写完成 (media_id=%d, model=%s, chars=%d, elapsed=%dms)",
+                mid,
+                model_label,
+                len(text),
+                dur_ms,
+            )
             updated_row = self.db.media.get_by_id(mid) or row
             return {
                 "ok": True,
@@ -766,10 +956,18 @@ class ASRService:
                 "mode": asr_cfg.mode,
             }
         except Exception as exc:
+            dur_ms = int((time.perf_counter() - t0) * 1000)
+            logger.warning(
+                "ASR 转写异常 (media_id=%d, mode=%s, elapsed=%dms): %s",
+                mid,
+                asr_cfg.mode,
+                dur_ms,
+                exc,
+            )
             self._set_failed(mid, str(exc))
             raise
         finally:
-            self._set_in_flight(mid, False)
+            self._set_active(mid, False)
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
 

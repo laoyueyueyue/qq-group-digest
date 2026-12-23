@@ -7,7 +7,10 @@ async function onRefreshMediaQueue() {
 </script>
 
 <template>
-  <div v-if="store.activeTasks.length || store.mediaQueue.pending_total > 0" class="task-banner-stack">
+  <div
+    v-if="store.activeTasks.length || store.mediaQueue.pending_total > 0 || store.mediaQueue.asr_queue_size > 0"
+    class="task-banner-stack"
+  >
     <div
       v-for="task in store.activeTasks"
       :key="task.task_id"
@@ -57,13 +60,28 @@ async function onRefreshMediaQueue() {
       <div class="task-banner-msg">{{ task.message }}</div>
     </div>
 
-    <div v-if="store.mediaQueue.pending_total > 0" class="media-queue-banner" role="status">
+    <div
+      v-if="store.mediaQueue.pending_total > 0 || store.mediaQueue.asr_queue_size > 0"
+      class="media-queue-banner"
+      role="status"
+    >
       <div class="media-queue-banner-info">
         <span class="media-queue-dot"></span>
         <span>
-          <strong>🖼️ 媒体后台收纳中：队列剩余 {{ store.mediaQueue.pending_total }} 项</strong>
+          <strong v-if="store.mediaQueue.pending_total > 0">
+            🖼️ 媒体后台收纳中：队列剩余 {{ store.mediaQueue.pending_total }} 项
+          </strong>
+          <strong v-if="store.mediaQueue.pending_total > 0 && store.mediaQueue.asr_queue_size > 0"> · </strong>
+          <strong v-if="store.mediaQueue.asr_queue_size > 0">
+            🎙️ 语音转写中：剩余 {{ store.mediaQueue.asr_queue_size }} 条
+          </strong>
           <span class="muted small">
-            （本轮已就绪 {{ store.mediaQueue.session_completed }} 项<template v-if="store.mediaQueue.session_failed > 0"> · 失败 {{ store.mediaQueue.session_failed }} 项</template>，完成后刷新即可查看新图片与语音）
+            <template v-if="store.mediaQueue.pending_total > 0">
+              （本轮已就绪 {{ store.mediaQueue.session_completed }} 项<template v-if="store.mediaQueue.session_failed > 0"> · 失败 {{ store.mediaQueue.session_failed }} 项</template><template v-if="store.mediaQueue.asr_queue_size > 0">；语音转写完成后将自动更新文字</template><template v-else>，完成后刷新即可查看新图片与语音</template>）
+            </template>
+            <template v-else>
+              （已完成 {{ store.mediaQueue.asr_completed_count }} 条<template v-if="store.mediaQueue.asr_failed_count > 0"> · 失败 {{ store.mediaQueue.asr_failed_count }} 条</template>，页面语音气泡将自动更新文字）
+            </template>
           </span>
         </span>
       </div>

@@ -163,6 +163,32 @@ async def get_media_file(
     )
 
 
+@router.get("/media/asr-status")
+async def get_media_asr_status(
+    ids: str = "",
+    container: AppContainer = Depends(get_container),
+):
+    """轻量只读批量查询接口：返回指定音频媒体的最新转写状态/文本及全局 ASR 队列余量。"""
+    parsed_ids = [tok.strip() for tok in str(ids or "").split(",") if tok.strip()]
+    return container.asr_service.get_batch_media_status(parsed_ids)
+
+
+@router.get("/media/{media_id}/status")
+async def get_single_media_asr_status(
+    media_id: int,
+    container: AppContainer = Depends(get_container),
+):
+    """轻量只读单条语音转写状态查询。"""
+    res = container.asr_service.get_batch_media_status([media_id])
+    if not res["items"]:
+        raise HTTPException(status_code=404, detail="媒体记录不存在")
+    entry = dict(res["items"][0])
+    entry["asr_queue_size"] = res["asr_queue_size"]
+    entry["asr_queued_count"] = res["asr_queued_count"]
+    entry["asr_active_count"] = res["asr_active_count"]
+    return entry
+
+
 @router.post("/media/{media_id}/transcribe")
 async def transcribe_audio_media(
     media_id: int,

@@ -53,6 +53,7 @@ class AppContainer:
         )
         self.db.media.set_asr_status_provider(self.asr_service.get_status_for_media)
         self.media_service.set_audio_ready_callback(self.asr_service.enqueue_if_enabled)
+        self.media_service.set_asr_queue_provider(self.asr_service.get_queue_summary)
         self.llm_client = LLMClient(self.db, cache_dir=self.paths.cache_dir)
         self.digest_service = DigestService(
             self.config_manager,

@@ -595,6 +595,7 @@ class MediaService:
         self._resolve_onebot_record = resolve_onebot_record
         self._resolve_onebot_msg = resolve_onebot_msg
         self._on_audio_ready = on_audio_ready
+        self._asr_queue_provider: Optional[Callable[[], Dict[str, Any]]] = None
         self._download_fn = download_fn
         self.max_concurrency = max(1, int(max_concurrency))
         self.queue_maxsize = max(1, int(queue_maxsize))
@@ -647,6 +648,9 @@ class MediaService:
 
     def set_audio_ready_callback(self, callback: Optional[Callable[[int], Any]]) -> None:
         self._on_audio_ready = callback
+
+    def set_asr_queue_provider(self, provider: Optional[Callable[[], Dict[str, Any]]]) -> None:
+        self._asr_queue_provider = provider
 
     def is_group_image_saving_enabled(self, group_id: str) -> bool:
         grp = self.cfg_mgr.config.get_group(str(group_id))
@@ -736,6 +740,12 @@ class MediaService:
         overflow = len(self._overflow_ids)
         db_pending = int(db_stats.get("pending_count") or 0)
         pending_total = max(in_mem + in_flight + overflow, db_pending if (self._resume_db_pending or in_mem or in_flight or overflow) else 0)
+        asr_info: Dict[str, Any] = {}
+        if self._asr_queue_provider is not None:
+            try:
+                asr_info = self._asr_queue_provider() or {}
+            except Exception:
+                asr_info = {}
         return {
             "running": self._running,
             "in_memory_queued": in_mem,
@@ -752,6 +762,11 @@ class MediaService:
             "session_completed": self.completed_count,
             "session_failed": self.failed_count,
             "session_skipped_sticker": self.skipped_sticker_count,
+            "asr_queue_size": int(asr_info.get("pending_total") or 0),
+            "asr_queued_count": int(asr_info.get("queued_count") or 0),
+            "asr_active_count": int(asr_info.get("active_count") or 0),
+            "asr_completed_count": int(asr_info.get("completed_count") or 0),
+            "asr_failed_count": int(asr_info.get("failed_count") or 0),
         }
 
     def enqueue_event_media_detailed(
