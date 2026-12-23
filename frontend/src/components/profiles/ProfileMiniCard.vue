@@ -326,7 +326,7 @@ defineExpose({
         </span>
       </div>
 
-      <!-- 核心维度摘要：最多 2 条，严格 2 行截断 -->
+      <!-- 核心维度摘要：独立可滚动展示完整内容，不截断残影 -->
       <div v-if="topFacts.length" class="prof-mini-facts">
         <div
           v-for="field in topFacts"

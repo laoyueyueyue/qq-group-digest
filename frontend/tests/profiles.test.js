@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { createServer } from "vite";
@@ -1083,4 +1084,28 @@ test("悬浮人设小卡片：真实 QQ 头像、3 秒速览瘦身、手动备�
   assert.match(memberHistHtml, /前往建档/);
   assert.match(memberHistHtml, /本篇时段/);
   assert.doesNotMatch(memberHistHtml, /member-rail/);
+
+  // 6) 维度摘要区采用独立滚动容器（防穿透），单条摘要不截断且无半截字残影，头尾固定不滚动
+  const css = readFileSync(new URL("../src/styles/profiles.css", import.meta.url), "utf8");
+  const extractRule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(m, `未找到样式规则 ${selector}`);
+    return m[1];
+  };
+  const cardRule = extractRule(".prof-mini");
+  assert.match(cardRule, /overflow:\s*hidden/);
+  assert.match(cardRule, /overscroll-behavior:\s*contain/);
+  for (const fixedSel of [".prof-mini-head", ".prof-mini-oneliner", ".prof-mini-note", ".prof-mini-tags", ".prof-mini-actions"]) {
+    assert.match(extractRule(fixedSel), /flex-shrink:\s*0/, `${fixedSel} 应固定不随内容压缩`);
+  }
+  const factsRule = extractRule(".prof-mini-facts");
+  assert.match(factsRule, /max-height:\s*170px/);
+  assert.match(factsRule, /overflow-y:\s*auto/);
+  assert.match(factsRule, /overscroll-behavior:\s*contain/);
+  assert.match(factsRule, /min-height:\s*0/);
+  const factRule = extractRule(".prof-mini-fact");
+  assert.doesNotMatch(factRule, /-webkit-line-clamp/);
+  assert.doesNotMatch(factRule, /overflow:\s*hidden/);
+  assert.match(factRule, /flex-shrink:\s*0/);
 });
