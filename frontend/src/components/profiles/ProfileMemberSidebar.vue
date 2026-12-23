@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ChatAvatar from "@/components/ChatAvatar.vue";
+import { NEW_MSG_THRESHOLD_PRESETS, selectMembersByNewThreshold } from "@/core/profiles";
 
 const PAGE_SIZE = 40;
 
@@ -33,9 +34,15 @@ const emit = defineEmits([
   "select",
   "toggle-check",
   "select-all-qualified",
+  "select-by-new-threshold",
   "clear-checks",
   "batch-generate",
 ]);
+
+const newMsgThreshold = ref(30);
+const matchedNewThresholdCount = computed(
+  () => selectMembersByNewThreshold(props.items, newMsgThreshold.value).length
+);
 
 const filterTabs = computed(() => {
   const s = props.summary || {};
@@ -243,13 +250,23 @@ onBeforeUnmount(() => {
             清空 ({{ selectedIds.size }})
           </button>
           <button
-            v-else
+            v-else-if="filterMode !== 'has_new'"
             type="button"
             class="btn btn-ghost btn-sm"
             title="勾选当前列表所有达标成员"
             @click="emit('select-all-qualified')"
           >
             勾选达标
+          </button>
+          <button
+            v-else
+            type="button"
+            class="btn btn-ghost btn-sm"
+            :disabled="matchedNewThresholdCount === 0"
+            :title="`仅勾选新增有效发言达到 ${newMsgThreshold} 条以上的已建档成员`"
+            @click="emit('select-by-new-threshold', newMsgThreshold)"
+          >
+            勾选新增 ≥ {{ newMsgThreshold }} 条 ({{ matchedNewThresholdCount }})
           </button>
         </div>
         <button
@@ -259,6 +276,30 @@ onBeforeUnmount(() => {
           @click="emit('batch-generate')"
         >
           批量生成<template v-if="selectedIds.size > 0"> ({{ selectedIds.size }})</template>
+        </button>
+      </div>
+
+      <div v-if="batchMode && filterMode === 'has_new'" class="prof-new-threshold-bar">
+        <span class="small muted">新增门槛</span>
+        <div class="prof-threshold-chips" role="group" aria-label="有更新批量勾选门槛">
+          <button
+            v-for="th in NEW_MSG_THRESHOLD_PRESETS"
+            :key="th"
+            type="button"
+            class="prof-threshold-chip"
+            :class="{ active: newMsgThreshold === th }"
+            @click="newMsgThreshold = th"
+          >
+            ≥{{ th }}
+          </button>
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm prof-threshold-apply"
+          :disabled="matchedNewThresholdCount === 0"
+          @click="emit('select-by-new-threshold', newMsgThreshold)"
+        >
+          套用 ({{ matchedNewThresholdCount }})
         </button>
       </div>
     </div>

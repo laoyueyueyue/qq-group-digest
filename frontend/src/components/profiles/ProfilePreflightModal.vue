@@ -1,7 +1,9 @@
 <script setup>
-import { onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { apiJson } from "@/core/api";
 import { store } from "@/core/store";
+
+const CONCURRENCY_OPTIONS = [1, 2, 3, 4, 5, 6];
 
 const props = defineProps({
   groupId: { type: String, required: true },
@@ -17,11 +19,60 @@ const emit = defineEmits(["close", "started"]);
 
 const mode = ref(props.initialMode || "incremental");
 const force = ref(Boolean(props.initialForce));
-const model = ref("");
+const modelPreset = ref("flagship"); // "flagship" | "fast" | "custom"
+const customModel = ref("");
+const concurrency = ref(3);
+const fastScreen = ref(true);
 const loading = ref(false);
 const submitting = ref(false);
 const errorMsg = ref("");
 const preflight = ref(null);
+
+const mainModelName = computed(() => preflight.value?.model || store.meta.llm_model || "");
+const fastModelName = computed(
+  () => preflight.value?.map_model || store.meta.llm_map_model || mainModelName.value
+);
+const hasDistinctFastModel = computed(
+  () => Boolean(fastModelName.value && mainModelName.value && fastModelName.value !== mainModelName.value)
+);
+
+const selectableModels = computed(() => {
+  const seen = new Set();
+  const out = [];
+  for (const raw of [
+    ...(store.availableModels || []),
+    mainModelName.value,
+    fastModelName.value,
+  ]) {
+    const val = String(raw || "").trim();
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      out.push(val);
+    }
+  }
+  return out;
+});
+
+const resolvedModel = computed(() => {
+  if (modelPreset.value === "fast") return fastModelName.value;
+  if (modelPreset.value === "custom") return customModel.value.trim();
+  return "";
+});
+
+const displayMainModel = computed(() => resolvedModel.value || mainModelName.value || "默认主模型");
+const effectiveFastScreen = computed(() => mode.value === "incremental" && fastScreen.value);
+const isBatchTarget = computed(
+  () =>
+    (props.topN || 0) > 1 ||
+    (props.senderIds || []).length > 1 ||
+    (preflight.value?.selected_count || 0) > 1
+);
+
+watch(modelPreset, (val) => {
+  if (val === "custom" && !customModel.value && selectableModels.value.length) {
+    customModel.value = selectableModels.value[0];
+  }
+});
 
 async function runPreflight() {
   loading.value = true;
@@ -49,6 +100,7 @@ async function confirmGenerate() {
   submitting.value = true;
   errorMsg.value = "";
   try {
+    const safeConcurrency = Math.max(1, Math.min(6, Number(concurrency.value) || 3));
     const res = await apiJson("/api/profiles/generate", "POST", {
       group_id: props.groupId,
       sender_ids: props.senderIds || [],
@@ -57,7 +109,9 @@ async function confirmGenerate() {
       force: force.value,
       min_effective_msgs: props.minEffectiveMsgs,
       min_chars: props.minChars,
-      model: model.value.trim(),
+      model: resolvedModel.value,
+      concurrency: safeConcurrency,
+      fast_screen: effectiveFastScreen.value,
     });
     emit("started", res);
     emit("close");
@@ -71,7 +125,20 @@ async function confirmGenerate() {
 watch([mode, force], () => runPreflight());
 onMounted(() => runPreflight());
 
-defineExpose({ mode, force, preflight, errorMsg, runPreflight, confirmGenerate });
+defineExpose({
+  mode,
+  force,
+  modelPreset,
+  customModel,
+  resolvedModel,
+  concurrency,
+  fastScreen,
+  effectiveFastScreen,
+  preflight,
+  errorMsg,
+  runPreflight,
+  confirmGenerate,
+});
 </script>
 
 <template>
@@ -107,18 +174,85 @@ defineExpose({ mode, force, preflight, errorMsg, runPreflight, confirmGenerate }
             </div>
           </div>
 
+          <div class="field">
+            <label>模型与速度档位</label>
+            <div class="syn-mode-tabs">
+              <button
+                type="button"
+                class="syn-chip"
+                :class="{ active: modelPreset === 'flagship' }"
+                @click="modelPreset = 'flagship'"
+              >
+                🏆 旗舰精修（{{ mainModelName || "默认主模型" }}）
+              </button>
+              <button
+                type="button"
+                class="syn-chip"
+                :class="{ active: modelPreset === 'fast' }"
+                @click="modelPreset = 'fast'"
+              >
+                ⚡ 快模型极速（{{ fastModelName || "Map 快模型" }}）
+              </button>
+              <button
+                type="button"
+                class="syn-chip"
+                :class="{ active: modelPreset === 'custom' }"
+                @click="modelPreset = 'custom'"
+              >
+                🎛️ 手动选模型
+              </button>
+            </div>
+            <div v-if="modelPreset === 'fast' && !hasDistinctFastModel" class="small muted prof-preflight-hint">
+              当前未单独配置 Map 快模型（与主力模型相同），可在「系统设置」配置独立快模型或切到「手动选模型」。
+            </div>
+            <div v-if="modelPreset === 'custom'" class="prof-custom-model-row">
+              <select v-if="selectableModels.length" v-model="customModel" aria-label="手动选择模型">
+                <option value="">沿用默认主模型 ({{ mainModelName }})</option>
+                <option v-for="m in selectableModels" :key="m" :value="m">{{ m }}</option>
+              </select>
+              <input
+                v-else
+                v-model="customModel"
+                type="text"
+                placeholder="输入模型 ID（留空沿用默认主模型）"
+                aria-label="手动输入模型 ID"
+              />
+            </div>
+          </div>
+
+          <div class="field">
+            <label>
+              并发数控制（1~6）
+              <span class="small muted" style="font-weight: 400">
+                {{ isBatchTarget ? "· 多人并行提速，推荐 3 并发兼顾速度与限流安全" : "· 单人分析将自动开启 Map 多段并发提炼" }}
+              </span>
+            </label>
+            <div class="prof-concurrency-chips" role="group" aria-label="并发数选择">
+              <button
+                v-for="n in CONCURRENCY_OPTIONS"
+                :key="n"
+                type="button"
+                class="syn-chip prof-conc-chip"
+                :class="{ active: concurrency === n }"
+                @click="concurrency = n"
+              >
+                {{ n }} 并发<template v-if="n === 3">（推荐）</template>
+              </button>
+            </div>
+          </div>
+
+          <label class="checkbox-label" :class="{ 'is-disabled': mode === 'full' }">
+            <input v-model="fastScreen" type="checkbox" :disabled="mode === 'full'" />
+            <span>
+              🕵️ 快模型预筛（增量更新先用快模型侦察，无新信息自动跳过慢模型重写，仅推进水位线与行为统计）
+              <template v-if="mode === 'full'"> · 全量重算时自动关闭</template>
+            </span>
+          </label>
+
           <label class="checkbox-label">
             <input v-model="force" type="checkbox" />
             <span>⚡ 无视门槛强制分析（语料不足时由模型如实标注「暂无依据」，绝不编造）</span>
           </label>
-
-          <div v-if="(store.availableModels || []).length" class="field">
-            <label>主模型覆盖（留空使用全局默认）</label>
-            <select v-model="model">
-              <option value="">默认主模型 ({{ preflight?.model || store.meta.llm_model }})</option>
-              <option v-for="m in store.availableModels" :key="m" :value="m">{{ m }}</option>
-            </select>
-          </div>
         </div>
 
         <div v-if="errorMsg" class="prof-error-banner">{{ errorMsg }}</div>
@@ -148,9 +282,11 @@ defineExpose({ mode, force, preflight, errorMsg, runPreflight, confirmGenerate }
           </div>
 
           <div class="small muted" style="margin-bottom: 10px">
-            主模型：<code>{{ model || preflight.model }}</code>
-            · Map 分段模型：<code>{{ preflight.map_model }}</code>
-            · 增量更新与全量重算均<strong>不会覆盖</strong>你的手动备注与自定义标签。
+            主模型：<code>{{ displayMainModel }}</code>
+            · Map/预筛模型：<code>{{ preflight.map_model }}</code>
+            · 并发：<code>{{ concurrency }}</code>
+            · 预筛：<code>{{ effectiveFastScreen ? "开启" : "关闭" }}</code>
+            · 均<strong>不会覆盖</strong>手动备注与自定义标签。
           </div>
 
           <div class="prof-preflight-list">

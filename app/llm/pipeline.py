@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from typing import Callable, List, Optional
+import asyncio
+from typing import Callable, List, Optional, Tuple
 
 from app.config import LLMConfig
 from app.llm.cache import ChunkCache
 from app.llm.types import LLMResult, ProgressCallback
 from app.prompts.defaults import SUMMARY_STYLE_PRESETS
 from app.services.task_manager import TaskCancelledError
+
+MAX_MAP_CONCURRENCY = 6
 
 
 def build_extra_instructions(
@@ -65,6 +68,7 @@ class SummarizationPipeline:
         allowed_senders_count: int = 0,
         append_citation_instruction: bool = True,
         task_type_prefix: str = "summary",
+        map_concurrency: int = 1,
         on_progress: Optional[ProgressCallback] = None,
         should_cancel: Optional[Callable[[], bool]] = None,
     ) -> LLMResult:
@@ -117,62 +121,188 @@ class SummarizationPipeline:
                 group_id=group_id,
             )
 
-        # 多段 Map-Reduce（支持双模型分工 + 断点缓存 + 中途安全停止）
-        partials: List[str] = []
+        # 多段 Map-Reduce（支持双模型分工 + 断点缓存 + 可控分段并发 + 中途安全停止）
+        partials: List[Optional[str]] = [None] * len(chunks)
         total_steps = len(chunks) + 1
         effective_map_model = (cfg.map_model or "").strip() or cfg.model
         map_cfg = cfg.model_copy(update={"model": effective_map_model})
+        effective_map_conc = max(1, min(MAX_MAP_CONCURRENCY, int(map_concurrency or 1)))
 
-        for idx, chunk in enumerate(chunks, start=1):
-            if should_cancel and should_cancel():
-                raise TaskCancelledError(
-                    f"已手动停止总结（已完成 {idx - 1}/{len(chunks)} 段提炼并已写入缓存，下次重跑可秒过）"
+        if effective_map_conc <= 1:
+            for idx, chunk in enumerate(chunks, start=1):
+                if should_cancel and should_cancel():
+                    raise TaskCancelledError(
+                        f"已手动停止总结（已完成 {idx - 1}/{len(chunks)} 段提炼并已写入缓存，下次重跑可秒过）"
+                    )
+                cache_key = self.cache.build_key(
+                    model=map_cfg.model,
+                    map_prompt=map_prompt,
+                    summary_style=summary_style,
+                    whitelist_active=allowed_senders_count > 0,
+                    custom_focus=custom_focus,
+                    chunk=chunk,
                 )
-            cache_key = self.cache.build_key(
-                model=map_cfg.model,
-                map_prompt=map_prompt,
-                summary_style=summary_style,
-                whitelist_active=allowed_senders_count > 0,
-                custom_focus=custom_focus,
-                chunk=chunk,
-            )
-            cached = self.cache.get(cache_key)
-            if cached is not None:
-                if self._on_cache_hit is not None:
-                    try:
-                        self._on_cache_hit(f"{task_type_prefix}_map", group_id, map_cfg.model)
-                    except Exception:
-                        pass
+                cached = self.cache.get(cache_key)
+                if cached is not None:
+                    if self._on_cache_hit is not None:
+                        try:
+                            self._on_cache_hit(f"{task_type_prefix}_map", group_id, map_cfg.model)
+                        except Exception:
+                            pass
+                    if on_progress:
+                        on_progress("map_cache", idx, total_steps, f"分段 {idx}/{len(chunks)} 命中缓存，跳过重复消费...")
+                    partials[idx - 1] = cached
+                    continue
+
                 if on_progress:
-                    on_progress("map_cache", idx, total_steps, f"分段 {idx}/{len(chunks)} 命中缓存，跳过重复消费...")
-                partials.append(cached)
-                continue
+                    on_progress("map", idx, total_steps, f"正在用 {map_cfg.model} 提炼第 {idx}/{len(chunks)} 段群聊干货...")
 
-            if on_progress:
-                on_progress("map", idx, total_steps, f"正在用 {map_cfg.model} 提炼第 {idx}/{len(chunks)} 段群聊干货...")
+                user_content = (
+                    f"群聊名称：{group_name}\n"
+                    f"当前片段：第 {idx}/{len(chunks)} 段（总时间范围：{time_range_label}）\n\n"
+                    f"```text\n{chunk}\n```"
+                )
+                res = await self._chat_completion(
+                    cfg=map_cfg,
+                    messages=[
+                        {"role": "system", "content": map_prompt + focus_note},
+                        {"role": "user", "content": user_content},
+                    ],
+                    task_type=f"{task_type_prefix}_map",
+                    group_id=group_id,
+                )
+                partials[idx - 1] = res.content
+                self.cache.set(cache_key, res.content)
 
-            user_content = (
-                f"群聊名称：{group_name}\n"
-                f"当前片段：第 {idx}/{len(chunks)} 段（总时间范围：{time_range_label}）\n\n"
-                f"```text\n{chunk}\n```"
-            )
-            res = await self._chat_completion(
-                cfg=map_cfg,
-                messages=[
-                    {"role": "system", "content": map_prompt + focus_note},
-                    {"role": "user", "content": user_content},
-                ],
-                task_type=f"{task_type_prefix}_map",
-                group_id=group_id,
-            )
-            partials.append(res.content)
-            self.cache.set(cache_key, res.content)
+                total_prompt += res.prompt_tokens
+                total_completion += res.completion_tokens
+                total_tokens += res.total_tokens
+                total_duration += res.duration_ms
+                used_model = res.model
+        else:
+            completed_chunks = 0
+            uncached: List[Tuple[int, str, str]] = []
+            for idx, chunk in enumerate(chunks, start=1):
+                if should_cancel and should_cancel():
+                    raise TaskCancelledError(
+                        f"已手动停止总结（已完成 {completed_chunks}/{len(chunks)} 段提炼并已写入缓存，下次重跑可秒过）"
+                    )
+                cache_key = self.cache.build_key(
+                    model=map_cfg.model,
+                    map_prompt=map_prompt,
+                    summary_style=summary_style,
+                    whitelist_active=allowed_senders_count > 0,
+                    custom_focus=custom_focus,
+                    chunk=chunk,
+                )
+                cached = self.cache.get(cache_key)
+                if cached is not None:
+                    if self._on_cache_hit is not None:
+                        try:
+                            self._on_cache_hit(f"{task_type_prefix}_map", group_id, map_cfg.model)
+                        except Exception:
+                            pass
+                    partials[idx - 1] = cached
+                    completed_chunks += 1
+                    if on_progress:
+                        on_progress(
+                            "map_cache",
+                            completed_chunks,
+                            total_steps,
+                            f"分段 {idx}/{len(chunks)} 命中缓存，跳过重复消费...",
+                        )
+                else:
+                    uncached.append((idx, chunk, cache_key))
 
-            total_prompt += res.prompt_tokens
-            total_completion += res.completion_tokens
-            total_tokens += res.total_tokens
-            total_duration += res.duration_ms
-            used_model = res.model
+            if uncached:
+                sem = asyncio.Semaphore(effective_map_conc)
+                active_indices: List[int] = []
+
+                async def _process_chunk(idx: int, chunk: str, cache_key: str) -> None:
+                    nonlocal total_prompt, total_completion, total_tokens, total_duration, used_model, completed_chunks
+                    if should_cancel and should_cancel():
+                        raise TaskCancelledError(
+                            f"已手动停止总结（已完成 {completed_chunks}/{len(chunks)} 段提炼并已写入缓存，下次重跑可秒过）"
+                        )
+                    async with sem:
+                        if should_cancel and should_cancel():
+                            raise TaskCancelledError(
+                                f"已手动停止总结（已完成 {completed_chunks}/{len(chunks)} 段提炼并已写入缓存，下次重跑可秒过）"
+                            )
+                        active_indices.append(idx)
+                        try:
+                            if on_progress:
+                                active_label = "、".join(f"第{i}段" for i in sorted(active_indices)[:4])
+                                on_progress(
+                                    "map",
+                                    completed_chunks,
+                                    total_steps,
+                                    f"正在用 {map_cfg.model} 并行提炼 {active_label}（已完成 {completed_chunks}/{len(chunks)} 段）...",
+                                )
+                            user_content = (
+                                f"群聊名称：{group_name}\n"
+                                f"当前片段：第 {idx}/{len(chunks)} 段（总时间范围：{time_range_label}）\n\n"
+                                f"```text\n{chunk}\n```"
+                            )
+                            res = await self._chat_completion(
+                                cfg=map_cfg,
+                                messages=[
+                                    {"role": "system", "content": map_prompt + focus_note},
+                                    {"role": "user", "content": user_content},
+                                ],
+                                task_type=f"{task_type_prefix}_map",
+                                group_id=group_id,
+                            )
+                            partials[idx - 1] = res.content
+                            self.cache.set(cache_key, res.content)
+
+                            total_prompt += res.prompt_tokens
+                            total_completion += res.completion_tokens
+                            total_tokens += res.total_tokens
+                            total_duration += res.duration_ms
+                            used_model = res.model
+                            completed_chunks += 1
+
+                            if should_cancel and should_cancel():
+                                raise TaskCancelledError(
+                                    f"已手动停止总结（已完成 {completed_chunks}/{len(chunks)} 段提炼并已写入缓存，下次重跑可秒过）"
+                                )
+                        finally:
+                            if idx in active_indices:
+                                active_indices.remove(idx)
+
+                tasks = [asyncio.create_task(_process_chunk(idx, chunk, key)) for idx, chunk, key in uncached]
+                pending = set(tasks)
+                first_exc: Optional[BaseException] = None
+                try:
+                    while pending:
+                        done, pending = await asyncio.wait(
+                            pending,
+                            timeout=0.15,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for t in done:
+                            if t.cancelled():
+                                continue
+                            exc = t.exception()
+                            if exc is not None and first_exc is None:
+                                first_exc = exc
+                        if first_exc is not None or (should_cancel and should_cancel()):
+                            for p in pending:
+                                p.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                            if first_exc is not None:
+                                raise first_exc
+                            raise TaskCancelledError(
+                                f"已手动停止总结（已完成 {completed_chunks}/{len(chunks)} 段提炼并已写入缓存，下次重跑可秒过）"
+                            )
+                except asyncio.CancelledError:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
 
         if should_cancel and should_cancel():
             raise TaskCancelledError(
@@ -188,7 +318,7 @@ class SummarizationPipeline:
             )
 
         combined_notes = "\n\n---\n\n".join(
-            f"### 【片段 {i} 提炼笔记】\n{note}" for i, note in enumerate(partials, start=1)
+            f"### 【片段 {i} 提炼笔记】\n{note or ''}" for i, note in enumerate(partials, start=1)
         )
         if task_type_prefix == "member_profile":
             reduce_goal = (

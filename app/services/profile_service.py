@@ -8,7 +8,7 @@ import sqlite3
 import threading
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.archive import delete_archive_file, write_profile_markdown
 from app.cleaner import NOISE_EXACT, ONLY_STICKERS_RE, SHORT_CHATTER_RE, clean_messages, is_pure_noise, split_into_chunks
@@ -20,6 +20,7 @@ from app.prompts.profile import (
     PROFILE_DIMENSIONS,
     PROFILE_MAP_PROMPT,
     build_profile_final_prompt,
+    build_profile_screen_prompt,
 )
 from app.services.profile_insights import (
     compare_profiles,
@@ -36,6 +37,39 @@ logger = logging.getLogger("qq_digest.services.profile")
 
 DEFAULT_MIN_EFFECTIVE_MSGS = 20
 DEFAULT_MIN_CHARS = 300
+DEFAULT_PROFILE_CONCURRENCY = 3
+MAX_PROFILE_CONCURRENCY = 6
+MAX_MAP_CONCURRENCY_PER_MEMBER = 3
+_SCREEN_COMBINED_MAX_CHARS = 24000
+
+
+def clamp_profile_concurrency(value: Optional[int]) -> int:
+    """将并发数安全钳制在 1..MAX_PROFILE_CONCURRENCY，避免打爆上游模型代理。"""
+    if value is None:
+        return DEFAULT_PROFILE_CONCURRENCY
+    return max(1, min(MAX_PROFILE_CONCURRENCY, int(value)))
+
+
+def compute_map_concurrency(member_concurrency: int, total_members: int) -> int:
+    """根据批量成员并发数动态分配每成员 Map 分段并发度，防止并发乘法超限触发限流。"""
+    eff_members = min(clamp_profile_concurrency(member_concurrency), max(1, int(total_members or 1)))
+    return min(MAX_MAP_CONCURRENCY_PER_MEMBER, max(1, MAX_PROFILE_CONCURRENCY // eff_members))
+
+
+def parse_profile_screen_output(raw_text: str) -> Optional[Tuple[bool, str]]:
+    """解析快模型变更侦察输出；无法严格识别 has_new_info 布尔值时返回 None 以安全回退常规增量。"""
+    obj = _extract_json_object(raw_text)
+    if not isinstance(obj, dict) or "has_new_info" not in obj:
+        return None
+    raw_flag = obj.get("has_new_info")
+    if isinstance(raw_flag, bool):
+        has_new = raw_flag
+    elif isinstance(raw_flag, str) and raw_flag.strip().lower() in ("true", "false"):
+        has_new = raw_flag.strip().lower() == "true"
+    else:
+        return None
+    reason = str(obj.get("reason") or "").strip()[:120]
+    return has_new, reason
 
 _JSON_BLOCK_RE = re.compile(
     r"<!--\s*PROFILE_JSON_START\s*-->(.*?)<!--\s*PROFILE_JSON_END\s*-->",
@@ -1078,6 +1112,7 @@ class ProfileService:
             "thresholds": {"min_effective_msgs": min_eff, "min_chars": min_ch},
             "selected_count": len(selected_sids),
             "runnable_count": runnable_count,
+            "incremental_count": sum(1 for x in items if x["status"] == "ready" and x["effective_mode"] == "incremental"),
             "skipped_count": skipped_count,
             "total_messages": total_msgs,
             "total_effective_messages": total_eff_msgs,
@@ -1085,6 +1120,8 @@ class ProfileService:
             "estimated_chunks": total_chunks,
             "model": cfg.llm.model,
             "map_model": cfg.llm.map_model or cfg.llm.model,
+            "default_concurrency": DEFAULT_PROFILE_CONCURRENCY,
+            "max_concurrency": MAX_PROFILE_CONCURRENCY,
             "items": items,
         }
 
@@ -1233,6 +1270,8 @@ class ProfileService:
         min_effective_msgs: int = DEFAULT_MIN_EFFECTIVE_MSGS,
         min_chars: int = DEFAULT_MIN_CHARS,
         model: str = "",
+        concurrency: Optional[int] = DEFAULT_PROFILE_CONCURRENCY,
+        fast_screen: bool = True,
     ) -> Dict[str, Any]:
         group = self._require_group(group_id)
 
@@ -1257,6 +1296,11 @@ class ProfileService:
         if not runnable:
             first_reason = plan["items"][0]["reason"] if plan["items"] else "未选择任何可分析成员"
             raise ValueError(f"没有可执行的成员：{first_reason}")
+
+        safe_concurrency = clamp_profile_concurrency(concurrency)
+        effective_concurrency = min(safe_concurrency, max(1, len(runnable)))
+        effective_map_concurrency = compute_map_concurrency(safe_concurrency, len(runnable))
+        effective_fast_screen = bool(fast_screen) and plan["mode"] == "incremental"
 
         target_list = [
             {
@@ -1286,16 +1330,22 @@ class ProfileService:
                 "mode": plan["mode"],
                 "force": bool(force),
                 "model_override": str(model or "").strip(),
+                "concurrency": effective_concurrency,
+                "requested_concurrency": safe_concurrency,
+                "map_concurrency": effective_map_concurrency,
+                "fast_screen": effective_fast_screen,
                 "targets": target_list,
                 "total": len(target_list),
                 "current": 0,
                 "total_members": len(target_list),
                 "current_member_index": 0,
                 "current_member_name": target_list[0]["display_name"],
+                "active_members": [],
                 "completed_members": [],
+                "skipped_no_change": [],
                 "failed_members": [],
                 "skipped_members": skipped_list,
-                "message": f"准备分析 {len(target_list)} 位群友画像...",
+                "message": f"准备分析 {len(target_list)} 位群友画像（并发 {effective_concurrency}）...",
             },
         )
         return {
@@ -1336,6 +1386,72 @@ class ProfileService:
             self.db.profiles.set_archive_path(int(profile["id"]), path_str)
         return path_str
 
+    async def _screen_incremental_changes(
+        self,
+        *,
+        group: WhitelistGroup,
+        existing: Dict[str, Any],
+        prepared: Dict[str, Any],
+        model_override: str,
+        task_id: str,
+        on_progress: Callable[[str, int, int, str], None],
+    ) -> Tuple[bool, str, int]:
+        """快模型变更侦察兵：判断新增发言是否含值得更新画像的实质线索；异常或解析失败一律安全回退 True。"""
+        cfg = self.cfg_mgr.config
+        screen_model = (cfg.llm.map_model or "").strip() or (model_override or "").strip() or cfg.llm.model
+        screen_cfg = cfg.llm.model_copy(update={"model": screen_model})
+        sys_prompt = build_profile_screen_prompt(existing)
+        chunks: List[str] = list(prepared.get("chunks") or [])
+        if not chunks:
+            return True, "无可预筛片段，回退常规增量", 0
+
+        if sum(len(c) for c in chunks) <= _SCREEN_COMBINED_MAX_CHARS:
+            batches = [("全部新增发言", "\n\n".join(chunks))]
+        else:
+            batches = [(f"第 {i}/{len(chunks)} 段新增发言", c) for i, c in enumerate(chunks, start=1)]
+
+        screen_tokens = 0
+        last_reason = ""
+        for idx, (label, text) in enumerate(batches, start=1):
+            if self.task_manager.is_cancelled(task_id):
+                raise TaskCancelledError("已手动停止群友画像任务")
+            on_progress("screening", idx, len(batches), f"正在用 {screen_model} 快筛{label}是否有实质新线索...")
+            user_content = (
+                f"群聊名称：{group.name}\n"
+                f"时间范围：{prepared['time_range_label']}\n"
+                f"审查片段：{label}\n\n"
+                f"```text\n{text}\n```"
+            )
+            try:
+                res = await self.llm_client.chat_completion(
+                    cfg=screen_cfg,
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_content},
+                    ],
+                    task_type="member_profile_screen",
+                    group_id=group.group_id,
+                    max_tokens_override=256,
+                )
+            except (TaskCancelledError, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                logger.warning("群友画像快筛调用异常，回退常规增量 group=%s sender=%s: %s", group.group_id, existing.get("sender_id"), exc)
+                return True, f"快筛异常已回退常规增量：{exc}", screen_tokens
+
+            screen_tokens += int(res.total_tokens or 0)
+            parsed = parse_profile_screen_output(res.content)
+            if parsed is None:
+                logger.warning("群友画像快筛结果无法解析，回退常规增量 group=%s sender=%s", group.group_id, existing.get("sender_id"))
+                return True, "快筛结果解析失败，已自动回退常规增量", screen_tokens
+            has_new, reason = parsed
+            if has_new:
+                return True, reason or "检测到新增个人线索", screen_tokens
+            if reason:
+                last_reason = reason
+
+        return False, last_reason or "本批新增发言无实质个人线索变更", screen_tokens
+
     async def _generate_single_member(
         self,
         *,
@@ -1349,11 +1465,18 @@ class ProfileService:
         total_members: int,
         member_name: str,
         automatic: bool = False,
+        fast_screen: bool = True,
+        map_concurrency: int = 1,
+        on_stage: Optional[Callable[[str, str], None]] = None,
+        persist_lock: Optional[asyncio.Lock] = None,
     ) -> Dict[str, Any]:
         cfg = self.cfg_mgr.config
         existing = self.db.profiles.get_by_member(group.group_id, sender_id)
 
         def sub_progress(stage: str, cur: int, tot: int, msg: str) -> None:
+            if on_stage is not None:
+                on_stage(stage, msg)
+                return
             prefix = f"[{member_idx}/{total_members} · {member_name}] " if total_members > 1 else f"[{member_name}] "
             self.task_manager.update_task(
                 task_id,
@@ -1378,6 +1501,80 @@ class ProfileService:
         if self.task_manager.is_cancelled(task_id):
             raise TaskCancelledError("已手动停止群友画像任务")
 
+        # 增量更新快模型变更侦察兵：无实质新信息时跳过旗舰模型重写，仅推进水位线与客观统计
+        if (not automatic) and fast_screen and prepared["use_incremental"] and existing is not None:
+            has_new, screen_reason, screen_tokens = await self._screen_incremental_changes(
+                group=group,
+                existing=existing,
+                prepared=prepared,
+                model_override=model_override,
+                task_id=task_id,
+                on_progress=sub_progress,
+            )
+            if self.task_manager.is_cancelled(task_id):
+                raise TaskCancelledError("已手动停止群友画像任务")
+            if not has_new:
+                sub_progress("advancing", 1, 1, f"快筛判定无新线索，正在推进水位线与行为统计...")
+                obj_stats = await asyncio.to_thread(
+                    self.compute_member_objective_stats,
+                    group.group_id,
+                    sender_id,
+                    existing_profile=existing,
+                )
+                if self.task_manager.is_cancelled(task_id):
+                    raise TaskCancelledError("已手动停止群友画像任务")
+                total_analyzed_msgs = int(existing.get("analyzed_msg_count") or 0) + prepared["effective_count"]
+                total_analyzed_chars = int(existing.get("analyzed_char_count") or 0) + prepared["char_count"]
+                behavior_stats_payload = {
+                    "total_msgs": obj_stats["total_msgs"],
+                    "effective_msgs": obj_stats["effective_msgs"],
+                    "noise_msgs": obj_stats["noise_msgs"],
+                    "total_chars": obj_stats["total_chars"],
+                    "avg_chars": obj_stats["avg_chars"],
+                    "active_days": obj_stats["active_days"],
+                    "first_msg_ts": obj_stats["first_msg_ts"],
+                    "last_msg_ts": obj_stats["last_msg_ts"],
+                    "hourly_distribution": obj_stats["hourly_distribution"],
+                    "peak_period": obj_stats["peak_period"],
+                    "top_interactions": obj_stats["top_interactions"],
+                }
+
+                def _persist_advance() -> Tuple[Optional[Dict[str, Any]], str]:
+                    if self.task_manager.is_cancelled(task_id):
+                        raise TaskCancelledError("已停止生成画像")
+                    updated_row = self.db.profiles.advance_watermark_and_stats(
+                        int(existing["id"]),
+                        display_name=obj_stats["display_name"] or prepared["display_name"],
+                        aliases=obj_stats["aliases"],
+                        behavior_stats=behavior_stats_payload,
+                        last_analyzed_msg_ts=prepared["end_ts"],
+                        last_analyzed_msg_id=prepared["end_id"],
+                        analyzed_msg_count=total_analyzed_msgs,
+                        analyzed_char_count=total_analyzed_chars,
+                        first_msg_ts=obj_stats["first_msg_ts"] or prepared["start_ts"],
+                        last_msg_ts=obj_stats["last_msg_ts"] or prepared["end_ts"],
+                    )
+                    apath = self._sync_archive(updated_row) if updated_row else str(existing.get("archive_path") or "")
+                    return updated_row, apath
+
+                if persist_lock is not None:
+                    async with persist_lock:
+                        updated, archive_path = _persist_advance()
+                else:
+                    updated, archive_path = _persist_advance()
+
+                return {
+                    "outcome": "skipped_no_change",
+                    "profile_id": int(existing["id"]),
+                    "sender_id": sender_id,
+                    "display_name": updated["display_name"] if updated else member_name,
+                    "version": int(updated["version"] if updated else existing.get("version") or 1),
+                    "reason": screen_reason,
+                    "screen_tokens": int(screen_tokens or 0),
+                    "new_effective_count": int(prepared["effective_count"] or 0),
+                    "archive_path": archive_path,
+                }
+
         llm_cfg = (
             cfg.llm.model_copy(update={"model": model_override})
             if model_override
@@ -1394,22 +1591,25 @@ class ProfileService:
             low_data_warning=bool(prepared["low_data"]),
         )
 
-        result = await self.llm_client.summarize_chunks(
-            cfg=llm_cfg,
-            group_id=group.group_id,
-            group_name=group.name,
-            time_range_label=prepared["time_range_label"],
-            chunks=prepared["chunks"],
-            summary_prompt=final_prompt,
-            map_prompt=PROFILE_MAP_PROMPT,
-            custom_focus=group.custom_focus,
-            summary_style="auto",
-            allowed_senders_count=0,
-            append_citation_instruction=False,
-            task_type_prefix="member_profile",
-            on_progress=sub_progress,
-            should_cancel=lambda: self.task_manager.is_cancelled(task_id),
-        )
+        summarize_kwargs: Dict[str, Any] = {
+            "cfg": llm_cfg,
+            "group_id": group.group_id,
+            "group_name": group.name,
+            "time_range_label": prepared["time_range_label"],
+            "chunks": prepared["chunks"],
+            "summary_prompt": final_prompt,
+            "map_prompt": PROFILE_MAP_PROMPT,
+            "custom_focus": group.custom_focus,
+            "summary_style": "auto",
+            "allowed_senders_count": 0,
+            "append_citation_instruction": False,
+            "task_type_prefix": "member_profile",
+            "on_progress": sub_progress,
+            "should_cancel": lambda: self.task_manager.is_cancelled(task_id),
+        }
+        if map_concurrency > 1:
+            summarize_kwargs["map_concurrency"] = map_concurrency
+        result = await self.llm_client.summarize_chunks(**summarize_kwargs)
         if automatic:
             self._count_refresh_tokens(task_id, result.total_tokens)
         if self.task_manager.is_cancelled(task_id):
@@ -1463,49 +1663,62 @@ class ProfileService:
 
         if self.task_manager.is_cancelled(task_id):
             raise TaskCancelledError("已停止生成画像")
-        if automatic:
-            current = self.db.profiles.get(existing["id"])
-            if not current or current["version"] != existing["version"] or not visible_profile(self.cfg_mgr.config, current):
-                raise ValueError("原档案已变化，跳过本次自动更新")
-        pid = self.db.profiles.upsert_generated(
-            group_id=group.group_id,
-            group_name=group.name,
-            sender_id=sender_id,
-            display_name=obj_stats["display_name"] or prepared["display_name"],
-            aliases=obj_stats["aliases"],
-            one_liner=parsed["one_liner"],
-            tags=parsed["tags"],
-            card=parsed["card"],
-            biography_md=parsed["biography_md"],
-            evidences=parsed["evidences"],
-            change_log=parsed["change_log"],
-            behavior_stats={
-                "total_msgs": obj_stats["total_msgs"],
-                "effective_msgs": obj_stats["effective_msgs"],
-                "noise_msgs": obj_stats["noise_msgs"],
-                "total_chars": obj_stats["total_chars"],
-                "avg_chars": obj_stats["avg_chars"],
-                "active_days": obj_stats["active_days"],
-                "first_msg_ts": obj_stats["first_msg_ts"],
-                "last_msg_ts": obj_stats["last_msg_ts"],
-                "hourly_distribution": obj_stats["hourly_distribution"],
-                "peak_period": obj_stats["peak_period"],
-                "top_interactions": obj_stats["top_interactions"],
-            },
-            last_analyzed_msg_ts=prepared["end_ts"],
-            last_analyzed_msg_id=prepared["end_id"],
-            analyzed_msg_count=total_analyzed_msgs,
-            analyzed_char_count=total_analyzed_chars,
-            first_msg_ts=obj_stats["first_msg_ts"] or prepared["start_ts"],
-            last_msg_ts=obj_stats["last_msg_ts"] or prepared["end_ts"],
-            model=result.model or llm_cfg.model,
-            prompt_tokens=result.prompt_tokens,
-            completion_tokens=result.completion_tokens,
-            total_tokens=result.total_tokens,
-        )
-        saved = self.db.profiles.get(pid)
-        archive_path = self._sync_archive(saved) if saved else ""
+
+        def _persist_generated() -> Tuple[int, Optional[Dict[str, Any]], str]:
+            if self.task_manager.is_cancelled(task_id):
+                raise TaskCancelledError("已停止生成画像")
+            if automatic:
+                current = self.db.profiles.get(existing["id"])
+                if not current or current["version"] != existing["version"] or not visible_profile(self.cfg_mgr.config, current):
+                    raise ValueError("原档案已变化，跳过本次自动更新")
+            new_pid = self.db.profiles.upsert_generated(
+                group_id=group.group_id,
+                group_name=group.name,
+                sender_id=sender_id,
+                display_name=obj_stats["display_name"] or prepared["display_name"],
+                aliases=obj_stats["aliases"],
+                one_liner=parsed["one_liner"],
+                tags=parsed["tags"],
+                card=parsed["card"],
+                biography_md=parsed["biography_md"],
+                evidences=parsed["evidences"],
+                change_log=parsed["change_log"],
+                behavior_stats={
+                    "total_msgs": obj_stats["total_msgs"],
+                    "effective_msgs": obj_stats["effective_msgs"],
+                    "noise_msgs": obj_stats["noise_msgs"],
+                    "total_chars": obj_stats["total_chars"],
+                    "avg_chars": obj_stats["avg_chars"],
+                    "active_days": obj_stats["active_days"],
+                    "first_msg_ts": obj_stats["first_msg_ts"],
+                    "last_msg_ts": obj_stats["last_msg_ts"],
+                    "hourly_distribution": obj_stats["hourly_distribution"],
+                    "peak_period": obj_stats["peak_period"],
+                    "top_interactions": obj_stats["top_interactions"],
+                },
+                last_analyzed_msg_ts=prepared["end_ts"],
+                last_analyzed_msg_id=prepared["end_id"],
+                analyzed_msg_count=total_analyzed_msgs,
+                analyzed_char_count=total_analyzed_chars,
+                first_msg_ts=obj_stats["first_msg_ts"] or prepared["start_ts"],
+                last_msg_ts=obj_stats["last_msg_ts"] or prepared["end_ts"],
+                model=result.model or llm_cfg.model,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                total_tokens=result.total_tokens,
+            )
+            saved_row = self.db.profiles.get(new_pid)
+            apath = self._sync_archive(saved_row) if saved_row else ""
+            return new_pid, saved_row, apath
+
+        if persist_lock is not None:
+            async with persist_lock:
+                pid, saved, archive_path = _persist_generated()
+        else:
+            pid, saved, archive_path = _persist_generated()
+
         return {
+            "outcome": "completed",
             "profile_id": pid,
             "sender_id": sender_id,
             "display_name": saved["display_name"] if saved else member_name,
@@ -1523,74 +1736,194 @@ class ProfileService:
         mode = task.get("mode", "incremental")
         force = bool(task.get("force", False))
         model_override = str(task.get("model_override") or "")
+        fast_screen = bool(task.get("fast_screen", True)) and mode == "incremental"
         total_members = len(targets)
+        requested_conc = clamp_profile_concurrency(task.get("requested_concurrency", task.get("concurrency")))
+        effective_concurrency = min(requested_conc, max(1, total_members))
+        map_concurrency = compute_map_concurrency(requested_conc, total_members)
 
         lock = self.task_manager.group_lock("member_profile", group_id)
         async with lock:
             completed: List[Dict[str, Any]] = []
+            skipped_no_change: List[Dict[str, Any]] = []
             failed: List[Dict[str, Any]] = []
+            active_members: Dict[str, Dict[str, Any]] = {}
+            state_lock = asyncio.Lock()
+            persist_lock = asyncio.Lock()
+            sem = asyncio.Semaphore(effective_concurrency)
+
+            def _build_progress_msg(latest_msg: str = "") -> str:
+                active_names = [v["display_name"] for v in active_members.values()]
+                if total_members <= 1:
+                    name0 = active_names[0] if active_names else (targets[0]["display_name"] if targets else "")
+                    return f"[{name0}] {latest_msg}" if latest_msg else f"正在处理：{name0}"
+                counts_prefix = f"已完成 {len(completed)} / 跳过 {len(skipped_no_change)} / 失败 {len(failed)}"
+                if not active_names:
+                    return counts_prefix
+                names_preview = "、".join(active_names[:4]) + (" 等" if len(active_names) > 4 else "")
+                if effective_concurrency > 1 or len(active_names) > 1:
+                    return f"{counts_prefix} · 正在并行处理 {len(active_names)} 人：{names_preview}"
+                return f"{counts_prefix} · 正在处理：{names_preview}" + (f"（{latest_msg}）" if latest_msg else "")
+
+            def _publish_progress(stage: str = "running", latest_msg: str = "") -> None:
+                done_cnt = len(completed) + len(skipped_no_change) + len(failed)
+                active_snapshot = [
+                    {
+                        "sender_id": v["sender_id"],
+                        "display_name": v["display_name"],
+                        "stage": v["stage"],
+                    }
+                    for v in active_members.values()
+                ]
+                self.task_manager.update_task(
+                    task_id,
+                    stage=stage,
+                    current=done_cnt,
+                    total=total_members,
+                    concurrency=effective_concurrency,
+                    map_concurrency=map_concurrency,
+                    active_members=active_snapshot,
+                    current_member_index=done_cnt,
+                    current_member_name=active_snapshot[0]["display_name"] if active_snapshot else "",
+                    completed_members=list(completed),
+                    skipped_no_change=list(skipped_no_change),
+                    failed_members=list(failed),
+                    message=_build_progress_msg(latest_msg),
+                )
+
             try:
                 group = self._require_group(group_id)
-                for idx, target in enumerate(targets, start=1):
-                    if self.task_manager.is_cancelled(task_id):
-                        raise TaskCancelledError(
-                            f"已停止生成（已完成 {len(completed)}/{total_members} 位群友画像并保留结果）"
-                        )
+
+                async def _run_member(idx: int, target: Dict[str, Any]) -> None:
                     sid = target["sender_id"]
                     dname = target["display_name"]
-                    try:
-                        done_item = await self._generate_single_member(
-                            group=group,
-                            sender_id=sid,
-                            mode=mode,
-                            force=force,
-                            model_override=model_override,
-                            task_id=task_id,
-                            member_idx=idx,
-                            total_members=total_members,
-                            member_name=dname,
-                        )
-                        completed.append(done_item)
-                        self.task_manager.update_task(
-                            task_id,
-                            current=len(completed) + len(failed),
-                            total=total_members,
-                            current_member_index=idx,
-                            current_member_name=dname,
-                            completed_members=list(completed),
-                            failed_members=list(failed),
-                            message=f"已完成 {len(completed)}/{total_members}：{done_item['display_name']} (v{done_item['version']})",
-                        )
-                    except TaskCancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.warning("群友画像生成失败 group=%s sender=%s: %s", group_id, sid, exc)
-                        failed.append({"sender_id": sid, "display_name": dname, "error": str(exc)})
-                        self.task_manager.update_task(
-                            task_id,
-                            current=len(completed) + len(failed),
-                            total=total_members,
-                            completed_members=list(completed),
-                            failed_members=list(failed),
-                            message=f"{dname} 生成失败：{exc}",
-                        )
-                        if total_members == 1:
-                            raise
+                    if self.task_manager.is_cancelled(task_id):
+                        raise TaskCancelledError("已手动停止群友画像任务")
+                    async with sem:
+                        if self.task_manager.is_cancelled(task_id):
+                            raise TaskCancelledError("已手动停止群友画像任务")
+                        async with state_lock:
+                            active_members[sid] = {"sender_id": sid, "display_name": dname, "stage": "reading"}
+                            _publish_progress("reading")
 
-                if not completed and failed:
+                        def _on_stage(stage: str, msg: str) -> None:
+                            if sid in active_members:
+                                active_members[sid]["stage"] = stage
+                            _publish_progress(stage, msg)
+
+                        try:
+                            done_item = await self._generate_single_member(
+                                group=group,
+                                sender_id=sid,
+                                mode=mode,
+                                force=force,
+                                model_override=model_override,
+                                task_id=task_id,
+                                member_idx=idx,
+                                total_members=total_members,
+                                member_name=dname,
+                                fast_screen=fast_screen,
+                                map_concurrency=map_concurrency,
+                                on_stage=_on_stage,
+                                persist_lock=persist_lock,
+                            )
+                            async with state_lock:
+                                active_members.pop(sid, None)
+                                if done_item.get("outcome") == "skipped_no_change":
+                                    skipped_no_change.append(done_item)
+                                else:
+                                    completed.append(done_item)
+                                _publish_progress("running")
+                        except (TaskCancelledError, asyncio.CancelledError):
+                            async with state_lock:
+                                active_members.pop(sid, None)
+                                _publish_progress("cancelling")
+                            raise TaskCancelledError("已手动停止群友画像任务")
+                        except Exception as exc:
+                            logger.warning("群友画像生成失败 group=%s sender=%s: %s", group_id, sid, exc)
+                            async with state_lock:
+                                active_members.pop(sid, None)
+                                failed.append({"sender_id": sid, "display_name": dname, "error": str(exc)})
+                                _publish_progress("running", f"{dname} 生成失败：{exc}")
+                            if total_members == 1:
+                                raise
+
+                worker_tasks = [
+                    asyncio.create_task(_run_member(idx, target))
+                    for idx, target in enumerate(targets, start=1)
+                ]
+                pending = set(worker_tasks)
+                single_error: Optional[BaseException] = None
+                cancelled_triggered = False
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending,
+                        timeout=0.15,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for t in done:
+                        if t.cancelled():
+                            cancelled_triggered = True
+                            continue
+                        exc = t.exception()
+                        if isinstance(exc, TaskCancelledError):
+                            cancelled_triggered = True
+                        elif exc is not None and single_error is None:
+                            single_error = exc
+                    if cancelled_triggered or self.task_manager.is_cancelled(task_id):
+                        cancelled_triggered = True
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        break
+                    if single_error is not None:
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        raise single_error
+
+                if cancelled_triggered or self.task_manager.is_cancelled(task_id):
+                    kept_parts = [f"已完成 {len(completed)} 位"]
+                    if skipped_no_change:
+                        kept_parts.append(f"跳过 {len(skipped_no_change)} 位")
+                    raise TaskCancelledError(
+                        f"已停止生成（{'、'.join(kept_parts)}/{total_members} 位群友画像并保留结果）"
+                    )
+
+                if not completed and not skipped_no_change and failed:
                     self.task_manager.update_task(
                         task_id,
                         status="failed",
                         stage="failed",
+                        active_members=[],
+                        completed_members=list(completed),
+                        skipped_no_change=list(skipped_no_change),
+                        failed_members=list(failed),
                         message="群友画像生成失败",
                         error=failed[0]["error"],
-                        result={"completed": completed, "failed": failed},
+                        result={
+                            "completed": completed,
+                            "skipped_no_change": skipped_no_change,
+                            "failed": failed,
+                        },
                     )
                     return
 
-                summary_msg = (
-                    f"已完成 {len(completed)} 位群友画像并归档"
-                    + (f"（另有 {len(failed)} 位失败）" if failed else "")
+                if completed and skipped_no_change:
+                    summary_msg = f"已完成 {len(completed)} 位群友画像并归档，快筛跳过 {len(skipped_no_change)} 位（无新线索）"
+                elif skipped_no_change and not completed:
+                    summary_msg = f"快筛跳过 {len(skipped_no_change)} 位群友（无实质新线索，已推进水位线与行为统计）"
+                else:
+                    summary_msg = f"已完成 {len(completed)} 位群友画像并归档"
+                if failed:
+                    summary_msg += f"（另有 {len(failed)} 位失败）"
+
+                last_profile_id = (
+                    completed[-1]["profile_id"]
+                    if completed
+                    else (skipped_no_change[-1]["profile_id"] if skipped_no_change else None)
                 )
                 self.task_manager.update_task(
                     task_id,
@@ -1598,12 +1931,15 @@ class ProfileService:
                     stage="done",
                     current=total_members,
                     total=total_members,
+                    active_members=[],
                     completed_members=list(completed),
+                    skipped_no_change=list(skipped_no_change),
                     failed_members=list(failed),
                     message=summary_msg,
                     result={
-                        "profile_id": completed[-1]["profile_id"] if completed else None,
+                        "profile_id": last_profile_id,
                         "completed": completed,
+                        "skipped_no_change": skipped_no_change,
                         "failed": failed,
                     },
                 )
@@ -1613,21 +1949,33 @@ class ProfileService:
                     task_id,
                     status="cancelled",
                     stage="cancelled",
+                    active_members=[],
                     completed_members=list(completed),
+                    skipped_no_change=list(skipped_no_change),
                     failed_members=list(failed),
                     message=msg,
-                    result={"completed": completed, "failed": failed},
+                    result={
+                        "completed": completed,
+                        "skipped_no_change": skipped_no_change,
+                        "failed": failed,
+                    },
                 )
             except Exception as exc:
                 self.task_manager.update_task(
                     task_id,
                     status="failed",
                     stage="failed",
+                    active_members=[],
                     completed_members=list(completed),
+                    skipped_no_change=list(skipped_no_change),
                     failed_members=list(failed),
                     message="群友画像生成失败",
                     error=str(exc),
-                    result={"completed": completed, "failed": failed},
+                    result={
+                        "completed": completed,
+                        "skipped_no_change": skipped_no_change,
+                        "failed": failed,
+                    },
                 )
 
     # ---------- 详情 / 手动标注 / 删除 ----------

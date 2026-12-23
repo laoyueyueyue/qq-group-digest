@@ -143,6 +143,7 @@ class LLMClient:
         allowed_senders_count: int = 0,
         append_citation_instruction: bool = True,
         task_type_prefix: str = "summary",
+        map_concurrency: int = 1,
         on_progress: Optional[ProgressCallback] = None,
         should_cancel: Optional[Callable[[], bool]] = None,
     ) -> LLMResult:
@@ -164,6 +165,7 @@ class LLMClient:
             allowed_senders_count=allowed_senders_count,
             append_citation_instruction=append_citation_instruction,
             task_type_prefix=task_type_prefix,
+            map_concurrency=map_concurrency,
             on_progress=on_progress,
             should_cancel=should_cancel,
         )

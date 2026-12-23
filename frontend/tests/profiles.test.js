@@ -1109,3 +1109,147 @@ test("悬浮人设小卡片：真实 QQ 头像、3 秒速览瘦身、手动备�
   assert.doesNotMatch(factRule, /overflow:\s*hidden/);
   assert.match(factRule, /flex-shrink:\s*0/);
 });
+
+test("群友画像提速 · 并发进度汇总、有更新新增门槛筛选与预检弹窗模型/并发/预筛参数", async (t) => {
+  const get = await load(t);
+  const {
+    NEW_MSG_THRESHOLD_PRESETS,
+    selectMembersByNewThreshold,
+    formatProfileTaskSummary,
+  } = await get("core/profiles.js");
+
+  // 1) 「有更新」批量勾选新增门槛筛选
+  assert.deepEqual(NEW_MSG_THRESHOLD_PRESETS, [10, 30, 50, 100]);
+  const sampleMembers = [
+    { sender_id: "u1", display_name: "水友1", has_profile: true, new_effective_since_profile: 5 },
+    { sender_id: "u2", display_name: "活跃2", has_profile: true, new_effective_since_profile: 30 },
+    { sender_id: "u3", display_name: "话痨3", has_profile: true, new_effective_since_profile: 120 },
+    { sender_id: "u4", display_name: "未建档4", has_profile: false, new_effective_since_profile: 80 },
+  ];
+  assert.deepEqual(selectMembersByNewThreshold(sampleMembers, 10), ["u2", "u3"]);
+  assert.deepEqual(selectMembersByNewThreshold(sampleMembers, 30), ["u2", "u3"]);
+  assert.deepEqual(selectMembersByNewThreshold(sampleMembers, 50), ["u3"]);
+  assert.deepEqual(selectMembersByNewThreshold(sampleMembers, 100), ["u3"]);
+
+  // 2) 并发任务进度条文案与汇总计数格式化
+  const taskView = formatProfileTaskSummary({
+    current: 12,
+    total: 56,
+    concurrency: 3,
+    completed_members: [{ sender_id: "a" }, { sender_id: "b" }],
+    skipped_no_change: [{ sender_id: "c" }, { sender_id: "d" }, { sender_id: "e" }],
+    failed_members: [{ sender_id: "f" }],
+    active_members: [
+      { sender_id: "1", display_name: "张三" },
+      { sender_id: "2", display_name: "李四" },
+      { sender_id: "3", display_name: "王五" },
+    ],
+  });
+  assert.equal(taskView.headline, "👤 画像生成中 (12/56) · 3 并发");
+  assert.equal(taskView.detail, "已完成 2 / 跳过 3 / 失败 1 · 正在并行处理 3 人：张三、李四、王五");
+  assert.equal(taskView.percent, 21);
+
+  // 3) 预检弹窗切换快模型极速模式 / 并发数 / 快模型预筛（及全量模式自动关闭预筛）
+  const genBodies = [];
+  t.mock.method(globalThis, "fetch", async (url, options = {}) => {
+    if (url === "/api/profiles/preflight") {
+      return Response.json({
+        group_id: "80001",
+        group_name: "测试群",
+        mode: "incremental",
+        force: false,
+        selected_count: 3,
+        runnable_count: 3,
+        skipped_count: 0,
+        total_messages: 90,
+        total_effective_messages: 80,
+        total_chars: 4200,
+        estimated_chunks: 3,
+        model: "flagship-pro",
+        map_model: "fast-flash",
+        items: [],
+      });
+    }
+    if (url === "/api/profiles/generate") {
+      genBodies.push(JSON.parse(options.body));
+      return Response.json({ ok: true, task_id: "prof_fast", already_running: false, task: { task_id: "prof_fast", status: "running" } });
+    }
+    return Response.json({});
+  });
+
+  const scriptServer = await createServer({
+    root,
+    configFile: false,
+    resolve: { alias: { "@": fileURLToPath(new URL("../src", import.meta.url)) } },
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    plugins: [
+      {
+        name: "sfc-script-only-prof-speed",
+        transform(source, id) {
+          if (id.endsWith(".vue")) {
+            return compileScript(parse(source).descriptor, { id }).content;
+          }
+        },
+      },
+    ],
+  });
+  const scope = effectScope();
+  t.after(async () => {
+    scope.stop();
+    await scriptServer.close();
+  });
+
+  const { default: PreflightComp } = await scriptServer.ssrLoadModule(
+    "/src/components/profiles/ProfilePreflightModal.vue"
+  );
+  const vm = scope.run(() =>
+    PreflightComp.setup(
+      { groupId: "80001", senderIds: ["u1", "u2", "u3"], topN: 0, initialMode: "incremental", initialForce: false, minEffectiveMsgs: 20, minChars: 300 },
+      { expose() {}, emit() {} }
+    )
+  );
+  await vm.runPreflight();
+  assert.equal(vm.concurrency.value, 3);
+  assert.equal(vm.fastScreen.value, true);
+  assert.equal(vm.resolvedModel.value, "");
+
+  // 切换到快模型极速模式 + 5 并发 + 开启预筛
+  vm.modelPreset.value = "fast";
+  vm.concurrency.value = 5;
+  await vm.confirmGenerate();
+  assert.equal(genBodies[0].model, "fast-flash");
+  assert.equal(genBodies[0].concurrency, 5);
+  assert.equal(genBodies[0].fast_screen, true);
+
+  // 切换全量重算 -> 自动关闭预筛
+  vm.mode.value = "full";
+  vm.modelPreset.value = "custom";
+  vm.customModel.value = "my-custom-model";
+  vm.concurrency.value = 2;
+  await vm.confirmGenerate();
+  assert.equal(genBodies[1].model, "my-custom-model");
+  assert.equal(genBodies[1].concurrency, 2);
+  assert.equal(genBodies[1].fast_screen, false);
+
+  // 4) 侧边栏在「有更新」批量模式下渲染新增条数门槛快捷勾选栏
+  const { default: SidebarSfc } = await get("components/profiles/ProfileMemberSidebar.vue");
+  const sidebarHtml = await renderToString(
+    createSSRApp(SidebarSfc, {
+      loading: false,
+      items: sampleMembers,
+      summary: { total_members: 4, qualified_members: 3, profiled_members: 3, has_new_members: 3 },
+      activeSenderId: "u2",
+      selectedIds: new Set(),
+      filterMode: "has_new",
+      sortBy: "new_msgs",
+      keyword: "",
+      batchMode: true,
+    })
+  );
+  assert.match(sidebarHtml, /勾选新增 ≥ 30 条 \(2\)/);
+  assert.match(sidebarHtml, /≥10/);
+  assert.match(sidebarHtml, /≥30/);
+  assert.match(sidebarHtml, /≥50/);
+  assert.match(sidebarHtml, /≥100/);
+});

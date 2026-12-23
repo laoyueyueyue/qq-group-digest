@@ -33,6 +33,7 @@ TASK_TYPE_META: Dict[str, Tuple[str, str, str]] = {
     "member_profile_cross_merge": ("member_profile", "群友画像", "群友画像 · 跨群融合"),
     "member_profile_repair": ("member_profile", "群友画像", "群友画像 · 格式修复"),
     "member_profile": ("member_profile", "群友画像", "群友画像"),
+    "member_profile_screen": ("member_profile", "群友画像", "群友画像 · 变更预筛"),
     "member_profile_direct": ("member_profile", "群友画像", "群友画像 · 直出"),
     "member_profile_map": ("member_profile", "群友画像", "群友画像 · 分段取材"),
     "member_profile_reduce": ("member_profile", "群友画像", "群友画像 · 融合归档"),

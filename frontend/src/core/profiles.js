@@ -183,6 +183,75 @@ export function parseCustomTagsInput(text) {
   return [...new Set(parts)].slice(0, 24);
 }
 
+export const NEW_MSG_THRESHOLD_PRESETS = [10, 30, 50, 100];
+
+export function selectMembersByNewThreshold(items, minNewMsgs = 30) {
+  const threshold = Math.max(1, Number(minNewMsgs) || 1);
+  const list = Array.isArray(items) ? items : [];
+  return list
+    .filter((m) => Boolean(m?.has_profile) && Number(m?.new_effective_since_profile || 0) >= threshold)
+    .map((m) => m.sender_id);
+}
+
+export function formatProfileTaskSummary(task) {
+  if (!task) {
+    return {
+      headline: "",
+      detail: "",
+      percent: 0,
+      completedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      activeMembers: [],
+      concurrency: 1,
+    };
+  }
+  const completedCount = Array.isArray(task.completed_members) ? task.completed_members.length : 0;
+  const skippedCount = Array.isArray(task.skipped_no_change) ? task.skipped_no_change.length : 0;
+  const failedCount = Array.isArray(task.failed_members) ? task.failed_members.length : 0;
+  const activeMembers = Array.isArray(task.active_members) ? task.active_members : [];
+  const total = Math.max(1, Number(task.total || task.total_members || 1));
+  const doneRaw = task.current !== undefined && task.current !== null
+    ? Number(task.current)
+    : completedCount + skippedCount + failedCount;
+  const done = Math.min(total, Math.max(0, Number.isFinite(doneRaw) ? doneRaw : 0));
+  const percent = Math.round((done / total) * 100);
+  const concurrency = Math.max(1, Number(task.concurrency || 1));
+
+  const headline =
+    total > 1 && concurrency > 1
+      ? `👤 画像生成中 (${done}/${total}) · ${concurrency} 并发`
+      : `👤 画像生成中 (${done}/${total})`;
+
+  let detail = String(task.message || "").trim();
+  if (total > 1 && (activeMembers.length > 0 || completedCount + skippedCount + failedCount > 0)) {
+    const countsPart = `已完成 ${completedCount} / 跳过 ${skippedCount} / 失败 ${failedCount}`;
+    if (activeMembers.length > 0) {
+      const names = activeMembers
+        .map((m) => String(m?.display_name || m?.sender_id || "").trim())
+        .filter(Boolean);
+      const preview = names.slice(0, 4).join("、") + (names.length > 4 ? " 等" : "");
+      detail =
+        activeMembers.length > 1 || concurrency > 1
+          ? `${countsPart} · 正在并行处理 ${activeMembers.length} 人：${preview}`
+          : `${countsPart} · 正在处理：${preview}`;
+    } else {
+      detail = countsPart;
+    }
+  }
+
+  return {
+    headline,
+    detail: detail || "任务进行中...",
+    percent,
+    completedCount,
+    skippedCount,
+    failedCount,
+    activeMembers,
+    concurrency,
+  };
+}
+
 /**
  * 前端本地即时筛选、门槛重算与排序（与后端 list_group_members_status 语义完全一致）。
  * 切换「全部 / 已建档 / 达标待建 / 有新发言」、搜索与排序均 0 网络请求、0 延迟。

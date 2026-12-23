@@ -605,3 +605,132 @@ def test_archive_yaml_escaping_and_unique_filename(tmp_path: Path):
     assert len({p1, p2, p3}) == 3  # 同秒内多次非全天归档绝不互相覆盖
     text = p1.read_text(encoding="utf-8")
     assert 'group_name: "AI \\"实战\\"\\\\群"' in text
+
+
+def test_pipeline_concurrent_map_cache_hit_and_cancellation(tmp_path: Path, monkeypatch):
+    """验证 pipeline.py Map 阶段可控并发、结果顺序保持、断点缓存命中与中途安全取消。"""
+    from app.services.task_manager import TaskCancelledError
+
+    db = Database(tmp_path / "map_conc.db")
+    cache_dir = tmp_path / "map_conc_cache"
+    llm = LLMClient(db, cache_dir=cache_dir)
+    cfg = LLMConfig(model="main-flagship", map_model="fast-map")
+    chunks = ["第一段聊天", "第二段聊天", "第三段聊天", "第四段聊天"]
+
+    # 1) 预热第 2 段缓存，其余 3 段以 map_concurrency=3 并发执行并校验 Reduce 严格保序
+    cache = llm._effective_cache()
+    key2 = cache.build_key(
+        model="fast-map",
+        map_prompt="分段提炼",
+        summary_style="auto",
+        whitelist_active=False,
+        custom_focus="",
+        chunk=chunks[1],
+    )
+    cache.set(key2, "缓存命中笔记2")
+
+    inflight = 0
+    peak_inflight = 0
+    reduce_inputs: list[str] = []
+    map_called_chunks: list[str] = []
+
+    async def fake_chat(cfg, messages, task_type="summary", group_id="", max_tokens_override=None):
+        nonlocal inflight, peak_inflight
+        user_text = messages[1]["content"]
+        if task_type.endswith("_map"):
+            inflight += 1
+            peak_inflight = max(peak_inflight, inflight)
+            try:
+                # 故意让第 1 段最慢、第 4 段最快，验证最终 partials 仍按 1..4 严格排序
+                delay = 0.08 if "第一段" in user_text else (0.04 if "第三段" in user_text else 0.01)
+                await asyncio.sleep(delay)
+                map_called_chunks.append(user_text)
+                tag = "笔记1" if "第一段" in user_text else ("笔记3" if "第三段" in user_text else "笔记4")
+                return LLMResult(content=tag, model=cfg.model, prompt_tokens=10, completion_tokens=5, total_tokens=15, duration_ms=10)
+            finally:
+                inflight -= 1
+        reduce_inputs.append(user_text)
+        return LLMResult(content="终稿总结", model=cfg.model, prompt_tokens=20, completion_tokens=10, total_tokens=30, duration_ms=15)
+
+    monkeypatch.setattr(llm, "chat_completion", fake_chat)
+
+    res = asyncio.run(
+        llm.summarize_chunks(
+            cfg=cfg,
+            group_id="g_conc",
+            group_name="并发Map群",
+            time_range_label="今天",
+            chunks=chunks,
+            summary_prompt="终稿",
+            map_prompt="分段提炼",
+            append_citation_instruction=False,
+            task_type_prefix="member_profile",
+            map_concurrency=3,
+        )
+    )
+    assert res.content == "终稿总结"
+    assert peak_inflight == 3
+    assert len(map_called_chunks) == 3  # 第 2 段命中缓存未调模型
+    assert len(reduce_inputs) == 1
+    r_in = reduce_inputs[0]
+    assert r_in.index("笔记1") < r_in.index("缓存命中笔记2") < r_in.index("笔记3") < r_in.index("笔记4")
+    # 缓存命中遥测已记录
+    with db.conn_mgr.read() as conn:
+        cache_hits = conn.execute("SELECT COUNT(*) FROM token_usage WHERE cache_hit = 1").fetchone()[0]
+    assert cache_hits == 1
+
+    # 2) 并发 Map 中途取消：已完成分段已写入缓存，未触发 Reduce，抛出 TaskCancelledError
+    cache_dir_2 = tmp_path / "map_cancel_cache"
+    llm2 = LLMClient(db, cache_dir=cache_dir_2)
+    cancelled = {"flag": False}
+    reduce_called = {"flag": False}
+    finished_first = asyncio.Event()
+
+    async def fake_chat_cancel(cfg, messages, task_type="summary", group_id="", max_tokens_override=None):
+        user_text = messages[1]["content"]
+        if task_type.endswith("_reduce"):
+            reduce_called["flag"] = True
+            return LLMResult(content="不应到达", model=cfg.model, total_tokens=1)
+        if "片段A" in user_text:
+            await asyncio.sleep(0.01)
+            finished_first.set()
+            return LLMResult(content="已完成A", model=cfg.model, total_tokens=10)
+        await finished_first.wait()
+        await asyncio.sleep(0.02)
+        cancelled["flag"] = True
+        await asyncio.sleep(0.3)
+        return LLMResult(content="迟到内容", model=cfg.model, total_tokens=10)
+
+    monkeypatch.setattr(llm2, "chat_completion", fake_chat_cancel)
+    raised = False
+    try:
+        asyncio.run(
+            llm2.summarize_chunks(
+                cfg=cfg,
+                group_id="g_conc_cancel",
+                group_name="并发取消群",
+                time_range_label="今天",
+                chunks=["片段A", "片段B", "片段C", "片段D"],
+                summary_prompt="终稿",
+                map_prompt="分段提炼",
+                append_citation_instruction=False,
+                map_concurrency=2,
+                should_cancel=lambda: cancelled["flag"],
+            )
+        )
+    except TaskCancelledError:
+        raised = True
+    assert raised is True
+    assert reduce_called["flag"] is False
+    # 片段A 已成功写入断点缓存，下次重跑可命中
+    c2 = llm2._effective_cache()
+    key_a = c2.build_key(
+        model="fast-map",
+        map_prompt="分段提炼",
+        summary_style="auto",
+        whitelist_active=False,
+        custom_focus="",
+        chunk="片段A",
+    )
+    assert c2.get(key_a) == "已完成A"
+    db.close()

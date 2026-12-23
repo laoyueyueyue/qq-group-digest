@@ -12,7 +12,12 @@ from app.api.deps import get_container
 from app.archive import render_cross_profile_markdown
 from app.archive import is_archive_path, matches_profile_archive, render_profile_markdown, sanitize_name
 from app.container import AppContainer
-from app.services.profile_service import DEFAULT_MIN_CHARS, DEFAULT_MIN_EFFECTIVE_MSGS
+from app.services.profile_service import (
+    DEFAULT_MIN_CHARS,
+    DEFAULT_MIN_EFFECTIVE_MSGS,
+    DEFAULT_PROFILE_CONCURRENCY,
+    MAX_PROFILE_CONCURRENCY,
+)
 
 router = APIRouter(prefix="/api/profiles", tags=["profiles"])
 Container = Annotated[AppContainer, Depends(get_container)]
@@ -30,6 +35,12 @@ class ProfilePreflightRequest(BaseModel):
 
 class ProfileGenerateRequest(ProfilePreflightRequest):
     model: str = Field(default="", max_length=160)
+    concurrency: int = Field(
+        default=DEFAULT_PROFILE_CONCURRENCY,
+        ge=1,
+        le=MAX_PROFILE_CONCURRENCY,
+    )
+    fast_screen: bool = True
 
 
 class ProfileUpdateRequest(BaseModel):

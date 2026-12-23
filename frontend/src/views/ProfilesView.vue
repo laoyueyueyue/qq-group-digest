@@ -11,7 +11,13 @@ import ProfileMemberSidebar from "@/components/profiles/ProfileMemberSidebar.vue
 import ProfilePreflightModal from "@/components/profiles/ProfilePreflightModal.vue";
 import ProfileStructuredCard from "@/components/profiles/ProfileStructuredCard.vue";
 import { api, apiJson } from "@/core/api";
-import { computeMemberRosterView, getConfidenceMeta, parseCustomTagsInput } from "@/core/profiles";
+import {
+  computeMemberRosterView,
+  formatProfileTaskSummary,
+  getConfidenceMeta,
+  parseCustomTagsInput,
+  selectMembersByNewThreshold,
+} from "@/core/profiles";
 import { loadDashboard, showToast, store } from "@/core/store";
 import { formatTime } from "@/core/time";
 import { copyToClipboard } from "@/core/utils";
@@ -108,13 +114,8 @@ const activeMemberMeta = computed(
     null
 );
 
-const taskPercent = computed(() => {
-  const t = activeTask.value;
-  if (!t) return 0;
-  const tot = Math.max(1, Number(t.total || 1));
-  const cur = Math.min(tot, Math.max(0, Number(t.current || 0)));
-  return Math.round((cur / tot) * 100);
-});
+const taskSummary = computed(() => formatProfileTaskSummary(activeTask.value));
+const taskPercent = computed(() => taskSummary.value.percent);
 
 function syncNoteForm(prof) {
   noteDraft.value = prof?.user_note || "";
@@ -134,6 +135,10 @@ function selectAllQualified() {
     if (m.qualified) next.add(m.sender_id);
   }
   selectedIds.value = next;
+}
+
+function selectByNewThreshold(threshold = 30) {
+  selectedIds.value = new Set(selectMembersByNewThreshold(members.value, threshold));
 }
 
 function clearChecks() {
@@ -535,6 +540,10 @@ defineExpose({
   sortBy,
   keyword,
   batchMode,
+  selectedIds,
+  selectByNewThreshold,
+  activeTask,
+  taskSummary,
   minEffectiveMsgs,
   minChars,
   workspace,
@@ -645,11 +654,11 @@ defineExpose({
       </div>
     </div>
 
-    <!-- 运行中后台任务进度条（紧凑单行） -->
+    <!-- 运行中后台任务进度条（支持并发活跃成员与汇总进度展示） -->
     <div v-if="activeTask" class="syn-task-banner prof-task-compact" role="status" aria-live="polite">
       <div class="prof-task-inline">
-        <strong>👤 画像生成中 ({{ activeTask.current || 0 }}/{{ activeTask.total || 1 }})</strong>
-        <span class="small muted prof-task-msg">{{ activeTask.message }}</span>
+        <strong>{{ taskSummary.headline }}</strong>
+        <span class="small muted prof-task-msg" :title="taskSummary.detail">{{ taskSummary.detail }}</span>
         <div class="syn-task-bar prof-task-bar">
           <div class="syn-task-fill" :style="{ width: Math.max(8, taskPercent) + '%' }" />
         </div>
@@ -685,6 +694,7 @@ defineExpose({
         @select="openMember"
         @toggle-check="toggleCheck"
         @select-all-qualified="selectAllQualified"
+        @select-by-new-threshold="selectByNewThreshold"
         @clear-checks="clearChecks"
         @batch-generate="triggerBatchSelected"
       />

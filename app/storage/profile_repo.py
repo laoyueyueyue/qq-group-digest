@@ -196,6 +196,68 @@ class ProfileRepository:
             )
             return pid
 
+    def advance_watermark_and_stats(
+        self,
+        profile_id: int,
+        *,
+        display_name: str,
+        aliases: List[Dict[str, Any]],
+        behavior_stats: Dict[str, Any],
+        last_analyzed_msg_ts: int,
+        last_analyzed_msg_id: int,
+        analyzed_msg_count: int,
+        analyzed_char_count: int,
+        first_msg_ts: int,
+        last_msg_ts: int,
+    ) -> Optional[Dict[str, Any]]:
+        """快筛判定无实质新信息时：仅轻量推进水位线与 0 Token 行为统计，绝不改动画像内容、手动备注/标签或版本号。"""
+        pid = int(profile_id)
+        dname = str(display_name or "").strip()
+        aliases_s = json.dumps(list(aliases or []), ensure_ascii=False)
+        behavior_s = json.dumps(behavior_stats or {}, ensure_ascii=False)
+        with self.conn_mgr.write() as conn:
+            existing = conn.execute(
+                "SELECT id, display_name, first_msg_ts FROM member_profiles WHERE id = ?",
+                (pid,),
+            ).fetchone()
+            if existing is None:
+                return None
+            eff_name = dname or str(existing["display_name"] or "")
+            old_first = int(existing["first_msg_ts"] or 0)
+            eff_first = (
+                min(old_first, int(first_msg_ts))
+                if (old_first > 0 and int(first_msg_ts or 0) > 0)
+                else (int(first_msg_ts or 0) or old_first)
+            )
+            conn.execute(
+                """
+                UPDATE member_profiles
+                SET display_name = ?,
+                    aliases_json = ?,
+                    behavior_stats_json = ?,
+                    last_analyzed_msg_ts = ?,
+                    last_analyzed_msg_id = ?,
+                    analyzed_msg_count = ?,
+                    analyzed_char_count = ?,
+                    first_msg_ts = ?,
+                    last_msg_ts = ?
+                WHERE id = ?
+                """,
+                (
+                    eff_name,
+                    aliases_s,
+                    behavior_s,
+                    int(last_analyzed_msg_ts or 0),
+                    int(last_analyzed_msg_id or 0),
+                    max(0, int(analyzed_msg_count or 0)),
+                    max(0, int(analyzed_char_count or 0)),
+                    eff_first,
+                    int(last_msg_ts or 0),
+                    pid,
+                ),
+            )
+        return self.get(pid)
+
     def set_archive_path(self, profile_id: int, archive_path: str) -> None:
         with self.conn_mgr.write() as conn:
             conn.execute(

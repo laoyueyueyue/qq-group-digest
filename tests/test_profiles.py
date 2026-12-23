@@ -342,7 +342,12 @@ def test_incremental_snowball_preserves_manual_notes_and_tracks_changes(tmp_path
         assert pf_inc["items"][0]["effective_mode"] == "incremental"
         assert pf_inc["items"][0]["effective_msg_count"] == 2
 
-        s2 = c.profile_service.start_generate(group_id=gid, sender_ids=["u1"], mode="incremental")
+        s2 = c.profile_service.start_generate(
+            group_id=gid,
+            sender_ids=["u1"],
+            mode="incremental",
+            fast_screen=False,
+        )
         asyncio.run(c.profile_service.run_generate_task(s2["task_id"]))
 
         # 验证仅向模型喂了新增 2 条消息 + 旧画像上下文（未把旧备注交给模型）
@@ -401,7 +406,7 @@ def test_batch_generation_cancellation_preserves_completed_members(tmp_path: Pat
 
         monkeypatch.setattr(c.llm_client, "summarize_chunks", fake_summarize)
 
-        started = c.profile_service.start_generate(group_id=gid, sender_ids=["u1", "u2", "u3"])
+        started = c.profile_service.start_generate(group_id=gid, sender_ids=["u1", "u2", "u3"], concurrency=1)
         task_id_holder["id"] = started["task_id"]
         asyncio.run(c.profile_service.run_generate_task(started["task_id"]))
 
@@ -656,5 +661,377 @@ def test_roster_368_members_performance_cache_and_indexed_member_lookup(tmp_path
         assert any("idx_messages_sender" in line for line in plan)
         assert not any("SCAN messages" in line for line in plan)
         assert any("idx_messages_group_reply" in line for line in reply_plan)
+    finally:
+        c.db.close()
+
+
+def test_batch_concurrent_pool_progress_and_midrun_cancel(tmp_path: Path, monkeypatch):
+    """验证批量并发池（concurrency=3）正常完成、活跃成员进度准确、并发下中途取消保留已完成成员。"""
+    c = AppContainer.from_root(tmp_path)
+    try:
+        gid = "80010"
+        c.config_manager.save(AppConfig(whitelist_groups=[WhitelistGroup(group_id=gid, name="并发池测试群")]))
+        now = int(time.time())
+        members = [(f"u{i}", f"成员{i}") for i in range(1, 7)]
+        for uid, uname in members:
+            for j in range(21):
+                c.db.save_message(
+                    gid,
+                    f"{uid}_{j}",
+                    uid,
+                    uname,
+                    f"{uname}的第{j + 1}条技术讨论发言，用于达到批量并发生成门槛。",
+                    now - 2000 + j * 10,
+                )
+
+        # 1) concurrency=3 正常并发完成，验证峰值并发 == 3、活跃进度文本包含并行成员名、6人全落库
+        inflight = 0
+        peak_inflight = 0
+        seen_parallel_msg = False
+        tid_holder: dict[str, str] = {}
+
+        async def fake_summarize_concurrent(**kwargs):
+            nonlocal inflight, peak_inflight, seen_parallel_msg
+            inflight += 1
+            peak_inflight = max(peak_inflight, inflight)
+            try:
+                await asyncio.sleep(0.06)
+                t_snap = c.task_manager.get_task(tid_holder["id"])
+                if t_snap and len(t_snap.get("active_members") or []) >= 2:
+                    if "正在并行处理" in (t_snap.get("message") or ""):
+                        seen_parallel_msg = True
+                return LLMResult(
+                    content=_sample_llm_profile_output(),
+                    model="mock-fast",
+                    prompt_tokens=20,
+                    completion_tokens=30,
+                    total_tokens=50,
+                    duration_ms=20,
+                )
+            finally:
+                inflight -= 1
+
+        monkeypatch.setattr(c.llm_client, "summarize_chunks", fake_summarize_concurrent)
+        s_ok = c.profile_service.start_generate(
+            group_id=gid,
+            sender_ids=[uid for uid, _ in members],
+            concurrency=3,
+        )
+        tid_holder["id"] = s_ok["task_id"]
+        asyncio.run(c.profile_service.run_generate_task(s_ok["task_id"]))
+
+        t_ok = c.task_manager.get_task(s_ok["task_id"])
+        assert t_ok["status"] == "done"
+        assert peak_inflight == 3
+        assert seen_parallel_msg is True
+        assert len(t_ok["completed_members"]) == 6
+        assert len(t_ok["failed_members"]) == 0
+        assert t_ok["active_members"] == []
+        for uid, _ in members:
+            prof = c.db.profiles.get_by_member(gid, uid)
+            assert prof is not None
+            assert Path(prof["archive_path"]).is_file()
+
+        # 2) 并发下中途取消（全量重算 6 人）：前 2 人完成并落盘后取消，保留已完成 2 人，未完成成员保持 v1
+        release_rest = asyncio.Event()
+        completed_fast = 0
+        cancel_tid_holder: dict[str, str] = {}
+
+        async def fake_summarize_cancel(**kwargs):
+            nonlocal completed_fast
+            label = kwargs.get("time_range_label") or ""
+            if "成员1" in label or "成员2" in label:
+                await asyncio.sleep(0.01)
+                return LLMResult(
+                    content=_sample_llm_profile_output(one_liner="并发更新v2"),
+                    model="mock-fast",
+                    prompt_tokens=10,
+                    completion_tokens=10,
+                    total_tokens=20,
+                    duration_ms=10,
+                )
+            # 其余成员阻塞等待前 2 人持久化后再触发取消
+            for _ in range(100):
+                t_now = c.task_manager.get_task(cancel_tid_holder["id"])
+                if t_now and len(t_now.get("completed_members") or []) >= 2:
+                    completed_fast = len(t_now["completed_members"])
+                    c.task_manager.request_cancel(cancel_tid_holder["id"], "并发中途停止")
+                    break
+                await asyncio.sleep(0.01)
+            await release_rest.wait()
+            return LLMResult(content=_sample_llm_profile_output(), model="mock-fast", total_tokens=10)
+
+        monkeypatch.setattr(c.llm_client, "summarize_chunks", fake_summarize_cancel)
+        s_cancel = c.profile_service.start_generate(
+            group_id=gid,
+            sender_ids=[uid for uid, _ in members],
+            mode="full",
+            concurrency=3,
+        )
+        cancel_tid_holder["id"] = s_cancel["task_id"]
+        asyncio.run(c.profile_service.run_generate_task(s_cancel["task_id"]))
+
+        t_cancel = c.task_manager.get_task(s_cancel["task_id"])
+        assert completed_fast >= 2
+        assert t_cancel["status"] == "cancelled"
+        assert len(t_cancel["completed_members"]) == 2
+        assert t_cancel["active_members"] == []
+        assert c.db.profiles.get_by_member(gid, "u1")["version"] == 2
+        assert c.db.profiles.get_by_member(gid, "u2")["version"] == 2
+        assert c.db.profiles.get_by_member(gid, "u6")["version"] == 1
+    finally:
+        c.db.close()
+
+
+def test_incremental_fast_screen_skip_proceed_fallback_and_disable(tmp_path: Path, monkeypatch):
+    """验证增量更新快模型预筛：无新信息跳过主模型+推进水位线+刷新客观统计+保原画像与备注；有新信息/异常/关闭时正常融合。"""
+    from app.services.monitor_service import get_task_meta
+
+    c = AppContainer.from_root(tmp_path)
+    try:
+        gid = "80011"
+        cfg = AppConfig(whitelist_groups=[WhitelistGroup(group_id=gid, name="预筛测试群")])
+        cfg.llm.model = "flagship-pro"
+        cfg.llm.map_model = "fast-scout-flash"
+        c.config_manager.save(cfg)
+        now = _seed_group_messages(c, gid)
+
+        screen_calls: list[dict] = []
+        main_calls: list[dict] = []
+        screen_behavior = {"mode": "no_change"}
+
+        async def fake_chat_completion(cfg, messages, task_type="summary", group_id="", max_tokens_override=None):
+            if task_type == "member_profile_screen":
+                screen_calls.append({"model": cfg.model, "task_type": task_type, "group_id": group_id})
+                c.db.record_token_usage(
+                    task_type=task_type,
+                    group_id=group_id,
+                    model=cfg.model,
+                    prompt_tokens=60,
+                    completion_tokens=15,
+                    total_tokens=75,
+                    duration_ms=30,
+                )
+                if screen_behavior["mode"] == "no_change":
+                    return LLMResult(
+                        content='{"has_new_info": false, "reason": "仅日常水群寒暄，无新增个人事实"}',
+                        model=cfg.model,
+                        prompt_tokens=60,
+                        completion_tokens=15,
+                        total_tokens=75,
+                        duration_ms=30,
+                    )
+                if screen_behavior["mode"] == "has_change":
+                    return LLMResult(
+                        content='{"has_new_info": true, "reason": "自述已转岗去深圳负责量化系统"}',
+                        model=cfg.model,
+                        prompt_tokens=60,
+                        completion_tokens=15,
+                        total_tokens=75,
+                        duration_ms=30,
+                    )
+                if screen_behavior["mode"] == "error":
+                    raise RuntimeError("fast scout timeout")
+                return LLMResult(
+                    content="无法解析的纯文本输出",
+                    model=cfg.model,
+                    prompt_tokens=30,
+                    completion_tokens=10,
+                    total_tokens=40,
+                    duration_ms=20,
+                )
+            main_calls.append({"model": cfg.model, "task_type": task_type})
+            return LLMResult(
+                content=_sample_llm_profile_output(
+                    one_liner=f"更新后画像#{len(main_calls)}",
+                    city="深圳" if len(main_calls) >= 2 else "杭州",
+                ),
+                model=cfg.model,
+                prompt_tokens=200,
+                completion_tokens=300,
+                total_tokens=500,
+                duration_ms=100,
+            )
+
+        monkeypatch.setattr(c.llm_client, "chat_completion", fake_chat_completion)
+
+        # 初次建档 v1（首次建档不走预筛）
+        s_init = c.profile_service.start_generate(group_id=gid, sender_ids=["u1"], fast_screen=True)
+        asyncio.run(c.profile_service.run_generate_task(s_init["task_id"]))
+        assert len(screen_calls) == 0
+        assert len(main_calls) == 1
+        p1 = c.db.profiles.get_by_member(gid, "u1")
+        assert p1["version"] == 1
+        c.profile_service.update_user_annotations(
+            p1["id"],
+            user_note="私密手写备注绝不可丢失",
+            user_tags=["老熟人"],
+            pinned=True,
+        )
+        p1 = c.db.profiles.get(p1["id"])
+
+        # 场景 1：新增 2 条纯水话，快模型判定无新信息 -> 跳过主模型，推进水位线+刷新客观统计，保留原画像/备注/版本号
+        c.db.save_message(gid, "u1_water_1", "u1", "老王架构", "今天下午阳光不错，出去喝杯美式醒醒神", now + 100)
+        c.db.save_message(gid, "u1_water_2", "u1", "老王架构", "刚吃完晚饭回来刷会儿群看看大家聊啥", now + 120)
+        screen_behavior["mode"] = "no_change"
+
+        s_skip = c.profile_service.start_generate(group_id=gid, sender_ids=["u1"], mode="incremental", fast_screen=True)
+        asyncio.run(c.profile_service.run_generate_task(s_skip["task_id"]))
+        t_skip = c.task_manager.get_task(s_skip["task_id"])
+        assert t_skip["status"] == "done"
+        assert len(screen_calls) == 1
+        assert screen_calls[-1]["model"] == "fast-scout-flash"
+        assert screen_calls[-1]["task_type"] == "member_profile_screen"
+        assert get_task_meta("member_profile_screen") == ("member_profile", "群友画像", "群友画像 · 变更预筛")
+        assert len(main_calls) == 1  # 主旗舰模型完全未被调用！
+        assert len(t_skip["completed_members"]) == 0
+        assert len(t_skip["skipped_no_change"]) == 1
+        assert t_skip["skipped_no_change"][0]["sender_id"] == "u1"
+        assert "日常水群" in t_skip["skipped_no_change"][0]["reason"]
+
+        p_after_skip = c.db.profiles.get(p1["id"])
+        assert p_after_skip["version"] == 1  # 不空刷版本号
+        assert p_after_skip["last_analyzed_msg_ts"] == now + 120  # 水位线已推进
+        assert p_after_skip["analyzed_msg_count"] == 24  # 22 + 2
+        assert p_after_skip["analyzed_char_count"] > p1["analyzed_char_count"]
+        assert p_after_skip["behavior_stats"]["effective_msgs"] == 24  # 0 Token 行为统计已刷新
+        # 旧画像内容与用户备注/标签 100% 保持原样
+        assert p_after_skip["one_liner"] == p1["one_liner"]
+        assert p_after_skip["card"] == p1["card"]
+        assert p_after_skip["biography_md"] == p1["biography_md"]
+        assert p_after_skip["evidences"] == p1["evidences"]
+        assert p_after_skip["user_note"] == "私密手写备注绝不可丢失"
+        assert p_after_skip["user_tags"] == ["老熟人"]
+        assert p_after_skip["pinned"] is True
+        assert check_archives(tmp_path) == {}
+        # 推进水位线后，再次增量预检应显示无新增消息
+        pf_after = c.profile_service.preflight(group_id=gid, sender_ids=["u1"], mode="incremental")
+        assert pf_after["runnable_count"] == 0
+        assert pf_after["items"][0]["status"] == "no_new_messages"
+
+        # 场景 2：新增实质线索，快模型判定 has_new_info=true -> 正常进入主模型融合
+        c.db.save_message(gid, "u1_real_1", "u1", "老王架构", "我刚接了深圳一家量化私募的架构 offer，下个月搬过去。", now + 200)
+        screen_behavior["mode"] = "has_change"
+        s_go = c.profile_service.start_generate(group_id=gid, sender_ids=["u1"], mode="incremental", fast_screen=True)
+        asyncio.run(c.profile_service.run_generate_task(s_go["task_id"]))
+        t_go = c.task_manager.get_task(s_go["task_id"])
+        assert t_go["status"] == "done"
+        assert len(screen_calls) == 2
+        assert len(main_calls) == 2
+        assert main_calls[-1]["model"] == "flagship-pro"
+        assert len(t_go["completed_members"]) == 1
+        assert len(t_go["skipped_no_change"]) == 0
+        p2 = c.db.profiles.get(p1["id"])
+        assert p2["version"] == 2
+        assert p2["card"]["basic_info"]["city"]["value"] == "深圳"
+        assert p2["user_note"] == "私密手写备注绝不可丢失"
+
+        # 场景 3：快模型调用异常 -> 优雅回退到主模型融合不丢数据
+        c.db.save_message(gid, "u1_err_1", "u1", "老王架构", "在深圳安顿下来了，周末去爬梧桐山。", now + 300)
+        screen_behavior["mode"] = "error"
+        s_err = c.profile_service.start_generate(group_id=gid, sender_ids=["u1"], mode="incremental", fast_screen=True)
+        asyncio.run(c.profile_service.run_generate_task(s_err["task_id"]))
+        assert c.task_manager.get_task(s_err["task_id"])["status"] == "done"
+        assert len(main_calls) == 3
+        assert c.db.profiles.get(p1["id"])["version"] == 3
+
+        # 场景 4：快模型输出无法解析 -> 同样安全回退主模型融合
+        c.db.save_message(gid, "u1_bad_1", "u1", "老王架构", "最近开始研究低延迟 C++ 撮合引擎。", now + 400)
+        screen_behavior["mode"] = "malformed"
+        s_bad = c.profile_service.start_generate(group_id=gid, sender_ids=["u1"], mode="incremental", fast_screen=True)
+        asyncio.run(c.profile_service.run_generate_task(s_bad["task_id"]))
+        assert c.task_manager.get_task(s_bad["task_id"])["status"] == "done"
+        assert len(main_calls) == 4
+        assert c.db.profiles.get(p1["id"])["version"] == 4
+
+        # 场景 5：关闭预筛 (fast_screen=False) 或全量重算 (mode="full") -> 不调用快筛，直接主模型融合
+        c.db.save_message(gid, "u1_off_1", "u1", "老王架构", "随便说一句测试关闭预筛的发言内容。", now + 500)
+        prev_screen_cnt = len(screen_calls)
+        s_off = c.profile_service.start_generate(group_id=gid, sender_ids=["u1"], mode="incremental", fast_screen=False)
+        asyncio.run(c.profile_service.run_generate_task(s_off["task_id"]))
+        assert len(screen_calls) == prev_screen_cnt
+        assert len(main_calls) == 5
+
+        s_full = c.profile_service.start_generate(group_id=gid, sender_ids=["u1"], mode="full", fast_screen=True)
+        asyncio.run(c.profile_service.run_generate_task(s_full["task_id"]))
+        assert len(screen_calls) == prev_screen_cnt
+        assert len(main_calls) == 6
+    finally:
+        c.db.close()
+
+
+def test_batch_model_override_and_concurrency_boundary_validation(tmp_path: Path, monkeypatch):
+    """验证批量模型覆盖、并发参数 API 边界校验（1~6）与服务层钳制及 Map 并发预算。"""
+    from app.services.profile_service import clamp_profile_concurrency, compute_map_concurrency
+
+    assert clamp_profile_concurrency(None) == 3
+    assert clamp_profile_concurrency(0) == 1
+    assert clamp_profile_concurrency(-10) == 1
+    assert clamp_profile_concurrency(99) == 6
+    assert compute_map_concurrency(1, 1) == 3
+    assert compute_map_concurrency(2, 5) == 3
+    assert compute_map_concurrency(3, 5) == 2
+    assert compute_map_concurrency(4, 5) == 1
+    assert compute_map_concurrency(6, 5) == 1
+
+    c = AppContainer.from_root(tmp_path)
+    try:
+        gid = "80012"
+        cfg = AppConfig(whitelist_groups=[WhitelistGroup(group_id=gid, name="边界校验群")])
+        cfg.llm.model = "flagship-model"
+        cfg.llm.map_model = "fast-batch-model"
+        c.config_manager.save(cfg)
+        _seed_group_messages(c, gid)
+
+        used_models: list[str] = []
+
+        async def fake_chat(cfg, messages, task_type="summary", group_id="", max_tokens_override=None):
+            used_models.append(cfg.model)
+            return LLMResult(content=_sample_llm_profile_output(), model=cfg.model, total_tokens=40)
+
+        monkeypatch.setattr(c.llm_client, "chat_completion", fake_chat)
+
+        with TestClient(create_app(container=c)) as client:
+            # 并发越界被 Pydantic 拒绝 (422)
+            assert client.post(
+                "/api/profiles/generate",
+                json={"group_id": gid, "sender_ids": ["u1"], "concurrency": 0},
+            ).status_code == 422
+            assert client.post(
+                "/api/profiles/generate",
+                json={"group_id": gid, "sender_ids": ["u1"], "concurrency": 7},
+            ).status_code == 422
+
+            # 合法快模型覆盖 + 并发 6 + 关闭预筛
+            r_ok = client.post(
+                "/api/profiles/generate",
+                json={
+                    "group_id": gid,
+                    "sender_ids": ["u1"],
+                    "model": "fast-batch-model",
+                    "concurrency": 6,
+                    "fast_screen": False,
+                },
+            )
+            assert r_ok.status_code == 200
+            tid = r_ok.json()["task_id"]
+            t_state = client.get(f"/api/tasks/{tid}").json()
+            assert t_state["status"] == "done"
+            assert t_state["model_override"] == "fast-batch-model"
+            assert t_state["requested_concurrency"] == 6
+            assert t_state["fast_screen"] is False
+            assert used_models == ["fast-batch-model"]
+            assert c.db.profiles.get_by_member(gid, "u1")["model"] == "fast-batch-model"
+
+        # 服务层直接调用越界 concurrency 也安全钳制在 1..6
+        s_clamped = c.profile_service.start_generate(
+            group_id=gid,
+            sender_ids=["u1"],
+            mode="full",
+            concurrency=99,
+        )
+        assert s_clamped["task"]["requested_concurrency"] == 6
+        assert s_clamped["task"]["concurrency"] == 1  # 单人任务有效并发 1
+        assert s_clamped["task"]["map_concurrency"] == 3  # 单人自动获得 3 路 Map 并发
     finally:
         c.db.close()
