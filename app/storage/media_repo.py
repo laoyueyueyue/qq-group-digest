@@ -1,0 +1,515 @@
+from __future__ import annotations
+
+import logging
+import sqlite3
+import time
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from app.storage.connection import SQLiteConnectionManager
+
+logger = logging.getLogger("qq_digest.storage.media")
+
+
+def is_safe_rel_path(rel_path: str) -> bool:
+    """校验数据库存储的媒体相对路径是否安全（仅允许 POSIX 相对路径，禁止路径穿越与特殊字符）。"""
+    raw = str(rel_path or "").strip()
+    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
+        return False
+    p = PurePosixPath(raw)
+    if p.is_absolute():
+        return False
+    parts = p.parts
+    if not parts:
+        return False
+    for part in parts:
+        if part in ("", ".", "..") or ":" in part:
+            return False
+    return True
+
+
+def resolve_media_path(media_dir: Path, rel_path: str) -> Optional[Path]:
+    """将安全相对路径解析到 media_dir 内部，严防符号链接逃逸与路径穿越。"""
+    if not is_safe_rel_path(rel_path):
+        return None
+    root = Path(media_dir).resolve()
+    posix_rel = PurePosixPath(rel_path)
+    raw_target = root / posix_rel
+    # 沿途各级目录及目标本身均禁止符号链接
+    cur = root
+    for part in posix_rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    try:
+        resolved = raw_target.resolve()
+    except OSError:
+        return None
+    if resolved == root or not resolved.is_relative_to(root):
+        return None
+    return resolved
+
+
+def serialize_media_dto(row: Dict[str, Any]) -> Dict[str, Any]:
+    """面向前端的安全媒体 DTO（绝不泄露本地磁盘路径或已过期的 QQ 外链）。"""
+    mid = int(row["id"])
+    return {
+        "id": mid,
+        "group_id": str(row.get("group_id") or ""),
+        "message_id": str(row.get("message_id") or ""),
+        "media_index": int(row.get("media_index") or 0),
+        "media_type": str(row.get("media_type") or "image"),
+        "mime_type": str(row.get("mime_type") or ""),
+        "file_size": int(row.get("file_size") or 0),
+        "width": int(row.get("width") or 0),
+        "height": int(row.get("height") or 0),
+        "duration_sec": float(row.get("duration_sec") or 0),
+        "original_name": str(row.get("original_name") or ""),
+        "keep_forever": bool(row.get("keep_forever")),
+        "url": f"/api/media/files/{mid}",
+        "created_at": int(row.get("created_at") or 0),
+    }
+
+
+def _prune_empty_parents(file_path: Path, stop_dir: Path) -> None:
+    """删除孤立物理文件后清理空的 sha256 分级子目录。"""
+    stop_resolved = stop_dir.resolve()
+    parent = file_path.parent
+    while True:
+        try:
+            if parent.resolve() == stop_resolved or not parent.resolve().is_relative_to(stop_resolved):
+                break
+            parent.rmdir()
+            parent = parent.parent
+        except OSError:
+            break
+
+
+class MediaRepository:
+    """统一本地多媒体记录仓库（支持去重查询、消息/收藏批量挂载、收藏永久免疫与引用计数清理）。"""
+
+    def __init__(self, conn_mgr: SQLiteConnectionManager):
+        self.conn_mgr = conn_mgr
+
+    def upsert_pending(
+        self,
+        group_id: str,
+        message_id: str,
+        media_index: int = 0,
+        *,
+        media_type: str = "image",
+        original_name: str = "",
+        source_url: str = "",
+    ) -> Tuple[int, str]:
+        """写入或复用 (group_id, message_id, media_index) 占位记录，返回 (id, status)。"""
+        now = int(time.time())
+        gid = str(group_id)
+        mid = str(message_id)
+        idx = int(media_index)
+        with self.conn_mgr.write() as conn:
+            existing = conn.execute(
+                "SELECT id, status FROM message_media WHERE group_id = ? AND message_id = ? AND media_index = ?",
+                (gid, mid, idx),
+            ).fetchone()
+            if existing:
+                row_id = int(existing["id"])
+                status = str(existing["status"])
+                if status == "failed" and source_url:
+                    conn.execute(
+                        "UPDATE message_media SET status = 'pending', source_url = ?, original_name = COALESCE(NULLIF(?, ''), original_name) WHERE id = ?",
+                        (source_url, original_name, row_id),
+                    )
+                    return row_id, "pending"
+                return row_id, status
+
+            cur = conn.execute(
+                """
+                INSERT INTO message_media (
+                    group_id, message_id, media_index, media_type,
+                    original_name, source_url, status, keep_forever, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?)
+                """,
+                (gid, mid, idx, str(media_type), str(original_name or ""), str(source_url or ""), now),
+            )
+            return int(cur.lastrowid), "pending"
+
+    def create_ready(
+        self,
+        *,
+        group_id: str,
+        message_id: str,
+        media_index: int = 0,
+        media_type: str = "image",
+        sha256: str,
+        rel_path: str,
+        mime_type: str,
+        file_size: int,
+        width: int = 0,
+        height: int = 0,
+        duration_sec: float = 0.0,
+        original_name: str = "",
+        source_url: str = "",
+        keep_forever: bool = False,
+        created_at: Optional[int] = None,
+    ) -> int:
+        """直接插入或更新一条已就绪的媒体记录，返回记录 ID。"""
+        ts = int(created_at if created_at is not None else time.time())
+        with self.conn_mgr.write() as conn:
+            conn.execute(
+                """
+                INSERT INTO message_media (
+                    group_id, message_id, media_index, media_type,
+                    sha256, rel_path, mime_type, file_size, width, height,
+                    duration_sec, original_name, source_url, status, keep_forever, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
+                ON CONFLICT(group_id, message_id, media_index) DO UPDATE SET
+                    media_type = excluded.media_type,
+                    sha256 = excluded.sha256,
+                    rel_path = excluded.rel_path,
+                    mime_type = excluded.mime_type,
+                    file_size = excluded.file_size,
+                    width = excluded.width,
+                    height = excluded.height,
+                    duration_sec = excluded.duration_sec,
+                    original_name = CASE WHEN excluded.original_name != '' THEN excluded.original_name ELSE message_media.original_name END,
+                    source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE message_media.source_url END,
+                    status = 'ready',
+                    keep_forever = MAX(message_media.keep_forever, excluded.keep_forever)
+                """,
+                (
+                    str(group_id),
+                    str(message_id),
+                    int(media_index),
+                    str(media_type),
+                    str(sha256),
+                    str(rel_path),
+                    str(mime_type),
+                    int(file_size),
+                    int(width),
+                    int(height),
+                    float(duration_sec),
+                    str(original_name or ""),
+                    str(source_url or ""),
+                    1 if keep_forever else 0,
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT id FROM message_media WHERE group_id = ? AND message_id = ? AND media_index = ?",
+                (str(group_id), str(message_id), int(media_index)),
+            ).fetchone()
+            return int(row["id"])
+
+    def mark_ready(
+        self,
+        media_id: int,
+        *,
+        sha256: str,
+        rel_path: str,
+        mime_type: str,
+        file_size: int,
+        width: int = 0,
+        height: int = 0,
+        duration_sec: float = 0.0,
+    ) -> bool:
+        with self.conn_mgr.write() as conn:
+            cur = conn.execute(
+                """
+                UPDATE message_media
+                SET sha256 = ?, rel_path = ?, mime_type = ?, file_size = ?,
+                    width = ?, height = ?, duration_sec = ?, status = 'ready'
+                WHERE id = ?
+                """,
+                (
+                    str(sha256),
+                    str(rel_path),
+                    str(mime_type),
+                    int(file_size),
+                    int(width),
+                    int(height),
+                    float(duration_sec),
+                    int(media_id),
+                ),
+            )
+            return cur.rowcount > 0
+
+    def mark_failed(self, media_id: int) -> bool:
+        with self.conn_mgr.write() as conn:
+            cur = conn.execute(
+                "UPDATE message_media SET status = 'failed' WHERE id = ? AND status != 'ready'",
+                (int(media_id),),
+            )
+            return cur.rowcount > 0
+
+    def delete_record(self, media_id: int) -> bool:
+        with self.conn_mgr.write() as conn:
+            cur = conn.execute("DELETE FROM message_media WHERE id = ?", (int(media_id),))
+            return cur.rowcount > 0
+
+    def get_by_id(self, media_id: int) -> Optional[Dict[str, Any]]:
+        with self.conn_mgr.read() as conn:
+            row = conn.execute("SELECT * FROM message_media WHERE id = ?", (int(media_id),)).fetchone()
+            return dict(row) if row else None
+
+    def find_ready_by_sha256(self, sha256: str) -> Optional[Dict[str, Any]]:
+        digest = str(sha256 or "").strip()
+        if not digest:
+            return None
+        with self.conn_mgr.read() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM message_media
+                WHERE sha256 = ? AND status = 'ready' AND rel_path != ''
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                (digest,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_by_message(
+        self, group_id: str, message_id: str, *, ready_only: bool = True
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM message_media WHERE group_id = ? AND message_id = ?"
+        if ready_only:
+            sql += " AND status = 'ready'"
+        sql += " ORDER BY media_index ASC, id ASC"
+        with self.conn_mgr.read() as conn:
+            rows = conn.execute(sql, (str(group_id), str(message_id))).fetchall()
+            return [dict(r) for r in rows]
+
+    def set_keep_forever(self, media_id: int, keep: bool = True) -> bool:
+        with self.conn_mgr.write() as conn:
+            cur = conn.execute(
+                "UPDATE message_media SET keep_forever = ? WHERE id = ?",
+                (1 if keep else 0, int(media_id)),
+            )
+            return cur.rowcount > 0
+
+    def bind_favorite_media(
+        self, conn: sqlite3.Connection, favorite_id: int, media_ids: Iterable[int]
+    ) -> List[int]:
+        """在同一写事务内绑定收藏与媒体记录，并将对应媒体置为永久保留。"""
+        unique_ids = list(dict.fromkeys(int(mid) for mid in media_ids if int(mid) > 0))
+        if not unique_ids:
+            return []
+        conn.executemany(
+            "INSERT OR IGNORE INTO favorite_media (favorite_id, media_id) VALUES (?, ?)",
+            [(int(favorite_id), mid) for mid in unique_ids],
+        )
+        placeholders = ",".join(["?"] * len(unique_ids))
+        conn.execute(
+            f"UPDATE message_media SET keep_forever = 1 WHERE id IN ({placeholders})",
+            unique_ids,
+        )
+        return unique_ids
+
+    def release_unreferenced_keep_flags(
+        self, conn: sqlite3.Connection, media_ids: Iterable[int]
+    ) -> int:
+        """删除收藏后，若对应媒体不再被任何收藏引用，则恢复 keep_forever = 0。"""
+        unique_ids = list(dict.fromkeys(int(mid) for mid in media_ids if int(mid) > 0))
+        if not unique_ids:
+            return 0
+        placeholders = ",".join(["?"] * len(unique_ids))
+        cur = conn.execute(
+            f"""
+            UPDATE message_media
+            SET keep_forever = 0
+            WHERE id IN ({placeholders})
+              AND NOT EXISTS (
+                  SELECT 1 FROM favorite_media fm WHERE fm.media_id = message_media.id
+              )
+            """,
+            unique_ids,
+        )
+        return cur.rowcount
+
+    def attach_to_messages(
+        self,
+        items: List[Dict[str, Any]],
+        group_id: Optional[str] = None,
+        *,
+        key: str = "media",
+        msg_id_field: str = "message_id",
+        group_id_field: str = "group_id",
+        media_type: str = "image",
+    ) -> List[Dict[str, Any]]:
+        """零 N+1 批量为消息列表挂载已就绪的媒体 DTO 列表。"""
+        if not items:
+            return items
+
+        by_group: Dict[str, List[str]] = {}
+        seen: set[Tuple[str, str]] = set()
+        for item in items:
+            item[key] = []
+            gid = str(group_id or item.get(group_id_field) or "").strip()
+            mid = str(item.get(msg_id_field) or "").strip()
+            if gid and mid and (gid, mid) not in seen:
+                seen.add((gid, mid))
+                by_group.setdefault(gid, []).append(mid)
+
+        if not by_group:
+            return items
+
+        media_map: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        with self.conn_mgr.read() as conn:
+            for gid, mids in by_group.items():
+                for i in range(0, len(mids), 200):
+                    batch = mids[i : i + 200]
+                    placeholders = ",".join(["?"] * len(batch))
+                    rows = conn.execute(
+                        f"""
+                        SELECT * FROM message_media
+                        WHERE group_id = ?
+                          AND message_id IN ({placeholders})
+                          AND status = 'ready'
+                          AND media_type = ?
+                        ORDER BY media_index ASC, id ASC
+                        """,
+                        [gid, *batch, media_type],
+                    ).fetchall()
+                    for r in rows:
+                        dto = serialize_media_dto(dict(r))
+                        media_map.setdefault((gid, str(r["message_id"])), []).append(dto)
+
+        if media_map:
+            for item in items:
+                gid = str(group_id or item.get(group_id_field) or "").strip()
+                mid = str(item.get(msg_id_field) or "").strip()
+                attached = media_map.get((gid, mid))
+                if attached:
+                    item[key] = attached
+        return items
+
+    def attach_to_favorites(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """批量为知识收藏列表挂载通过 favorite_media 绑定的永久保留媒体。"""
+        if not items:
+            return items
+        fav_ids = [int(item["id"]) for item in items if item.get("id") is not None]
+        for item in items:
+            item["media"] = []
+        if not fav_ids:
+            return items
+
+        fav_map: Dict[int, List[Dict[str, Any]]] = {}
+        with self.conn_mgr.read() as conn:
+            for i in range(0, len(fav_ids), 200):
+                batch = fav_ids[i : i + 200]
+                placeholders = ",".join(["?"] * len(batch))
+                rows = conn.execute(
+                    f"""
+                    SELECT fm.favorite_id, m.*
+                    FROM favorite_media fm
+                    JOIN message_media m ON m.id = fm.media_id
+                    WHERE fm.favorite_id IN ({placeholders})
+                      AND m.status = 'ready'
+                    ORDER BY m.media_index ASC, m.id ASC
+                    """,
+                    batch,
+                ).fetchall()
+                for r in rows:
+                    row_dict = dict(r)
+                    fid = int(row_dict.pop("favorite_id"))
+                    fav_map.setdefault(fid, []).append(serialize_media_dto(row_dict))
+
+        for item in items:
+            fid = int(item["id"])
+            if fid in fav_map:
+                item["media"] = fav_map[fid]
+        return items
+
+    def cleanup_orphaned_media(self, media_dir: Optional[Path] = None) -> Dict[str, int]:
+        """
+        清理不再被任何有效消息引用、且未标记 keep_forever / 未绑定收藏的媒体记录；
+        仅当同一物理路径（sha256 去重文件）不再被任何剩余记录引用时才安全删除磁盘文件。
+        """
+        candidate_rel_paths: List[str] = []
+        deleted_records = 0
+        orphan_rel_paths: List[str] = []
+        kept_shared_files = 0
+
+        with self.conn_mgr.write() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, rel_path
+                FROM message_media
+                WHERE keep_forever = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM favorite_media fm WHERE fm.media_id = message_media.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM messages m
+                      WHERE m.group_id = message_media.group_id
+                        AND m.message_id = message_media.message_id
+                  )
+                """
+            ).fetchall()
+            if not rows:
+                return {"deleted_records": 0, "deleted_files": 0, "kept_shared_files": 0}
+
+            orphan_ids = [int(r["id"]) for r in rows]
+            candidate_rel_paths = list(
+                dict.fromkeys(str(r["rel_path"]).strip() for r in rows if str(r["rel_path"] or "").strip())
+            )
+            for i in range(0, len(orphan_ids), 200):
+                batch = orphan_ids[i : i + 200]
+                placeholders = ",".join(["?"] * len(batch))
+                cur = conn.execute(f"DELETE FROM message_media WHERE id IN ({placeholders})", batch)
+                deleted_records += cur.rowcount
+
+            for rel in candidate_rel_paths:
+                ref_row = conn.execute(
+                    "SELECT COUNT(*) FROM message_media WHERE rel_path = ?",
+                    (rel,),
+                ).fetchone()
+                ref_cnt = int(ref_row[0]) if ref_row else 0
+                if ref_cnt == 0:
+                    orphan_rel_paths.append(rel)
+                else:
+                    kept_shared_files += 1
+
+        deleted_files = 0
+        if media_dir is not None and orphan_rel_paths:
+            for rel in orphan_rel_paths:
+                target = resolve_media_path(media_dir, rel)
+                if target is None or not target.is_file():
+                    continue
+                try:
+                    target.unlink()
+                    deleted_files += 1
+                    _prune_empty_parents(target, media_dir)
+                except OSError as exc:
+                    logger.warning("清理孤立媒体文件失败 (%s): %s", rel, exc)
+
+        return {
+            "deleted_records": deleted_records,
+            "deleted_files": deleted_files,
+            "kept_shared_files": kept_shared_files,
+        }
+
+    def get_stats(self) -> Dict[str, Any]:
+        """汇总本地多媒体库统计信息，供系统体检与监控展示。"""
+        with self.conn_mgr.read() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_rows,
+                    COALESCE(SUM(CASE WHEN status = 'ready' THEN 1 ELSE 0 END), 0) AS ready_count,
+                    COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
+                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count,
+                    COALESCE(SUM(CASE WHEN status = 'ready' AND keep_forever = 1 THEN 1 ELSE 0 END), 0) AS kept_count,
+                    COUNT(DISTINCT CASE WHEN status = 'ready' AND rel_path != '' THEN rel_path END) AS unique_files,
+                    COALESCE(SUM(CASE WHEN status = 'ready' AND media_type = 'image' THEN 1 ELSE 0 END), 0) AS image_count
+                FROM message_media
+                """
+            ).fetchone()
+        return {
+            "total_rows": int(row["total_rows"] or 0),
+            "ready_count": int(row["ready_count"] or 0),
+            "pending_count": int(row["pending_count"] or 0),
+            "failed_count": int(row["failed_count"] or 0),
+            "kept_count": int(row["kept_count"] or 0),
+            "unique_files": int(row["unique_files"] or 0),
+            "image_count": int(row["image_count"] or 0),
+        }

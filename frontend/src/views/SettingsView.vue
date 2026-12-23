@@ -111,6 +111,7 @@ async function loadSettings() {
       custom_focus: g.custom_focus || "",
       summary_style: g.summary_style || "auto",
       enabled: g.enabled !== false,
+      save_images: g.save_images !== false,
       auto_profile: Boolean(g.auto_profile),
       auto_summary: g.auto_summary !== false,
       senders_text: (g.allowed_senders || []).join(", "),
@@ -132,6 +133,7 @@ function addGroupRow() {
     custom_focus: "",
     summary_style: "auto",
     enabled: true,
+    save_images: true,
     auto_profile: false,
     auto_summary: true,
     senders_text: "",
@@ -230,6 +232,7 @@ async function saveConfig() {
         custom_focus: r.custom_focus.trim(),
         summary_style: r.summary_style || "auto",
         enabled: Boolean(r.enabled),
+        save_images: Boolean(r.save_images),
         auto_summary: Boolean(r.auto_summary),
         auto_profile: Boolean(r.auto_profile),
         allowed_senders: parseSenderList(r.senders_text),
@@ -513,6 +516,9 @@ onMounted(() => {
             <button type="button" class="btn btn-danger btn-sm" @click="removeGroupRow(idx)">删除</button>
           </div>
           <div class="wl-row-senders">
+            <label class="checkbox-label" title="开启后自动收纳正经聊天图片并自动过滤表情包，关闭后不再下载落盘">
+              <input v-model="row.save_images" type="checkbox" /> 收纳群聊图片（自动过滤表情包）
+            </label>
             <label class="checkbox-label"><input v-model="row.auto_profile" type="checkbox" /> 自动画像</label>
             <span class="wl-senders-label">🎨 风格：</span>
             <select v-model="row.summary_style" class="wl-style">

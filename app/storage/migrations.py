@@ -8,7 +8,7 @@ from app.tz import DEFAULT_TIMEZONE
 
 logger = logging.getLogger("qq_digest.storage.migrations")
 
-LATEST_SCHEMA_VERSION = 9
+LATEST_SCHEMA_VERSION = 10
 
 
 def _migrate_v1_core_tables(conn: sqlite3.Connection) -> None:
@@ -662,6 +662,64 @@ def _migrate_v9_cross_group_profiles(conn: sqlite3.Connection) -> None:
                      f"ON cross_group_profiles BEGIN {action} END")
 
 
+def _migrate_v10_message_media(conn: sqlite3.Connection) -> None:
+    """v10: 统一多媒体本地收纳底座（message_media）与知识收藏媒体永久绑定表（favorite_media）。"""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS message_media (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            media_index INTEGER NOT NULL DEFAULT 0,
+            media_type TEXT NOT NULL DEFAULT 'image',
+            sha256 TEXT NOT NULL DEFAULT '',
+            rel_path TEXT NOT NULL DEFAULT '',
+            mime_type TEXT NOT NULL DEFAULT '',
+            file_size INTEGER NOT NULL DEFAULT 0,
+            width INTEGER NOT NULL DEFAULT 0,
+            height INTEGER NOT NULL DEFAULT 0,
+            duration_sec REAL NOT NULL DEFAULT 0,
+            original_name TEXT NOT NULL DEFAULT '',
+            source_url TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            keep_forever INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            ocr_text TEXT NOT NULL DEFAULT '',
+            vlm_caption TEXT NOT NULL DEFAULT '',
+            transcript_text TEXT NOT NULL DEFAULT '',
+            analysis_model TEXT NOT NULL DEFAULT '',
+            analyzed_at INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(group_id, message_id, media_index)
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_message_media_group_msg ON message_media(group_id, message_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_message_media_sha256 ON message_media(sha256)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_message_media_keep ON message_media(keep_forever)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_message_media_type ON message_media(media_type)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_message_media_status ON message_media(status)"
+    )
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS favorite_media (
+            favorite_id INTEGER NOT NULL REFERENCES favorites(id) ON DELETE CASCADE,
+            media_id INTEGER NOT NULL REFERENCES message_media(id) ON DELETE CASCADE,
+            PRIMARY KEY (favorite_id, media_id)
+        ) WITHOUT ROWID
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_favorite_media_media ON favorite_media(media_id)"
+    )
+
+
 MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1_core_tables),
     (2, _migrate_v2_qa_history_tables),
@@ -672,6 +730,7 @@ MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (7, _migrate_v7_monitor_telemetry),
     (8, _migrate_v8_member_profiles),
     (9, _migrate_v9_cross_group_profiles),
+    (10, _migrate_v10_message_media),
 ]
 
 

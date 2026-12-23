@@ -57,12 +57,14 @@ class HistoryPuller:
         is_connected: Callable[[], bool],
         call_action: Callable[[str, Dict[str, Any], float], Awaitable[Optional[Dict[str, Any]]]],
         task_manager: TaskManager,
+        media_service: Any = None,
     ):
         self.cfg_mgr = cfg_mgr
         self._get_db = get_db
         self._is_connected = is_connected
         self._call_action = call_action
         self.task_manager = task_manager
+        self.media_service = media_service
 
         self._pre_connect_latest_ts: Dict[str, int] = {}
         self._last_connected_at: int = 0
@@ -786,6 +788,7 @@ class HistoryPuller:
                 probe_queue.clear()
 
             parsed_page: List[Dict[str, Any]] = []
+            media_events: List[Tuple[str, Dict[str, Any]]] = []
             page_min_ts = 0
             page_max_ts = 0
             for m in unseen_raw:
@@ -797,6 +800,7 @@ class HistoryPuller:
                 if parsed:
                     parsed["source"] = "onebot_history"
                     parsed_page.append(parsed)
+                    media_events.append((str(parsed["message_id"]), event_like))
                     batch_by_id[str(parsed["message_id"])] = parsed
                     ts_val = int(parsed["timestamp"] or 0)
                     if ts_val > 0:
@@ -804,6 +808,9 @@ class HistoryPuller:
                         page_max_ts = max(page_max_ts, ts_val)
 
             inserted, skipped = db.save_messages_bulk(parsed_page)
+            if self.media_service is not None and media_events:
+                for mid_str, ev_like in media_events:
+                    self.media_service.enqueue_event_media(group_id, mid_str, ev_like)
             pages += 1
             total_fetched += len(unseen_raw)
             total_inserted += inserted

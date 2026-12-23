@@ -1,7 +1,9 @@
 <script setup>
 import { computed, ref, watch } from "vue";
+import MediaThumbGrid from "@/components/MediaThumbGrid.vue";
 import { api } from "@/core/api";
 import { kinds, editor, favoritesVersion, askAbout, showContext } from "@/core/knowledge";
+import { normalizeMediaEntry } from "@/core/lightbox";
 import { openArchiveInTab, openQaHistorySession, openSynthesisInTab, store, showToast } from "@/core/store";
 import { formatTime } from "@/core/time";
 
@@ -19,6 +21,18 @@ const query = computed(() => new URLSearchParams({
   keyword: search.value.trim(), category: category.value, tag: tag.value, kind: kind.value,
 }).toString());
 const hasFilter = computed(() => !!(search.value || category.value || tag.value || kind.value));
+const favoritesGallery = computed(() =>
+  (results.value.items || []).flatMap((item) =>
+    (item.media || [])
+      .map((m) =>
+        normalizeMediaEntry(m, {
+          sender_name: item.source_label,
+          timestamp: item.source_ts,
+        })
+      )
+      .filter(Boolean)
+  )
+);
 function reset() {
   search.value = category.value = tag.value = kind.value = "";
 }
@@ -112,6 +126,15 @@ watch([query, offset, favoritesVersion], ([qs, start], _, onCleanup) => {
         <button v-if="item.content.length > 360" class="kb-link" @click="toggle(item.id)">
           {{ expanded.has(item.id) ? "收起" : "展开全文" }}
         </button>
+        <MediaThumbGrid
+          v-if="item.media?.length"
+          :media="item.media"
+          :gallery="favoritesGallery"
+          compact
+          show-kept-badge
+          :sender-name="item.source_label"
+          :timestamp="item.source_ts"
+        />
         <div v-if="item.note" class="kb-note kb-text">{{ item.note }}</div>
         <div v-if="item.tags.length" class="kb-line kb-tags">
           <button v-for="t in item.tags" :key="t" class="kb-link" @click="tag = t">#{{ t }}</button>

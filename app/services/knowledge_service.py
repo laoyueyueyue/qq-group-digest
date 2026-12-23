@@ -15,6 +15,7 @@ KIND_LABELS = {
     "citation": "原话摘录",
     "qa": "问答",
     "synthesis": "知识整合",
+    "media": "图片",
 }
 
 
@@ -35,12 +36,13 @@ class KnowledgeService:
         self.repo = db.knowledge
 
     def save(self, *, kind, source_id, excerpt="", summary_revision="", **details):
-        with self.db.conn_mgr.write():
+        with self.db.conn_mgr.write() as conn:
             row = self.repo.source(kind, source_id)
             if row is None:
                 return None
             fields = metadata(**details)
             fields.update(kind=kind, message_row=None, summary_id=None, session_id=None, synthesis_id=None)
+            media_ids = []
             if kind == "qa":
                 group_ids = json.loads(row["group_ids_json"])
                 content = row["content"]
@@ -59,6 +61,31 @@ class KnowledgeService:
                     source_ts=row["updated_at"] or row["created_at"],
                     source_label=f"{mode_lbl} · {row['title']}",
                 )
+            elif kind == "media":
+                if row.get("status") != "ready":
+                    raise ValueError("该图片尚未就绪或已失效，无法收藏")
+                gid = str(row["group_id"])
+                group_ids = [gid]
+                group = self.cfg_mgr.config.get_group(gid)
+                group_name = group.name if group else gid
+                parent_msg = conn.execute(
+                    "SELECT id, sender_name, content, timestamp FROM messages WHERE group_id=? AND message_id=? LIMIT 1",
+                    (gid, str(row["message_id"])),
+                ).fetchone()
+                if parent_msg:
+                    fields.update(
+                        message_row=int(parent_msg["id"]),
+                        source_label=f"{group_name} · {parent_msg['sender_name']}",
+                        source_ts=int(parent_msg["timestamp"]),
+                    )
+                    content = excerpt.strip() or str(parent_msg["content"] or "").strip() or "[聊天图片]"
+                else:
+                    fields.update(
+                        source_label=f"{group_name} · 聊天图片",
+                        source_ts=int(row["created_at"]),
+                    )
+                    content = excerpt.strip() or str(row.get("original_name") or "").strip() or "[聊天图片]"
+                media_ids = [int(row["id"])]
             else:
                 group_ids = [row["group_id"]]
                 if kind == "summary":
@@ -72,19 +99,39 @@ class KnowledgeService:
                     fields.update(summary_id=row["summary_id"], message_row=row["message_row"],
                                   source_label=f"{row['group_name']} · {row['sender_name']}",
                                   source_ts=row["sent_at"])
+                    if row.get("message_row"):
+                        msg_ref = conn.execute(
+                            "SELECT group_id, message_id FROM messages WHERE id=? LIMIT 1",
+                            (int(row["message_row"]),),
+                        ).fetchone()
+                        if msg_ref:
+                            media_ids = [
+                                int(r["id"])
+                                for r in conn.execute(
+                                    "SELECT id FROM message_media WHERE group_id=? AND message_id=? AND status IN ('ready', 'pending')",
+                                    (str(msg_ref["group_id"]), str(msg_ref["message_id"])),
+                                ).fetchall()
+                            ]
                 else:
                     group = self.cfg_mgr.config.get_group(row["group_id"])
                     name = group.name if group else row["group_id"]
                     content = row["content"]
                     fields.update(message_row=source_id, source_label=f"{name} · {row['sender_name']}",
                                   source_ts=row["timestamp"])
+                    media_ids = [
+                        int(r["id"])
+                        for r in conn.execute(
+                            "SELECT id FROM message_media WHERE group_id=? AND message_id=? AND status IN ('ready', 'pending')",
+                            (str(row["group_id"]), str(row["message_id"])),
+                        ).fetchall()
+                    ]
             if not content.strip():
                 raise ValueError("不能收藏空内容")
             fields["content"] = content
             fields["title"] = fields["title"] or fields["source_label"][:100]
             fields["group_ids_json"] = json.dumps(group_ids, ensure_ascii=False)
             fields["fingerprint"] = revision(f"{kind}:{source_id}:{content}")
-            return self.repo.add(fields)
+            return self.repo.add(fields, media_ids=media_ids)
 
     def export(self, items):
         """用 YAML 和 Markdown 引用保留用户的文本，避免将原始聊天当作 HTML。"""

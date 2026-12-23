@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import sqlite3
 from collections import Counter
 from contextlib import ExitStack, closing
@@ -22,6 +23,7 @@ from app.archive import (
 )
 from app.config import AppConfig, BASE_DIR
 from app.paths import AppPaths
+from app.storage.media_repo import is_safe_rel_path, resolve_media_path
 from app.storage.profile_repo import decode_cross_profile
 from app.storage.migrations import LATEST_SCHEMA_VERSION, get_schema_version, run_migrations
 
@@ -212,6 +214,26 @@ def _scan(conn, paths, timezone, *, repair=False, rebuild=False):
                         new_path = write_cross_profile_markdown(row, paths.archives_dir, timezone)
                         rollback.callback(new_path.unlink, missing_ok=True)
                         conn.execute("UPDATE cross_group_profiles SET archive_path=? WHERE id=?", (str(new_path), cid))
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_media'").fetchone():
+                media_rows = conn.execute(
+                    "SELECT id, sha256, rel_path FROM message_media WHERE status='ready' ORDER BY id"
+                ).fetchall()
+                for mrow in media_rows:
+                    mid = int(mrow["id"])
+                    rel_path = str(mrow["rel_path"] or "").strip()
+                    expected_sha = str(mrow["sha256"] or "").strip()
+                    if not is_safe_rel_path(rel_path):
+                        issues[f"M{mid}"] = "媒体路径非法"
+                        continue
+                    resolved = resolve_media_path(paths.media_dir, rel_path)
+                    if resolved is None:
+                        issues[f"M{mid}"] = "媒体路径越界"
+                        continue
+                    if not resolved.is_file():
+                        issues[f"M{mid}"] = "媒体文件缺失"
+                        continue
+                    if expected_sha and _digest(resolved) != expected_sha:
+                        issues[f"M{mid}"] = "媒体文件哈希校验不匹配"
             if managed_tx and conn.in_transaction:
                 conn.commit()
         except BaseException:
@@ -255,6 +277,20 @@ def backup(root: Path, target: Path) -> None:
     config_file = target / "groups.json"
     config_file.write_text(json.dumps(settings, ensure_ascii=False), encoding="utf-8")
     manifest = {f.name: _digest(f) for f in (db_file, config_file)}
+    if paths.media_dir.exists():
+        media_dst_root = target / "media"
+        for src_file in sorted(paths.media_dir.rglob("*")):
+            if not src_file.is_file() or src_file.is_symlink() or src_file.suffix == ".tmp":
+                continue
+            rel = src_file.relative_to(paths.media_dir).as_posix()
+            if not is_safe_rel_path(rel):
+                continue
+            dst_file = resolve_media_path(media_dst_root, rel)
+            if dst_file is None:
+                continue
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file)
+            manifest[f"media/{rel}"] = _digest(dst_file)
     (target / "sha256.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
@@ -264,6 +300,19 @@ def restore(snapshot: Path, target: Path) -> None:
     for name in ("snapshot.sqlite", "groups.json"):
         if _digest(snapshot / name) != manifest.get(name):
             raise ValueError(f"快照校验失败 {name}")
+    media_entries: list[tuple[str, Path, str]] = []
+    for key, expected_digest in manifest.items():
+        if not key.startswith("media/"):
+            continue
+        rel = key[len("media/"):]
+        if not is_safe_rel_path(rel):
+            raise ValueError(f"快照包含非法媒体路径 {key}")
+        src_media = resolve_media_path(snapshot / "media", rel)
+        if src_media is None or not src_media.is_file():
+            raise ValueError(f"快照媒体文件缺失 {key}")
+        if _digest(src_media) != expected_digest:
+            raise ValueError(f"快照校验失败 {key}")
+        media_entries.append((rel, src_media, expected_digest))
     cfg = AppConfig.model_validate_json((snapshot / "groups.json").read_bytes())
     cfg.schedule.auto_profile_enabled = False
     for group in cfg.whitelist_groups:
@@ -272,7 +321,14 @@ def restore(snapshot: Path, target: Path) -> None:
     target.mkdir(parents=True, exist_ok=False)
     paths.data_dir.mkdir()
     paths.archives_dir.mkdir()
+    paths.media_dir.mkdir(parents=True, exist_ok=True)
     paths.config_path.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+    for rel, src_media, _ in media_entries:
+        dst_media = resolve_media_path(paths.media_dir, rel)
+        if dst_media is None:
+            raise ValueError(f"目标媒体路径非法 {rel}")
+        dst_media.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_media, dst_media)
     with closing(_open(snapshot / "snapshot.sqlite")) as src, closing(sqlite3.connect(paths.db_path)) as db:
         src.backup(db)
         db.row_factory = sqlite3.Row

@@ -7,6 +7,7 @@ export const kinds = {
   citation: "原话摘录",
   qa: "问答",
   synthesis: "知识整合",
+  media: "图片",
 };
 export const editor = ref(null);
 export const evidence = ref(null);
@@ -21,6 +22,13 @@ export function collect(kind, id, title, preview, extra = {}) {
 
 export function collectMessage(m) {
   collect("message", m.id, m.content.split("\n")[0], m.content);
+}
+
+export function collectMedia(media) {
+  if (!media?.id) return;
+  const title = media.original_name || (media.sender_name ? `${media.sender_name} 的聊天图片` : "聊天图片");
+  const preview = media.sender_name ? `${media.sender_name} 发送的图片（收藏后永久免疫过期清理）` : "聊天图片（收藏后永久免疫过期清理）";
+  collect("media", media.id, title, preview, { mediaUrl: media.url });
 }
 
 export function showCitation(archive, citation) {

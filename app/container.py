@@ -15,6 +15,7 @@ from app.services.backup_service import BackupService
 from app.services.cross_profile_service import CrossProfileService
 from app.services.group_service import GroupService
 from app.services.knowledge_service import KnowledgeService
+from app.services.media_service import MediaService
 from app.services.monitor_service import MonitorService
 from app.services.profile_service import ProfileService
 from app.services.qa_service import QAService
@@ -34,8 +35,14 @@ class AppContainer:
         self.db = Database(
             db_path=self.paths.db_path, tz_name=self.config_manager.config.timezone,
             blocked_by_group=lambda: self.config_manager.config.blocked_by_group(),
+            media_dir=self.paths.media_dir,
         )
         self.task_manager = TaskManager()
+        self.media_service = MediaService(
+            self.config_manager,
+            self.db,
+            self.paths.media_dir,
+        )
         self.llm_client = LLMClient(self.db, cache_dir=self.paths.cache_dir)
         self.digest_service = DigestService(
             self.config_manager,
@@ -49,6 +56,7 @@ class AppContainer:
             self.db,
             self.digest_service,
             task_manager=self.task_manager,
+            media_service=self.media_service,
         )
         self.profile_service = ProfileService(
             self.config_manager,

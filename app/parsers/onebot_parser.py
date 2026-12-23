@@ -89,6 +89,71 @@ def _parse_cq_string(raw: str) -> List[Dict[str, Any]]:
     return segments
 
 
+def _extract_event_segments(event: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw_message = event.get("message")
+    if isinstance(raw_message, str):
+        return _parse_cq_string(raw_message)
+    if isinstance(raw_message, list):
+        return raw_message
+    fallback = str(event.get("raw_message") or "").strip()
+    return _parse_cq_string(fallback) if fallback else []
+
+
+def _is_sticker_image_segment(sdata: Dict[str, Any]) -> bool:
+    """识别 OneBot image 段中伪装的表情包/贴纸，Phase 1 自动跳过不落盘。"""
+    sub_raw = sdata.get("subType") if sdata.get("subType") is not None else sdata.get("sub_type")
+    sub_type = str(sub_raw if sub_raw is not None else "").strip()
+    summary = str(sdata.get("summary") or "").strip()
+    if sub_type == "1":
+        return True
+    if summary and "表情" in summary:
+        return True
+    if sdata.get("emoji_id") or sdata.get("emoji_package_id"):
+        return True
+    return False
+
+
+def extract_onebot_image_candidates(event: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """从 OneBot v11 群消息事件中提取正经图片候选列表（自动跳过表情包/贴纸/商城表情）。"""
+    post_type = event.get("post_type")
+    if post_type not in ("message", "message_sent") or event.get("message_type") != "group":
+        return []
+
+    segments = _extract_event_segments(event)
+    candidates: List[Dict[str, Any]] = []
+    media_index = 0
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        stype = seg.get("type", "")
+        if stype != "image":
+            continue
+        sdata = seg.get("data") or {}
+        if not isinstance(sdata, dict) or _is_sticker_image_segment(sdata):
+            continue
+        source_url = str(sdata.get("url") or "").strip()
+        file_key = str(sdata.get("file") or "").strip()
+        original_name = str(sdata.get("filename") or sdata.get("file") or "").strip()
+        try:
+            file_size_hint = int(sdata.get("file_size") or 0)
+        except (TypeError, ValueError):
+            file_size_hint = 0
+        if not source_url and not file_key:
+            continue
+        candidates.append(
+            {
+                "media_index": media_index,
+                "media_type": "image",
+                "source_url": source_url,
+                "file_key": file_key,
+                "original_name": original_name[:255],
+                "file_size_hint": max(0, file_size_hint),
+            }
+        )
+        media_index += 1
+    return candidates
+
+
 def parse_onebot_group_event(
     event: Dict[str, Any],
     lookup_message: Optional[Callable[[str, str], Optional[Dict[str, Any]]]] = None,
@@ -132,14 +197,7 @@ def parse_onebot_group_event(
     ts = int(event.get("time") or time.time())
     message_id = str(event.get("message_id") or f"msg_{ts}_{sender_id}")
 
-    raw_message = event.get("message")
-    if isinstance(raw_message, str):
-        segments = _parse_cq_string(raw_message)
-    elif isinstance(raw_message, list):
-        segments = raw_message
-    else:
-        fallback = str(event.get("raw_message") or "").strip()
-        segments = _parse_cq_string(fallback) if fallback else []
+    segments = _extract_event_segments(event)
 
     parts: List[str] = []
     links: List[str] = []
@@ -189,8 +247,7 @@ def parse_onebot_group_event(
             msg_types.add("file")
         elif stype == "image":
             summary = str(sdata.get("summary") or "").strip()
-            sub_type = str(sdata.get("subType") or sdata.get("sub_type") or "")
-            if sub_type == "1" or (summary and "表情" in summary):
+            if _is_sticker_image_segment(sdata):
                 parts.append("[表情]")
                 msg_types.add("sticker")
             else:

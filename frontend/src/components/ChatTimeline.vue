@@ -1,10 +1,12 @@
 <script setup>
 import { computed, nextTick, ref, watch } from "vue";
 import { collectMessage } from "@/core/knowledge";
+import { normalizeMediaEntry } from "@/core/lightbox";
 import { store, showToast } from "@/core/store";
 import { formatClock, formatTime, getDatePartsInTz } from "@/core/time";
-import { buildSenderCounts, formatSourceText, isNoiseMessage } from "@/core/utils";
+import { buildSenderCounts, formatSourceText, isBareImagePlaceholder, isNoiseMessage } from "@/core/utils";
 import ChatAvatar from "./ChatAvatar.vue";
+import MediaThumbGrid from "./MediaThumbGrid.vue";
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -76,7 +78,7 @@ const filteredItems = computed(() => {
 const timelineModel = computed(() => {
   const tz = store.activeTimeZone;
   const filtered = filteredItems.value;
-  if (!filtered.length) return { count: 0, hours: [], blocks: [] };
+  if (!filtered.length) return { count: 0, hours: [], blocks: [], allMedia: [] };
 
   const ordered = sortOrder.value === "desc" ? [...filtered].reverse() : filtered;
 
@@ -103,6 +105,7 @@ const timelineModel = computed(() => {
 
   const canFillGap = Boolean(props.groupId && /^\d+$/.test(String(props.groupId)) && props.onebotConnected);
   const blocks = [];
+  const allMedia = [];
   const usedBubbleKeys = new Map();
   const uniqueKey = (base) => {
     const count = usedBubbleKeys.get(base) || 0;
@@ -155,6 +158,23 @@ const timelineModel = computed(() => {
       anchorId = `${props.idPrefix}-hour-${hKey}`;
     }
 
+    const bubbleMedia = Array.isArray(m.media) && m.media.length
+      ? m.media
+          .map((item) =>
+            normalizeMediaEntry(item, {
+              sender_name: m.sender_name || "群友",
+              timestamp: m.timestamp,
+              group_id: m.group_id || props.groupId,
+              message_id: m.message_id,
+            })
+          )
+          .filter(Boolean)
+      : [];
+    if (bubbleMedia.length) {
+      allMedia.push(...bubbleMedia);
+    }
+
+    const activeKw = props.highlight || keyword.value.trim();
     const bubble = {
       source: m,
       key: bubbleKey,
@@ -164,7 +184,9 @@ const timelineModel = computed(() => {
       typeCls: m.msg_type === "card" ? "type-card" : m.msg_type === "file" ? "type-file" : "",
       noiseCls: isNoiseMessage(m) ? "is-noise" : "",
       replyPreview: m.reply_preview || "",
-      html: formatSourceText(m.content, props.highlight || keyword.value.trim()),
+      html: formatSourceText(m.content, activeKw),
+      media: bubbleMedia,
+      hideText: Boolean(bubbleMedia.length && !activeKw && isBareImagePlaceholder(m.content)),
     };
 
     const canMerge =
@@ -194,7 +216,7 @@ const timelineModel = computed(() => {
   }
   flushGroup();
 
-  return { count: filtered.length, hours, blocks };
+  return { count: filtered.length, hours, blocks, allMedia };
 });
 
 function toggleSenderFilter(senderName) {
@@ -521,10 +543,25 @@ defineExpose({
               >
                 <div v-if="b.replyPreview" class="chat-reply-box">↪ 回复 {{ b.replyPreview }}</div>
                 <div class="chat-bubble-row">
-                  <div class="chat-bubble-text" v-html="b.html"></div>
+                  <div v-if="!b.hideText" class="chat-bubble-text" v-html="b.html"></div>
+                  <div v-else class="chat-bubble-text">
+                    <MediaThumbGrid
+                      :media="b.media"
+                      :gallery="timelineModel.allMedia"
+                      :sender-name="blk.data.sender_name"
+                      :timestamp="b.source.timestamp"
+                    />
+                  </div>
                   <button v-if="b.source.id" type="button" class="kb-link" @click="collectMessage(b.source)">☆ 收藏</button>
                   <span class="chat-floor-tag">{{ b.floorText }}</span>
                 </div>
+                <MediaThumbGrid
+                  v-if="b.media.length && !b.hideText"
+                  :media="b.media"
+                  :gallery="timelineModel.allMedia"
+                  :sender-name="blk.data.sender_name"
+                  :timestamp="b.source.timestamp"
+                />
               </div>
             </div>
           </div>

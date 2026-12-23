@@ -23,12 +23,13 @@ const cacheData = ref(null);
 const storageSegments = computed(() => {
   const st = healthData.value?.storage;
   if (!st || !st.total_bytes) {
-    return { db: 0, arch: 0, cache: 0, avatar: 0 };
+    return { db: 0, arch: 0, media: 0, cache: 0, avatar: 0 };
   }
   const t = st.total_bytes;
   return {
     db: Math.max(st.db_bytes > 0 ? 2 : 0, (st.db_bytes / t) * 100),
     arch: Math.max(st.archive_bytes > 0 ? 2 : 0, (st.archive_bytes / t) * 100),
+    media: Math.max((st.media_bytes || 0) > 0 ? 2 : 0, ((st.media_bytes || 0) / t) * 100),
     cache: Math.max(st.cache_bytes > 0 ? 2 : 0, (st.cache_bytes / t) * 100),
     avatar: Math.max(st.avatar_bytes > 0 ? 2 : 0, (st.avatar_bytes / t) * 100),
   };
@@ -260,6 +261,7 @@ onMounted(() => {
       <div class="storage-bar">
         <div class="storage-seg-db" :style="{ width: `${storageSegments.db}%` }" title="SQLite 数据库"></div>
         <div class="storage-seg-arch" :style="{ width: `${storageSegments.arch}%` }" title="Markdown 归档"></div>
+        <div class="storage-seg-media" :style="{ width: `${storageSegments.media}%` }" title="聊天图片 (data/media/)"></div>
         <div class="storage-seg-cache" :style="{ width: `${storageSegments.cache}%` }" title="分段断点缓存"></div>
         <div class="storage-seg-avatar" :style="{ width: `${storageSegments.avatar}%` }" title="头像缓存"></div>
       </div>
@@ -268,6 +270,10 @@ onMounted(() => {
         <span>
           <i class="legend-dot storage-seg-arch"></i>
           归档: {{ healthData.storage.archive_mb }} MB ({{ healthData.storage.archive_files }} 份)
+        </span>
+        <span>
+          <i class="legend-dot storage-seg-media"></i>
+          聊天图片: {{ healthData.storage.media_mb ?? 0 }} MB ({{ healthData.storage.media_files ?? 0 }} 张)
         </span>
         <span>
           <i class="legend-dot storage-seg-cache"></i>

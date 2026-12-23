@@ -21,6 +21,7 @@ DATA_DIR = BASE_DIR / "data"
 ARCHIVES_DIR = BASE_DIR / "archives"
 CACHE_DIR = DATA_DIR / "chunk_cache"
 AVATARS_DIR = DATA_DIR / "avatars"
+MEDIA_DIR = DATA_DIR / "media"
 CONFIG_PATH = DATA_DIR / "config.json"
 DB_PATH = DATA_DIR / "qq_digest.db"
 
@@ -29,6 +30,10 @@ class WhitelistGroup(BaseModel):
     group_id: str = Field(..., description="QQ 群号（纯数字字符串，手动导入群也可用自定义 ID）")
     name: str = Field(..., description="群聊显示名称 / 别名")
     enabled: bool = Field(default=True, description="是否启用消息采集")
+    save_images: bool = Field(
+        default=True,
+        description="是否收纳该群的正经聊天图片（自动跳过表情包/贴纸；关闭后不再下载落盘）",
+    )
     auto_profile: bool = False
     auto_summary: bool = Field(default=True, description="是否参与每日定时自动总结")
     custom_focus: str = Field(default="", description="该群专属关注点（可选，例如：重点关注AI工具、量化策略）")

@@ -80,6 +80,10 @@ class GroupService:
             item["floor"] = idx
             item["is_noise"] = is_pure_noise(m)
             items.append(item)
+        self.db.media.attach_to_messages(items, group_id=rec["group_id"])
+        for item in items:
+            if item.get("media"):
+                item["is_noise"] = False
 
         senders = sorted(
             [{"name": k, "count": v} for k, v in sender_counts.items()],
@@ -120,6 +124,10 @@ class GroupService:
             item["floor"] = idx
             item["is_noise"] = is_pure_noise(m)
             items.append(item)
+        self.db.media.attach_to_messages(items, group_id=group_id)
+        for item in items:
+            if item.get("media"):
+                item["is_noise"] = False
         return {
             "items": items,
             "sender_whitelist_active": bool(configured_allowed),
@@ -151,9 +159,10 @@ class GroupService:
             group.group_id, sender, start_ts=start_ts, end_ts=end_ts,
             keyword=keyword.strip(), limit=limit, offset=offset, source_id=source_id,
         )
+        self.db.media.attach_to_messages(items, group_id=group.group_id)
         for floor, item in enumerate(items, start=total - offset - len(items) + 1):
             item["floor"] = floor
-            item["is_noise"] = is_pure_noise(item)
+            item["is_noise"] = False if item.get("media") else is_pure_noise(item)
         return {"items": items, "total": total, "retention_days": cfg.schedule.retention_days}
 
     def featured_history(

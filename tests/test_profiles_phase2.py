@@ -19,7 +19,7 @@ from app.factory import create_app
 from app.llm import LLMResult
 from app.maintenance import backup, check_archives, restore
 from app.services.profile_service import parse_profile_llm_output
-from app.storage.migrations import MIGRATIONS
+from app.storage.migrations import LATEST_SCHEMA_VERSION, MIGRATIONS
 from test_profiles import _sample_llm_profile_output
 
 
@@ -74,7 +74,7 @@ def test_migrate_v8_to_v9(tmp_path):
         db.commit()
     db = Database(path)
     try:
-        assert db.get_schema_version() == 9
+        assert db.get_schema_version() == LATEST_SCHEMA_VERSION
         assert db.profiles.search(["旧档案"])[0]["user_note"] == "旧档案"
         assert not db.profiles.count_cross_group()
     finally:

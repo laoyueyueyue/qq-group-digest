@@ -71,7 +71,8 @@ class BackupService:
         archives_bytes = _dir_size_bytes(self.paths.archives_dir)
         db_bytes = self.paths.db_path.stat().st_size if self.paths.db_path.exists() else 0
         avatars_bytes = _dir_size_bytes(self.paths.avatars_dir)
-        total_bytes = archives_bytes + db_bytes + avatars_bytes
+        media_bytes = _dir_size_bytes(self.paths.media_dir)
+        total_bytes = archives_bytes + db_bytes + avatars_bytes + media_bytes
 
         return {
             "enabled": sched.backup_reminder_enabled,
@@ -86,6 +87,7 @@ class BackupService:
             "storage_mb": round(total_bytes / (1024 * 1024), 2),
             "archives_mb": round(archives_bytes / (1024 * 1024), 2),
             "db_mb": round(db_bytes / (1024 * 1024), 2),
+            "media_mb": round(media_bytes / (1024 * 1024), 2),
         }
 
     def build_backup_zip(self, include_raw: bool = True, include_profiles: bool = False) -> Tuple[bytes, str, str]:

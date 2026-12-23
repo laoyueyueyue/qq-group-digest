@@ -12,6 +12,7 @@ import "./styles/synthesis.css";
 import "./styles/profiles.css";
 import "./styles/reading.css";
 import "./styles/monitor.css";
+import "./styles/media.css";
 
 import App from "./App.vue";
 

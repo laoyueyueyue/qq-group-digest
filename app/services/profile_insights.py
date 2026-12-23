@@ -337,6 +337,9 @@ def interaction_replies(db, group, member_a: str, member_b: str, *, limit: int =
             "target_content": r["target_content"],
         })
 
+    db.media.attach_to_messages(items, group_id=gid, key="media", msg_id_field="message_id")
+    db.media.attach_to_messages(items, group_id=gid, key="target_media", msg_id_field="target_message_id")
+
     return {
         "group_id": gid,
         "group_name": group.name,

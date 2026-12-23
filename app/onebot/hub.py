@@ -12,6 +12,7 @@ from app.onebot.history_puller import HistoryPuller
 from app.onebot.transport import OneBotTransport
 from app.parsers.onebot_parser import parse_forward_nodes_to_text, parse_onebot_group_event
 from app.service import DigestService
+from app.services.media_service import MediaService
 from app.services.task_manager import TaskManager
 
 
@@ -27,20 +28,25 @@ class OneBotHub:
         db: Database,
         service: DigestService,
         task_manager: Optional[TaskManager] = None,
+        media_service: Optional[MediaService] = None,
     ):
         self.cfg_mgr = cfg_mgr
         self.db = db
         self.service = service
         self.task_manager = task_manager or getattr(service, "task_manager", None) or TaskManager()
+        self.media_service = media_service
         self.received_group_events: int = 0
 
         self.transport = OneBotTransport(cfg_mgr)
+        if self.media_service is not None:
+            self.media_service.set_onebot_image_resolver(self.resolve_image_readonly)
         self.puller = HistoryPuller(
             cfg_mgr=cfg_mgr,
             get_db=lambda: self.db,
             is_connected=lambda: self.is_connected,
             call_action=lambda action, params, timeout=15.0: self.call_action(action, params, timeout=timeout),
             task_manager=self.task_manager,
+            media_service=self.media_service,
         )
         self.commands = AdminCommandRouter(
             cfg_mgr=cfg_mgr,
@@ -237,6 +243,17 @@ class OneBotHub:
 
     # ---------- 事件分发 ----------
 
+    async def resolve_image_readonly(self, file_key: str) -> Optional[Dict[str, Any]]:
+        """只读调用 OneBot get_image 兜底获取图片下载链接，绝不外发任何消息。"""
+        key = str(file_key or "").strip()
+        if not key or not self.is_connected:
+            return None
+        resp = await self.call_action("get_image", {"file": key}, timeout=10.0)
+        if not resp or resp.get("status") == "failed":
+            return None
+        data = resp.get("data")
+        return data if isinstance(data, dict) else None
+
     async def handle_event(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """供实时 WebSocket 与自动化测试复用的统一事件处理入口。"""
         post_type = event.get("post_type")
@@ -259,6 +276,8 @@ class OneBotHub:
             inserted = self.db.save_message(**parsed)
             if inserted:
                 self.received_group_events += 1
+            if self.media_service is not None:
+                self.media_service.enqueue_event_media(group_id, parsed["message_id"], event)
             return {"action": "saved_group_msg", "inserted": inserted, "group_id": group_id}
 
         # 2) 管理员私聊指令

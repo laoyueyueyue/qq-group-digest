@@ -2,8 +2,10 @@
 import { computed, nextTick, onMounted, ref } from "vue";
 import { api } from "@/core/api";
 import { askAbout, evidence, collect, collectMessage, favoritesVersion } from "@/core/knowledge";
+import { normalizeMediaEntry } from "@/core/lightbox";
 import { store } from "@/core/store";
 import { formatTime, formatClock } from "@/core/time";
+import MediaThumbGrid from "./MediaThumbGrid.vue";
 
 const refInfo = evidence.value;
 const dialog = ref(null);
@@ -25,6 +27,20 @@ const offeredAll = computed(() => store.dashboard?.groups?.some(
   g => g.group_id === refInfo.group_id && g.allowed_senders?.length
 ));
 const label = computed(() => [refInfo.group_name, refInfo.sender_name, formatTime(refInfo.sent_at, store.activeTimeZone)].filter(Boolean).join(" · "));
+const contextGallery = computed(() =>
+  items.value.flatMap((m) =>
+    (m.media || [])
+      .map((item) =>
+        normalizeMediaEntry(item, {
+          sender_name: m.sender_name,
+          timestamp: m.timestamp,
+          group_id: m.group_id || refInfo.group_id,
+          message_id: m.message_id,
+        })
+      )
+      .filter(Boolean)
+  )
+);
 
 function centerTargetMessage() {
   const targetEl = dialog.value?.querySelector(".is-target");
@@ -116,6 +132,14 @@ onMounted(() => {
         <div v-if="m.reply_preview" class="small muted">↪ {{ m.reply_preview }}</div>
         <div v-if="m.id === refInfo.message_row && matchParts" class="kb-text">{{ matchParts[0] }}<mark>{{ refInfo.excerpt }}</mark>{{ matchParts[1] }}</div>
         <div v-else class="kb-text">{{ m.content }}</div>
+        <MediaThumbGrid
+          v-if="m.media?.length"
+          :media="m.media"
+          :gallery="contextGallery"
+          compact
+          :sender-name="m.sender_name"
+          :timestamp="m.timestamp"
+        />
       </div>
     </div>
   </dialog>

@@ -22,7 +22,7 @@ class FavoriteFields(BaseModel):
 
 
 class AddFavorite(FavoriteFields):
-    kind: Literal["message", "summary", "qa", "citation", "synthesis"]
+    kind: Literal["message", "summary", "qa", "citation", "synthesis", "media"]
     source_id: int = Field(gt=0)
     excerpt: str = Field(default="", max_length=50000)
     summary_revision: str = Field(default="", max_length=64)
@@ -39,6 +39,7 @@ def context(row_id: int, group_id: str, container: Container,
     items = container.db.messages.context(row_id, group_id, [] if include_all else allowed, radius)
     if not items:
         raise HTTPException(404, "原消息已清理或不在当前成员筛选范围内")
+    container.db.media.attach_to_messages(items, group_id=group_id)
     return {"items": items, "target": row_id, "filtered": bool(allowed and not include_all)}
 
 

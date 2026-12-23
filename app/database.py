@@ -7,6 +7,7 @@ from app.config import DB_PATH
 from app.storage.connection import SQLiteConnectionManager
 from app.storage.cursor_repo import CursorRepository
 from app.storage.knowledge_repo import KnowledgeRepository
+from app.storage.media_repo import MediaRepository
 from app.storage.message_repo import MessageRepository
 from app.storage.migrations import get_schema_version, run_migrations
 from app.storage.profile_repo import ProfileRepository
@@ -27,13 +28,16 @@ class Database:
         self, db_path: Path = DB_PATH, *,
         tz_name: str = DEFAULT_TIMEZONE,
         blocked_by_group: Callable[[], Dict[str, List[str]]] = dict,
+        media_dir: Optional[Path] = None,
     ):
         self.db_path = Path(db_path)
+        self.media_dir = Path(media_dir) if media_dir is not None else (self.db_path.parent / "media")
         self.conn_mgr = SQLiteConnectionManager(self.db_path)
         with self.conn_mgr.write() as conn:
             self.schema_version = run_migrations(conn, tz_name)
 
         self.knowledge = KnowledgeRepository(self.conn_mgr)
+        self.media = MediaRepository(self.conn_mgr)
         self.messages = MessageRepository(self.conn_mgr, blocked_by_group)
         self.summaries = SummaryRepository(self.conn_mgr)
         self.syntheses = SynthesisRepository(self.conn_mgr)
@@ -141,7 +145,9 @@ class Database:
         )
 
     def cleanup_old_messages(self, retention_days: int = 7) -> int:
-        return self.messages.cleanup_old_messages(retention_days=retention_days)
+        deleted = self.messages.cleanup_old_messages(retention_days=retention_days)
+        self.media.cleanup_orphaned_media(media_dir=self.media_dir)
+        return deleted
 
     def get_all_messages_for_export(self) -> List[Dict[str, Any]]:
         return self.messages.get_all_messages_for_export()

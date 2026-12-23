@@ -60,7 +60,14 @@ export function formatSourceText(text, keyword) {
   return s;
 }
 
+export function isBareImagePlaceholder(text) {
+  const c = String(text || "").trim();
+  if (!c) return true;
+  return /^(?:\s|\[图片[^\]]*\])+$/.test(c);
+}
+
 export function isNoiseMessage(m) {
+  if (Array.isArray(m?.media) && m.media.length > 0) return false;
   if (typeof m.is_noise === "boolean") return m.is_noise;
   const c = String(m.content || "").trim();
   if (!c) return true;

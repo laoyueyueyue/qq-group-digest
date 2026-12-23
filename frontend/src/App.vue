@@ -5,6 +5,7 @@ import { compareStore } from "./core/reading";
 import CompareDock from "./components/CompareDock.vue";
 import FavoriteEditor from "./components/FavoriteEditor.vue";
 import FeaturedHistoryModal from "./components/FeaturedHistoryModal.vue";
+import ImageLightbox from "./components/ImageLightbox.vue";
 import SourceContext from "./components/SourceContext.vue";
 import FavoritesView from "./views/FavoritesView.vue";
 import ProfileMiniCard from "./components/profiles/ProfileMiniCard.vue";
@@ -108,6 +109,7 @@ onMounted(async () => {
       @close="closeMemberHistoryModal"
     />
     <ProfileMiniCard />
+    <ImageLightbox />
     <ToastContainer />
   </div>
 </template>

@@ -1,6 +1,7 @@
 <script setup>
 import { ref, onMounted } from "vue";
 import { editor, favoritesVersion, kinds } from "@/core/knowledge";
+import { markMediaKept } from "@/core/lightbox";
 import { apiJson } from "@/core/api";
 import { showToast } from "@/core/store";
 
@@ -30,9 +31,11 @@ async function save() {
           excerpt: draft.excerpt, summary_revision: draft.summary_revision,
         });
     if (result.duplicate) {
+      if (draft.kind === "media" && draft.source_id) markMediaKept(draft.source_id);
       error.value = "这条内容已收藏。可在知识收藏中编辑原有备注和标签。";
       return;
     }
+    if (draft.kind === "media" && draft.source_id) markMediaKept(draft.source_id);
     favoritesVersion.value++;
     editor.value = null;
     showToast(draft.id ? "收藏已更新" : "已保存到知识收藏", "success");
@@ -53,7 +56,11 @@ async function save() {
         <span class="pill pill-info pill-compact">{{ kinds[draft.kind] }}</span>
       </header>
       <div class="kb-form">
-        <div class="kb-preview">{{ draft.preview || draft.content }}</div>
+        <div v-if="draft.kind === 'media' && draft.mediaUrl" class="kb-media-preview">
+          <img :src="draft.mediaUrl" alt="待收藏图片预览" />
+          <div class="small muted">{{ draft.preview || "收藏后将标记为永久保留，不随消息过期清理。" }}</div>
+        </div>
+        <div v-else class="kb-preview">{{ draft.preview || draft.content }}</div>
         <label>标题<input v-model="title" type="text" maxlength="160" required autofocus /></label>
         <div class="kb-row">
           <label>分类<input v-model="category" type="text" placeholder="如 实操经验" maxlength="64" /></label>

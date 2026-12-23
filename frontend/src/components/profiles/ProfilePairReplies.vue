@@ -1,12 +1,14 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ChatAvatar from "@/components/ChatAvatar.vue";
+import MediaThumbGrid from "@/components/MediaThumbGrid.vue";
 import { api } from "@/core/api";
 import { collectMessage, editor, evidence } from "@/core/knowledge";
+import { lightboxState, normalizeMediaEntry } from "@/core/lightbox";
 import { buildPairTimeline } from "@/core/pairChat";
 import { store } from "@/core/store";
 import { formatClock } from "@/core/time";
-import { formatSourceText } from "@/core/utils";
+import { formatSourceText, isBareImagePlaceholder } from "@/core/utils";
 
 const props = defineProps({
   groupId: { type: String, required: true },
@@ -56,6 +58,30 @@ const timelineEntries = computed(() =>
     timeZone: store.activeTimeZone,
   })
 );
+
+const pairGallery = computed(() => {
+  const out = [];
+  const seen = new Set();
+  const pushList = (list, sender, ts) => {
+    for (const raw of list || []) {
+      const item = normalizeMediaEntry(raw, { sender_name: sender, timestamp: ts, group_id: props.groupId });
+      if (!item) continue;
+      const key = item.id != null ? `id:${item.id}` : item.url;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+  };
+  for (const entry of timelineEntries.value) {
+    if (entry.showQuote && entry.item.target_media?.length) {
+      pushList(entry.item.target_media, entry.item.to_name, entry.item.target_timestamp);
+    }
+    if (entry.item.media?.length) {
+      pushList(entry.item.media, entry.item.from_name, entry.item.timestamp);
+    }
+  }
+  return out;
+});
 
 async function fetchReplies({ append = false } = {}) {
   if (!props.groupId || !props.memberA?.id || !props.memberB?.id) return;
@@ -125,8 +151,8 @@ function starReply(item) {
 }
 
 function onKeydown(evt) {
-  // 若上层已打开上下文/收藏弹窗或追问抽屉，让上层优先处理 Esc
-  if (evt.key === "Escape" && !evt.defaultPrevented && !evidence.value && !editor.value && !store.qaDrawer.open) {
+  // 若上层已打开灯箱、上下文/收藏弹窗或追问抽屉，让上层优先处理 Esc
+  if (evt.key === "Escape" && !evt.defaultPrevented && !lightboxState.open && !evidence.value && !editor.value && !store.qaDrawer.open) {
     emit("close");
   }
 }
@@ -293,10 +319,28 @@ watch(
                   <span class="prof-chat-quote-icon" aria-hidden="true">↪</span>
                   <span class="prof-chat-quote-text">{{ entry.displayQuote }}</span>
                 </button>
+                <MediaThumbGrid
+                  v-if="entry.showQuote && entry.item.target_media?.length"
+                  class="prof-chat-quote-media"
+                  :media="entry.item.target_media"
+                  :gallery="pairGallery"
+                  compact
+                  :sender-name="entry.item.to_name"
+                  :timestamp="entry.item.target_timestamp"
+                />
 
                 <div
+                  v-if="!(entry.item.media?.length && !keyword.trim() && isBareImagePlaceholder(entry.displayContent))"
                   class="prof-chat-text"
                   v-html="formatSourceText(entry.displayContent, keyword.trim())"
+                />
+                <MediaThumbGrid
+                  v-if="entry.item.media?.length"
+                  :media="entry.item.media"
+                  :gallery="pairGallery"
+                  compact
+                  :sender-name="entry.item.from_name"
+                  :timestamp="entry.item.timestamp"
                 />
               </div>
 

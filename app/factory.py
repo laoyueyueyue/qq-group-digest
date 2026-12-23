@@ -38,6 +38,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         container.backup_service.init_backup_anchor_if_needed()
+        await container.media_service.start()
         container.digest_scheduler.start()
         await container.onebot_hub.start_background_if_needed()
         cfg = container.config_manager.config
@@ -47,6 +48,7 @@ def create_app(
         finally:
             container.digest_scheduler.shutdown()
             await container.onebot_hub.stop_forward_client()
+            await container.media_service.stop()
             container.db.close()
 
     app = FastAPI(title="QQ 群聊智能总结助手", version=__version__, lifespan=lifespan)
