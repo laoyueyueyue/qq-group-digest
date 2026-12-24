@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import importlib.util
 import io
 import logging
 import shutil
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -42,6 +44,47 @@ def _module_installed(name: str) -> bool:
         return importlib.util.find_spec(name) is not None
     except Exception:
         return False
+
+
+def _is_cuda_runtime_available() -> bool:
+    """检查 ctranslate2 CUDA 设备与 cublas12 运行库是否真正可加载（避免 Windows 缺 cublas64_12.dll 导致推理崩溃或卡死）。"""
+    try:
+        import ctranslate2  # type: ignore
+
+        if int(ctranslate2.get_cuda_device_count()) <= 0:
+            return False
+    except Exception:
+        return False
+
+    try:
+        if sys.platform == "win32":
+            ctypes.WinDLL("cublas64_12.dll")
+        elif sys.platform.startswith("linux"):
+            ctypes.CDLL("libcublas.so.12")
+        else:
+            return False
+        return True
+    except OSError:
+        return False
+    except Exception:
+        return False
+
+
+def _is_cuda_runtime_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return any(
+        token in msg
+        for token in (
+            "cublas",
+            "cudnn",
+            "cuda",
+            "cublas64",
+            "libcublas",
+            "libcudnn",
+            "cannot be loaded",
+            "out of memory",
+        )
+    )
 
 
 def _make_silent_wav_bytes(duration_sec: float = 0.5, sample_rate: int = 16000) -> bytes:
@@ -228,6 +271,8 @@ class ASRService:
         self._model_lock = threading.Lock()
         self._whisper_sig: Optional[Tuple[str, str, str]] = None
         self._whisper_model: Any = None
+        self._whisper_device: str = "cpu"
+        self._forced_cpu_fallback: bool = False
         self._sherpa_sig: Optional[Tuple[str, str]] = None
         self._sherpa_recognizer: Any = None
 
@@ -486,19 +531,37 @@ class ASRService:
 
     # ---------- 本地离线引擎 ----------
 
-    def _get_faster_whisper_model(self, cfg: ASRConfig) -> Any:
+    def _get_faster_whisper_model(self, cfg: ASRConfig, *, force_cpu: bool = False) -> Tuple[Any, str]:
         if not _module_installed("faster_whisper"):
             raise ASRUnavailableError(
                 "尚未安装本地转写依赖 faster-whisper。请运行 `pip install faster-whisper` 后重试，或切换为 OpenAI 兼容 API 模式。"
             )
         model_name = (cfg.local_model or "small").strip() or "small"
-        device = (cfg.local_device or "auto").strip()
+        requested_device = (cfg.local_device or "auto").strip().lower()
         compute_type = (cfg.local_compute_type or "int8").strip()
-        sig = (model_name, device, compute_type)
+
+        effective_device = requested_device
+        effective_compute = compute_type
+        if force_cpu or self._forced_cpu_fallback or requested_device == "cpu":
+            effective_device = "cpu"
+            if effective_compute == "float16":
+                effective_compute = "int8"
+        elif requested_device in ("auto", "cuda"):
+            if _is_cuda_runtime_available():
+                effective_device = "cuda"
+            else:
+                logger.info(
+                    "检测到系统缺少 CUDA 12 运行库 (cublas64_12.dll)，faster-whisper 自动使用 CPU int8 推理"
+                )
+                effective_device = "cpu"
+                if effective_compute == "float16":
+                    effective_compute = "int8"
+
+        sig = (model_name, effective_device, effective_compute)
 
         with self._model_lock:
             if self._whisper_model is not None and self._whisper_sig == sig:
-                return self._whisper_model
+                return self._whisper_model, self._whisper_device
             from faster_whisper import WhisperModel  # type: ignore
 
             fw_dir = self.models_dir / "faster-whisper"
@@ -507,20 +570,29 @@ class ASRService:
             logger.info(
                 "正在加载本地 faster-whisper 模型 (model=%s, device=%s, compute_type=%s, dir=%s)",
                 model_name,
-                device,
-                compute_type,
+                effective_device,
+                effective_compute,
                 fw_dir,
             )
+            loaded_device = effective_device
             try:
                 model = WhisperModel(
                     model_name,
-                    device=device,
-                    compute_type=compute_type,
+                    device=effective_device,
+                    compute_type=effective_compute,
                     download_root=str(fw_dir),
                 )
             except Exception as exc:
-                if device != "cpu":
-                    logger.warning("faster-whisper 初始化 (%s/%s) 失败，降级 CPU int8: %s", device, compute_type, exc)
+                if effective_device != "cpu":
+                    logger.warning(
+                        "faster-whisper 初始化 (%s/%s) 失败，降级 CPU int8: %s",
+                        effective_device,
+                        effective_compute,
+                        exc,
+                    )
+                    loaded_device = "cpu"
+                    sig = (model_name, "cpu", "int8")
+                    self._forced_cpu_fallback = True
                     model = WhisperModel(
                         model_name,
                         device="cpu",
@@ -531,12 +603,14 @@ class ASRService:
                     raise ASRUnavailableError(f"加载 faster-whisper 模型失败：{exc}") from exc
             self._whisper_model = model
             self._whisper_sig = sig
+            self._whisper_device = loaded_device
             logger.info(
-                "本地 faster-whisper 模型就绪 (model=%s, 耗时=%dms)",
+                "本地 faster-whisper 模型就绪 (model=%s, device=%s, 耗时=%dms)",
                 model_name,
+                loaded_device,
                 int((time.perf_counter() - t_load) * 1000),
             )
-            return model
+            return model, loaded_device
 
     def _get_sherpa_recognizer(self, cfg: ASRConfig) -> Any:
         if not _module_installed("sherpa_onnx"):
@@ -573,7 +647,9 @@ class ASRService:
             )
             return rec
 
-    def _transcribe_local_sync(self, audio_path: Path, cfg: ASRConfig) -> Tuple[str, str]:
+    def _transcribe_local_sync(
+        self, audio_path: Path, cfg: ASRConfig, *, vad_filter: bool = True
+    ) -> Tuple[str, str]:
         if self._local_transcribe_fn is not None:
             return self._local_transcribe_fn(audio_path, cfg)
 
@@ -601,18 +677,37 @@ class ASRService:
                 if tmp_wav is not None:
                     tmp_wav.unlink(missing_ok=True)
 
-        # 默认 faster-whisper
-        model = self._get_faster_whisper_model(cfg)
+        # 默认 faster-whisper（含推理期 CUDA DLL 缺失自动驱逐并降级 CPU 重试保护）
+        model, loaded_device = self._get_faster_whisper_model(cfg)
         lang = (cfg.language or "").strip() or None
         audio_input = _decode_audio_for_whisper(audio_path)
-        segments, _info = model.transcribe(
-            audio_input,
-            language=lang,
-            vad_filter=True,
-            beam_size=5,
-        )
-        parts = [str(getattr(seg, "text", "") or "").strip() for seg in segments]
-        text = "".join(parts).strip()
+
+        def _run_whisper(target_model: Any) -> str:
+            segments, _info = target_model.transcribe(
+                audio_input,
+                language=lang,
+                vad_filter=vad_filter,
+                beam_size=5,
+            )
+            parts = [str(getattr(seg, "text", "") or "").strip() for seg in segments]
+            return "".join(parts).strip()
+
+        try:
+            text = _run_whisper(model)
+        except Exception as exc:
+            if loaded_device != "cpu" and _is_cuda_runtime_error(exc):
+                logger.warning(
+                    "faster-whisper CUDA 推理异常 (%s)，驱逐损坏模型并自动降级 CPU int8 重试",
+                    exc,
+                )
+                with self._model_lock:
+                    self._whisper_model = None
+                    self._whisper_sig = None
+                    self._forced_cpu_fallback = True
+                cpu_model, _ = self._get_faster_whisper_model(cfg, force_cpu=True)
+                text = _run_whisper(cpu_model)
+            else:
+                raise
         return text, f"local:faster-whisper/{cfg.local_model or 'small'}"
 
     # ---------- OpenAI 兼容 API ----------
@@ -999,13 +1094,15 @@ class ASRService:
                 "message": f"语音转写 API 连通成功（{model_label}，耗时 {dur_ms}ms）",
             }
 
-        # 本地离线引擎测试
+        # 本地离线引擎测试（关闭 VAD 确保真实触发底层推理核，提前暴露 CUDA 缺库等问题）
         tmp_path: Optional[Path] = None
         try:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
                 tmp_path = Path(tf.name)
                 tf.write(wav_bytes)
-            text, model_label = await asyncio.to_thread(self._transcribe_local_sync, tmp_path, cfg)
+            text, model_label = await asyncio.to_thread(
+                self._transcribe_local_sync, tmp_path, cfg, vad_filter=False
+            )
             dur_ms = int((time.perf_counter() - t0) * 1000)
             return {
                 "ok": True,

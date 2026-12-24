@@ -533,6 +533,70 @@ def test_whisper_audio_decoder_returns_16k_float32_bypassing_pyav_metadata_error
     assert len(arr) == 8000
 
 
+def test_faster_whisper_auto_falls_back_to_cpu_when_cublas_missing_or_fails_at_runtime(
+    tmp_path: Path, monkeypatch
+):
+    c = AppContainer.from_root(tmp_path)
+    try:
+        wav_path = tmp_path / "voice.wav"
+        wav_path.write_bytes(_make_wav(duration_sec=0.5, sample_rate=16000))
+        cfg = ASRConfig(
+            mode="local",
+            local_engine="faster_whisper",
+            local_model="small",
+            local_device="auto",
+            local_compute_type="float16",
+            language="zh",
+        )
+
+        # 场景 1：缺少 cublas64_12.dll 时，device="auto" 启动前即直切 CPU int8
+        loaded_devices: List[Tuple[str, str]] = []
+
+        class _FakeSeg:
+            def __init__(self, text: str):
+                self.text = text
+
+        class _FakeModel:
+            def __init__(self, model_name, *, device, compute_type, download_root):
+                self.device = device
+                self.compute_type = compute_type
+                loaded_devices.append((device, compute_type))
+
+            def transcribe(self, audio_input, **kwargs):
+                if self.device == "cuda":
+                    raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+                return [_FakeSeg("CPU 降级转写成功")], None
+
+        import sys as _sys
+        import types as _types
+
+        fake_fw = _types.ModuleType("faster_whisper")
+        fake_fw.WhisperModel = _FakeModel
+        monkeypatch.setitem(_sys.modules, "faster_whisper", fake_fw)
+        monkeypatch.setattr(asr_mod, "_module_installed", lambda name: name == "faster_whisper")
+        monkeypatch.setattr(asr_mod, "_is_cuda_runtime_available", lambda: False)
+
+        asr1 = ASRService(c.config_manager, c.db, c.paths.media_dir, c.paths.models_dir)
+        text1, _ = asr1._transcribe_local_sync(wav_path, cfg)
+        assert text1 == "CPU 降级转写成功"
+        assert loaded_devices == [("cpu", "int8")]
+
+        # 场景 2：即使初始误判 CUDA 可用、推理期才抛出 cublas 缺库异常，也能自动驱逐损坏实例并切 CPU 重试成功
+        loaded_devices.clear()
+        monkeypatch.setattr(asr_mod, "_is_cuda_runtime_available", lambda: True)
+        asr2 = ASRService(c.config_manager, c.db, c.paths.media_dir, c.paths.models_dir)
+        text2, _ = asr2._transcribe_local_sync(wav_path, cfg)
+        assert text2 == "CPU 降级转写成功"
+        assert loaded_devices == [("cuda", "float16"), ("cpu", "int8")]
+        assert asr2._forced_cpu_fallback is True
+        # 后续请求直接命中 CPU 缓存，不再重试 CUDA
+        text3, _ = asr2._transcribe_local_sync(wav_path, cfg)
+        assert text3 == "CPU 降级转写成功"
+        assert loaded_devices == [("cuda", "float16"), ("cpu", "int8")]
+    finally:
+        c.db.close()
+
+
 def test_asr_queue_distinguishes_queued_vs_transcribing_and_batch_status_api(tmp_path: Path):
     app = create_app(root_dir=tmp_path)
     with TestClient(app) as client:
