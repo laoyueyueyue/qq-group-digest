@@ -5,6 +5,7 @@ import ctypes
 import importlib.util
 import io
 import logging
+import os
 import shutil
 import struct
 import sys
@@ -46,8 +47,90 @@ def _module_installed(name: str) -> bool:
         return False
 
 
+_CUDA_DLL_DIR_HANDLES: List[Any] = []
+_CUDA_DLL_REGISTERED: bool = False
+
+
+def _register_windows_cuda_dll_dirs() -> List[str]:
+    """
+    在 Windows 上自动探测已安装的 CUDA 12 Toolkit（如 C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.x\\bin）
+    及当前 Python 环境内的 nvidia/*/bin，补注册 DLL 搜索目录，解决新装 CUDA 未进当前进程 PATH 的问题。
+    """
+    global _CUDA_DLL_REGISTERED
+    if sys.platform != "win32" or _CUDA_DLL_REGISTERED:
+        return []
+    _CUDA_DLL_REGISTERED = True
+
+    candidate_dirs: List[Path] = []
+    # 1) 环境变量 CUDA_PATH / CUDA_PATH_V12_*
+    for env_key, env_val in sorted(os.environ.items(), reverse=True):
+        if not env_val:
+            continue
+        if env_key == "CUDA_PATH" or env_key.startswith("CUDA_PATH_V12"):
+            candidate_dirs.append(Path(env_val) / "bin")
+
+    # 2) Windows 标准 CUDA 12 安装路径（按版本倒序优先最新 v12.x）
+    cuda_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+    if cuda_root.is_dir():
+        for child in sorted(cuda_root.glob("v12*"), reverse=True):
+            candidate_dirs.append(child / "bin")
+
+    # 3) 可选 cuDNN 安装目录与当前 venv nvidia pip 包目录
+    cudnn_root = Path(r"C:\Program Files\NVIDIA\CUDNN")
+    if cudnn_root.is_dir():
+        for child in sorted(cudnn_root.glob("v9*"), reverse=True):
+            for sub in sorted((child / "bin").glob("12*"), reverse=True):
+                candidate_dirs.append(sub)
+            candidate_dirs.append(child / "bin")
+
+    venv_nvidia = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
+    if venv_nvidia.is_dir():
+        for bin_dir in sorted(venv_nvidia.glob("*/bin")):
+            candidate_dirs.append(bin_dir)
+
+    added: List[str] = []
+    seen: set[str] = set()
+    cur_path = os.environ.get("PATH", "")
+    cur_parts_low = {p.strip().lower() for p in cur_path.split(os.pathsep) if p.strip()}
+
+    for d in candidate_dirs:
+        try:
+            if not d.is_dir():
+                continue
+            resolved = str(d.resolve())
+        except OSError:
+            continue
+        low = resolved.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        has_cuda_dll = any(
+            (Path(resolved) / fname).is_file()
+            for fname in ("cublas64_12.dll", "cublasLt64_12.dll", "cudnn_ops64_9.dll")
+        )
+        if not has_cuda_dll:
+            continue
+        if hasattr(os, "add_dll_directory"):
+            try:
+                _CUDA_DLL_DIR_HANDLES.append(os.add_dll_directory(resolved))
+            except OSError:
+                pass
+        if low not in cur_parts_low:
+            cur_path = resolved + os.pathsep + cur_path if cur_path else resolved
+            cur_parts_low.add(low)
+        added.append(resolved)
+
+    if added:
+        os.environ["PATH"] = cur_path
+        logger.info("已自动发现并注册 CUDA 12 运行库目录: %s", ", ".join(added))
+    return added
+
+
 def _is_cuda_runtime_available() -> bool:
     """检查 ctranslate2 CUDA 设备与 cublas12 运行库是否真正可加载（避免 Windows 缺 cublas64_12.dll 导致推理崩溃或卡死）。"""
+    if sys.platform == "win32":
+        _register_windows_cuda_dll_dirs()
+
     try:
         import ctranslate2  # type: ignore
 
@@ -323,6 +406,18 @@ class ASRService:
             "transcoders": {
                 "ffmpeg": ffmpeg_ok,
                 "pilk": pilk_ok,
+            },
+            "cuda": {
+                "available": _is_cuda_runtime_available(),
+                "active_device": (
+                    self._whisper_device
+                    if self._whisper_model is not None
+                    else (
+                        "cuda"
+                        if (cfg.local_device != "cpu" and not self._forced_cpu_fallback and _is_cuda_runtime_available())
+                        else "cpu"
+                    )
+                ),
             },
         }
 
@@ -1104,13 +1199,15 @@ class ASRService:
                 self._transcribe_local_sync, tmp_path, cfg, vad_filter=False
             )
             dur_ms = int((time.perf_counter() - t0) * 1000)
+            dev_tag = "CUDA GPU" if self._whisper_device == "cuda" else "CPU"
             return {
                 "ok": True,
                 "mode": "local",
                 "model": model_label,
+                "device": self._whisper_device,
                 "duration_ms": dur_ms,
                 "text_preview": text[:120],
-                "message": f"本地离线引擎就绪（{model_label}，试跑耗时 {dur_ms}ms）",
+                "message": f"本地离线引擎就绪（{model_label} · {dev_tag}，试跑耗时 {dur_ms}ms）",
             }
         finally:
             if tmp_path is not None:

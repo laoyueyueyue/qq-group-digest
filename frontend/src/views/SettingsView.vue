@@ -682,6 +682,13 @@ onMounted(() => {
         <span class="pill pill-compact" :class="asrStatus.engines?.faster_whisper?.installed ? 'status-ok' : 'pill-warn'">
           faster-whisper：{{ asrStatus.engines?.faster_whisper?.installed ? "已就绪" : "未安装" }}
         </span>
+        <span
+          v-if="asrStatus.cuda"
+          class="pill pill-compact"
+          :class="asrStatus.cuda.available ? 'status-ok' : 'pill-info'"
+        >
+          CUDA GPU：{{ asrStatus.cuda.available ? `已就绪 (${asrStatus.cuda.active_device === 'cpu' ? '当前选 CPU' : 'GPU 加速'})` : "未检测到(自动用 CPU)" }}
+        </span>
         <span class="pill pill-compact" :class="asrStatus.engines?.sherpa_onnx?.ready ? 'status-ok' : 'pill-info'">
           sherpa-onnx：{{ asrStatus.engines?.sherpa_onnx?.installed ? (asrStatus.engines?.sherpa_onnx?.model_ready ? "已就绪" : "已装包·待放模型") : "未安装" }}
         </span>
