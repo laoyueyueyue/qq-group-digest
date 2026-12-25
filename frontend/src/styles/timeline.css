@@ -6,7 +6,7 @@
 }
 .source-pane.modal-mode {
   gap: 0;
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
 }
 
@@ -88,7 +88,7 @@
   border: none;
   border-radius: 0;
   box-shadow: none;
-  flex: 1 1 0;
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   overflow-anchor: none;
@@ -255,6 +255,7 @@
   overflow-y: hidden;
   padding: 1px 0 2px;
   scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
 }
 .jump-chips-track::-webkit-scrollbar {
   height: 5px;

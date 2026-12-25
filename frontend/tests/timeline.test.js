@@ -243,7 +243,7 @@ test("工具栏具备 30vh 高度护栏、单行横滚轨道及右侧统计防�
   assert.match(toolbarRule, /flex-shrink:\s*0/);
 
   const modalTimelineRule = ruleOf(".source-pane.modal-mode .source-timeline");
-  assert.match(modalTimelineRule, /flex:\s*1 1 0/);
+  assert.match(modalTimelineRule, /flex:\s*1 1 auto/);
   assert.match(modalTimelineRule, /min-height:\s*0/);
 
   const countTagRule = ruleOf(".source-count-tag");

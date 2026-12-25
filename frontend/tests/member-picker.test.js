@@ -127,6 +127,6 @@ test("成员选择弹窗固定区块禁止压缩，已选标签区防裁切且�
   assert.match(ruleOf(".mp-chip-label"), /text-overflow:\s*ellipsis/);
 
   const listRule = ruleOf(".mp-member-list");
-  assert.match(listRule, /flex:\s*1 1 0/);
+  assert.match(listRule, /flex:\s*1 1 auto/);
   assert.match(listRule, /min-height:\s*180px/);
 });
