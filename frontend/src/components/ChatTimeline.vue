@@ -32,8 +32,12 @@ const emit = defineEmits(["update:includeAll", "pullGap", "older"]);
 const keyword = ref("");
 const senderFilter = ref("");
 const hideNoise = ref(!props.singleSender);
+const onlyMedia = ref(false);
 const sortOrder = ref("asc");
 const jumpFloorInput = ref("");
+const jumpNavExpanded = ref(false);
+const selectedJumpDay = ref("");
+const activeHourAnchor = ref("");
 const timelineEl = ref(null);
 const failedAvatars = ref(new Set());
 // 点击箭头时跳到边界，手动翻页时才保留当前消息的位置。
@@ -46,7 +50,11 @@ watch(
   () => {
     keyword.value = "";
     senderFilter.value = "";
+    onlyMedia.value = false;
     jumpFloorInput.value = "";
+    jumpNavExpanded.value = false;
+    selectedJumpDay.value = "";
+    activeHourAnchor.value = "";
   }
 );
 
@@ -62,9 +70,14 @@ watch(
 
 const senderCounts = computed(() => buildSenderCounts(props.items));
 
+const mediaMsgCount = computed(() =>
+  (props.items || []).reduce((sum, m) => sum + (Array.isArray(m?.media) && m.media.length > 0 ? 1 : 0), 0)
+);
+
 const filteredItems = computed(() => {
   const kw = keyword.value.trim().toLowerCase();
   return (props.items || []).filter((m) => {
+    if (onlyMedia.value && !(Array.isArray(m.media) && m.media.length > 0)) return false;
     if (hideNoise.value && isNoiseMessage(m)) return false;
     if (senderFilter.value && m.sender_name !== senderFilter.value) return false;
     if (kw) {
@@ -82,11 +95,12 @@ const filteredItems = computed(() => {
 const timelineModel = computed(() => {
   const tz = store.activeTimeZone;
   const filtered = filteredItems.value;
-  if (!filtered.length) return { count: 0, hours: [], blocks: [], allMedia: [] };
+  if (!filtered.length) return { count: 0, dayCount: 0, useDayNav: false, days: [], hours: [], blocks: [], allMedia: [] };
 
   const ordered = sortOrder.value === "desc" ? [...filtered].reverse() : filtered;
 
   const daySet = new Set();
+  const dayCounts = new Map();
   const hourCounts = new Map();
   const hourKeyOf = (ts) => {
     const p = getDatePartsInTz(ts, tz);
@@ -99,12 +113,49 @@ const timelineModel = computed(() => {
     const info = hourKeyOf(m.timestamp);
     if (!hourCounts.has(info.key)) hourCounts.set(info.key, { ...info, count: 0 });
     hourCounts.get(info.key).count += 1;
+
+    if (!dayCounts.has(info.day)) {
+      dayCounts.set(info.day, {
+        day: info.day,
+        md: info.md,
+        count: 0,
+        anchorId: `${props.idPrefix}-hour-${info.key}`,
+        hours: [],
+      });
+    }
+    dayCounts.get(info.day).count += 1;
   }
 
-  const multiDay = daySet.size > 1;
-  const hours = Array.from(hourCounts.values()).map((h) => ({
-    anchorId: `${props.idPrefix}-hour-${h.key}`,
-    label: multiDay ? `${h.md} ${h.hour}时 (${h.count})` : `${h.hour}时 (${h.count})`,
+  const dayCount = daySet.size;
+  const multiDay = dayCount > 1;
+  const useDayNav = dayCount >= 3;
+  const hours = Array.from(hourCounts.values()).map((h) => {
+    const anchorId = `${props.idPrefix}-hour-${h.key}`;
+    const dayEntry = dayCounts.get(h.day);
+    if (dayEntry) {
+      dayEntry.hours.push({
+        key: h.key,
+        hour: h.hour,
+        count: h.count,
+        anchorId,
+        label: `${h.hour}时 (${h.count})`,
+      });
+    }
+    return {
+      key: h.key,
+      day: h.day,
+      anchorId,
+      label: multiDay ? `${h.md} ${h.hour}时 (${h.count})` : `${h.hour}时 (${h.count})`,
+    };
+  });
+
+  const days = Array.from(dayCounts.values()).map((d) => ({
+    day: d.day,
+    md: d.md,
+    count: d.count,
+    anchorId: d.anchorId,
+    label: `${d.md} (${d.count})`,
+    hours: d.hours,
   }));
 
   const canFillGap = Boolean(props.groupId && /^\d+$/.test(String(props.groupId)) && props.onebotConnected);
@@ -222,7 +273,20 @@ const timelineModel = computed(() => {
   }
   flushGroup();
 
-  return { count: filtered.length, hours, blocks, allMedia };
+  return { count: filtered.length, dayCount, useDayNav, days, hours, blocks, allMedia };
+});
+
+const mainJumpItems = computed(() =>
+  timelineModel.value.useDayNav ? timelineModel.value.days : timelineModel.value.hours
+);
+
+const showJumpNav = computed(
+  () => !props.singleSender && !props.expired && mainJumpItems.value.length >= 2
+);
+
+const selectedDayObj = computed(() => {
+  if (!timelineModel.value.useDayNav || !selectedJumpDay.value) return null;
+  return timelineModel.value.days.find((d) => d.day === selectedJumpDay.value) || null;
 });
 
 function toggleSenderFilter(senderName) {
@@ -260,8 +324,34 @@ function scrollAndFlash(el) {
 }
 
 function jumpToHour(anchorId) {
-  const target = document.getElementById(anchorId);
+  if (!anchorId) return;
+  const target =
+    timelineEl.value?.querySelector(`[id="${anchorId}"]`) ||
+    (typeof document !== "undefined" ? document.getElementById(anchorId) : null);
   if (target) scrollAndFlash(target);
+}
+
+function jumpToDay(dayItem) {
+  if (!dayItem) return;
+  selectedJumpDay.value = dayItem.day;
+  activeHourAnchor.value = dayItem.anchorId;
+  jumpToHour(dayItem.anchorId);
+}
+
+function selectHourJump(hourItem) {
+  if (!hourItem) return;
+  activeHourAnchor.value = hourItem.anchorId;
+  jumpToHour(hourItem.anchorId);
+}
+
+function onChipTrackWheel(ev) {
+  const el = ev.currentTarget;
+  if (!el || jumpNavExpanded.value) return;
+  if (el.scrollWidth <= el.clientWidth) return;
+  if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+    el.scrollLeft += ev.deltaY;
+    ev.preventDefault();
+  }
 }
 
 function jumpToFloor() {
@@ -409,10 +499,10 @@ defineExpose({
         v-if="!singleSender"
         v-model="keyword"
         type="text"
+        class="source-search-input"
         placeholder="🔍 在原文中搜索关键词（实时高亮）..."
-        style="flex: 1; min-width: 170px;"
       />
-      <select v-if="!singleSender" v-model="senderFilter" style="max-width: 195px;">
+      <select v-if="!singleSender" v-model="senderFilter" class="source-sender-select">
         <option value="">全部群友 ({{ items.length }} 条)</option>
         <option v-for="s in senderCounts" :key="s.name" :value="s.name">
           {{ s.name }} ({{ s.count }} 条)
@@ -444,6 +534,13 @@ defineExpose({
         <input v-model="hideNoise" type="checkbox" />
         <span>隐藏噪音</span>
       </label>
+      <label
+        class="checkbox-label small"
+        title="仅本地筛选包含图片或语音附件的消息"
+      >
+        <input v-model="onlyMedia" type="checkbox" />
+        <span>仅看含图/语音<template v-if="mediaMsgCount"> ({{ mediaMsgCount }})</template></span>
+      </label>
       <span v-if="senderWhitelistActive" class="pill pill-info pill-compact">
         {{ includeAll ? "白名单已临时关闭" : `🛡️ 仅看白名单 ${allowedSenders.length} 人 · 含引用摘要` }}
       </span>
@@ -460,21 +557,80 @@ defineExpose({
         <span>{{ blockedCount ? "临时取消仅看" : "临时看全员" }}</span>
       </label>
       <span v-if="blockedCount" class="blocked-count" title="已屏蔽的发言与引用摘要不显示">已屏蔽 {{ blockedCount }} 人</span>
-      <span v-if="!singleSender" class="muted small">
+      <span v-if="!singleSender" class="muted small source-count-tag">
         {{ expired ? "已过期清理" : `显示 ${timelineModel.count} / ${items.length} 条` }}
       </span>
 
-      <div v-if="!singleSender && timelineModel.hours.length >= 2 && !expired" class="hour-jump-bar">
-        <span class="hour-jump-label">🕒 按时段直达：</span>
-        <button
-          v-for="h in timelineModel.hours"
-          :key="h.anchorId"
-          type="button"
-          class="hour-chip"
-          @click="jumpToHour(h.anchorId)"
+      <div v-if="showJumpNav" class="hour-jump-bar" :class="{ 'is-expanded': jumpNavExpanded }">
+        <div class="hour-jump-row">
+          <span class="hour-jump-label">
+            {{ timelineModel.useDayNav ? "📅 按日期直达：" : "🕒 按时段直达：" }}
+          </span>
+          <div class="jump-chips-track" @wheel="onChipTrackWheel">
+            <template v-if="timelineModel.useDayNav">
+              <button
+                v-for="d in timelineModel.days"
+                :key="d.day"
+                type="button"
+                class="hour-chip"
+                :class="{ 'is-active': selectedJumpDay === d.day }"
+                :aria-pressed="selectedJumpDay === d.day"
+                :title="`跳至 ${d.day} 首条消息（共 ${d.count} 条），并展开该日小时时段`"
+                @click="jumpToDay(d)"
+              >
+                {{ d.label }}
+              </button>
+            </template>
+            <template v-else>
+              <button
+                v-for="h in timelineModel.hours"
+                :key="h.anchorId"
+                type="button"
+                class="hour-chip"
+                :class="{ 'is-active': activeHourAnchor === h.anchorId }"
+                @click="selectHourJump(h)"
+              >
+                {{ h.label }}
+              </button>
+            </template>
+          </div>
+          <button
+            v-if="mainJumpItems.length > 6"
+            type="button"
+            class="jump-expand-btn"
+            :aria-expanded="jumpNavExpanded"
+            @click="jumpNavExpanded = !jumpNavExpanded"
+          >
+            {{ jumpNavExpanded ? "收起 ▴" : `展开全部 (${mainJumpItems.length}) ▾` }}
+          </button>
+        </div>
+
+        <div
+          v-if="selectedDayObj && selectedDayObj.hours.length >= 2"
+          class="hour-jump-row is-sub-hours"
         >
-          {{ h.label }}
-        </button>
+          <span class="hour-jump-label">🕒 {{ selectedDayObj.md }} 时段：</span>
+          <div class="jump-chips-track" @wheel="onChipTrackWheel">
+            <button
+              v-for="h in selectedDayObj.hours"
+              :key="h.anchorId"
+              type="button"
+              class="hour-chip is-hour-sub"
+              :class="{ 'is-active': activeHourAnchor === h.anchorId }"
+              @click="selectHourJump(h)"
+            >
+              {{ h.label }}
+            </button>
+          </div>
+          <button
+            type="button"
+            class="jump-expand-btn"
+            title="收起该日小时导航"
+            @click="selectedJumpDay = ''"
+          >
+            收起时段 ✕
+          </button>
+        </div>
       </div>
     </div>
 
@@ -500,7 +656,7 @@ defineExpose({
       </div>
 
       <div v-else-if="!timelineModel.blocks.length" class="empty-state" style="padding: 44px 16px;">
-        没有匹配当前筛选条件的聊天消息，试试清空搜索词或取消“隐藏噪音”。
+        没有匹配当前筛选条件的聊天消息，试试清空搜索词或取消“隐藏噪音 / 仅看含图/语音”。
       </div>
 
       <template v-else>

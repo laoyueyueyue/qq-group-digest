@@ -229,3 +229,138 @@ test("正倒序滚轮方向触发更早加载，前置补入 100 条时当前阅
   vm.onTimelineScroll();
   assert.equal(emitted.length, 2);
 });
+
+test("工具栏具备 30vh 高度护栏、单行横滚轨道及右侧统计防裁切样式", () => {
+  const css = readFileSync(fileURLToPath(new URL("../src/styles/timeline.css", import.meta.url)), "utf8");
+  const ruleOf = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return css.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{[^}]*\\}`))?.[0] || "";
+  };
+
+  const toolbarRule = ruleOf(".source-toolbar");
+  assert.match(toolbarRule, /max-height:\s*30vh/);
+  assert.match(toolbarRule, /overflow-y:\s*auto/);
+  assert.match(toolbarRule, /flex-shrink:\s*0/);
+
+  const modalTimelineRule = ruleOf(".source-pane.modal-mode .source-timeline");
+  assert.match(modalTimelineRule, /flex:\s*1 1 0/);
+  assert.match(modalTimelineRule, /min-height:\s*0/);
+
+  const countTagRule = ruleOf(".source-count-tag");
+  assert.match(countTagRule, /white-space:\s*nowrap/);
+  assert.match(countTagRule, /flex-shrink:\s*0/);
+
+  const trackRule = ruleOf(".jump-chips-track");
+  assert.match(trackRule, /flex-wrap:\s*nowrap/);
+  assert.match(trackRule, /overflow-x:\s*auto/);
+});
+
+test("跨度 >= 3 天自动按日期聚合直达并支持展开单日小时，<= 2 天保留按小时直达，支持仅看含图/语音过滤", async (t) => {
+  // 构造跨 5 天（每天 3 个不同小时）的消息，并混入图片和语音附件
+  const baseTs = Date.UTC(2026, 9, 1, 1, 0, 0) / 1000; // 2026-10-01 09:00 Asia/Shanghai
+  const multiDayItems = [];
+  let seq = 1;
+  for (let d = 0; d < 5; d += 1) {
+    for (let h = 0; h < 3; h += 1) {
+      const id = seq++;
+      multiDayItems.push({
+        id,
+        message_id: `md_${id}`,
+        floor: id,
+        sender_id: "10001",
+        sender_name: "群友A",
+        timestamp: baseTs + d * 86400 + h * 3600,
+        content: `第 ${d + 1} 天第 ${h + 1} 时段消息`,
+        media:
+          id === 2
+            ? [{ id: 901, media_type: "image", url: "/api/media/files/901" }]
+            : id === 8
+              ? [{ id: 902, media_type: "audio", url: "/api/media/files/902", playable: true }]
+              : [],
+      });
+    }
+  }
+
+  const { vm, props } = await mountTimelineSetup(t, {
+    items: multiDayItems,
+    singleSender: false,
+    idPrefix: "mdl",
+  });
+
+  // >= 3 天：自动按日期聚合
+  assert.equal(vm.timelineModel.value.dayCount, 5);
+  assert.equal(vm.timelineModel.value.useDayNav, true);
+  assert.equal(vm.timelineModel.value.days.length, 5);
+  assert.equal(vm.timelineModel.value.days[0].label, "10-01 (3)");
+  assert.equal(vm.timelineModel.value.days[0].hours.length, 3);
+  assert.equal(vm.selectedDayObj.value, null);
+
+  // 点击某日：高亮该日并按需展开该日小时列表，锚点指向该日首条气泡
+  const day3 = vm.timelineModel.value.days[2];
+  vm.jumpToDay(day3);
+  assert.equal(vm.selectedJumpDay.value, day3.day);
+  assert.equal(vm.selectedDayObj.value?.day, day3.day);
+  assert.equal(vm.selectedDayObj.value?.hours.length, 3);
+  assert.equal(vm.activeHourAnchor.value, day3.anchorId);
+  const allBubbles = vm.timelineModel.value.blocks
+    .filter((b) => b.kind === "group")
+    .flatMap((b) => b.data.bubbles);
+  assert.ok(allBubbles.some((b) => b.anchorId === day3.anchorId));
+
+  // 仅看含图/语音本地过滤（0 请求）
+  assert.equal(vm.mediaMsgCount.value, 2);
+  vm.onlyMedia.value = true;
+  assert.equal(vm.timelineModel.value.count, 2);
+  assert.equal(vm.timelineModel.value.useDayNav, false); // 过滤后仅剩 2 天 -> 自动切回小时模式
+  assert.equal(vm.selectedDayObj.value, null); // 不存在的选中日自动收起
+
+  // <= 2 天场景：直接按小时直达
+  vm.onlyMedia.value = false;
+  props.items = multiDayItems.slice(0, 6); // 仅前 2 天
+  assert.equal(vm.timelineModel.value.dayCount, 2);
+  assert.equal(vm.timelineModel.value.useDayNav, false);
+  assert.equal(vm.timelineModel.value.hours.length, 6);
+});
+
+test("ChatTimeline SSR 渲染多天日期导航、两天小时导航与仅看含图/语音控件", async (t) => {
+  const server = await createServer({
+    root,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => server.close());
+
+  const { createSSRApp } = await import("vue");
+  const { renderToString } = await import("vue/server-renderer");
+  const { default: ChatTimeline } = await server.ssrLoadModule("/src/components/ChatTimeline.vue");
+
+  const baseTs = Date.UTC(2026, 9, 1, 2, 0, 0) / 1000;
+  const makeDayMsg = (idx, dayOffset, hourOffset = 0) => ({
+    id: idx,
+    message_id: `ssr_${idx}`,
+    floor: idx,
+    sender_id: "20001",
+    sender_name: "老王",
+    timestamp: baseTs + dayOffset * 86400 + hourOffset * 3600,
+    content: `消息 ${idx}`,
+    media: idx === 1 ? [{ id: 501, media_type: "image", url: "/api/media/files/501" }] : [],
+  });
+
+  // 8 天数据：展示按日期直达 + 展开全部按钮 + 仅看含图/语音
+  const multiItems = Array.from({ length: 8 }, (_, i) => makeDayMsg(i + 1, i));
+  const multiHtml = await renderToString(
+    createSSRApp(ChatTimeline, { items: multiItems, modalMode: true, singleSender: false, idPrefix: "mdl" })
+  );
+  assert.match(multiHtml, /按日期直达/);
+  assert.match(multiHtml, /展开全部 \(8\)/);
+  assert.match(multiHtml, /仅看含图\/语音/);
+  assert.match(multiHtml, /source-count-tag/);
+
+  // 2 天数据：展示按时段直达
+  const twoDayItems = [makeDayMsg(1, 0, 0), makeDayMsg(2, 0, 2), makeDayMsg(3, 1, 1)];
+  const twoDayHtml = await renderToString(
+    createSSRApp(ChatTimeline, { items: twoDayItems, modalMode: false, singleSender: false, idPrefix: "src" })
+  );
+  assert.match(twoDayHtml, /按时段直达/);
+  assert.doesNotMatch(twoDayHtml, /按日期直达/);
+});

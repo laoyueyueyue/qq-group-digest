@@ -14,15 +14,21 @@
   position: sticky;
   top: 12px;
   z-index: 10;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 30vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: rgba(255, 255, 255, 0.94);
   backdrop-filter: blur(8px);
   border: 1px solid var(--border);
   border-radius: 14px;
-  padding: 12px 16px;
+  padding: 10px 16px;
   box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   flex-wrap: wrap;
 }
 .source-pane.modal-mode .source-toolbar {
@@ -33,6 +39,39 @@
   box-shadow: none;
   background: #f8fafc;
   padding: 10px 20px;
+  max-height: 30vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.source-toolbar .source-search-input {
+  flex: 1 1 160px;
+  min-width: 140px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.source-toolbar .source-sender-select {
+  width: auto;
+  flex: 0 1 175px;
+  min-width: 120px;
+  max-width: 185px;
+  padding: 6px 8px;
+  font-size: 13px;
+}
+.source-toolbar .checkbox-label {
+  white-space: nowrap;
+  flex-shrink: 0;
+  gap: 5px;
+}
+.source-toolbar .btn,
+.source-toolbar .timeline-arrows,
+.source-toolbar .jump-floor-box {
+  flex-shrink: 0;
+}
+.source-count-tag {
+  white-space: nowrap;
+  flex-shrink: 0;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
 }
 
 .source-timeline {
@@ -49,7 +88,8 @@
   border: none;
   border-radius: 0;
   box-shadow: none;
-  flex: 1;
+  flex: 1 1 0;
+  min-height: 0;
   overflow-y: auto;
   overflow-anchor: none;
   overscroll-behavior: contain;
@@ -180,25 +220,110 @@
 
 .hour-jump-bar {
   width: 100%;
+  min-width: 0;
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 6px;
-  flex-wrap: wrap;
   padding-top: 8px;
   border-top: 1px dashed #e2e8f0;
 }
-.hour-jump-label { font-size: 12px; color: var(--muted); margin-right: 2px; }
+.hour-jump-row {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.hour-jump-row.is-sub-hours {
+  padding-top: 5px;
+  border-top: 1px dotted #e2e8f0;
+}
+.hour-jump-label {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.jump-chips-track {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 1px 0 2px;
+  scrollbar-width: thin;
+}
+.jump-chips-track::-webkit-scrollbar {
+  height: 5px;
+}
+.jump-chips-track::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+.hour-jump-bar.is-expanded .hour-jump-row:first-child {
+  align-items: flex-start;
+}
+.hour-jump-bar.is-expanded .hour-jump-row:first-child .hour-jump-label,
+.hour-jump-bar.is-expanded .hour-jump-row:first-child .jump-expand-btn {
+  margin-top: 2px;
+}
+.hour-jump-bar.is-expanded .hour-jump-row:first-child .jump-chips-track {
+  flex-wrap: wrap;
+  overflow-x: visible;
+  overflow-y: auto;
+  max-height: 15vh;
+  align-content: flex-start;
+  padding-right: 4px;
+}
 .hour-chip {
+  flex-shrink: 0;
+  white-space: nowrap;
   border: 1px solid #cbd5e1;
   background: #ffffff;
   color: #334155;
   border-radius: 999px;
   padding: 2px 10px;
   font-size: 12px;
+  line-height: 1.5;
   cursor: pointer;
   transition: all 0.14s;
+  font-variant-numeric: tabular-nums;
 }
 .hour-chip:hover { border-color: var(--primary); color: var(--primary); background: #eff6ff; }
+.hour-chip.is-active {
+  border-color: var(--primary);
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.16);
+}
+.hour-chip.is-hour-sub {
+  background: #f8fafc;
+  font-size: 11.5px;
+  padding: 1px 9px;
+}
+.jump-expand-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 0.14s;
+}
+.jump-expand-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: #eff6ff;
+}
 
 @keyframes bubbleFlash {
   0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.55); background: #dbeafe; border-color: #3b82f6; }
