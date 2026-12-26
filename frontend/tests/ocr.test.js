@@ -123,7 +123,10 @@ test("image snippets use plain text and settings preserve independent flags", ()
   const source = file => readFileSync(new URL("../src/" + file, import.meta.url), "utf8");
   assert.equal(normalizeMediaEntry({ id: 7, original_name: "C:\\private\\test.png" }).original_name, "test.png");
   assert.deepEqual(splitSearchSnippet("[图片] <b>+.</b>", "+."), ["[图片] <b>", "+.", "</b>"]);
-  assert.match(source("views/QaView.vue"), /splitSearchSnippet\(m\.snippet,/);
+  const terms = ["图", "图片", "a+b", "", "图", null];
+  assert.deepEqual(splitSearchSnippet("<图片>A+B图", terms), ["<", "图片", ">", "A+B", "", "图", ""]);
+  assert.deepEqual(splitSearchSnippet("原文", ["", " "]), ["原文"]);
+  assert.match(source("views/QaView.vue"), /splitSearchSnippet\(m\.snippet, searchResult\.keywords\)/);
   assert.doesNotMatch(source("components/ImageOcrPanel.vue"), /v-html|ocr_error/);
   assert.match(source("components/ImageLightbox.vue"), /ImageOcrPanel v-if="ocrOpen && current.id" :key="current.id"/);
   const settings = source("views/SettingsView.vue");

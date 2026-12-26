@@ -11,6 +11,13 @@ const messages = {
   failed: "识别失败，请检查本地 OCR 引擎或图片后重试。",
 };
 
+// Notify only mounted consumers. No image text is retained by the publisher.
+const listeners = new Set();
+export function onImageOcrResult(listener) {
+  listeners.add(listener);
+  onScopeDispose(() => listeners.delete(listener));
+}
+
 // Each keyed panel owns one image and at most one pending request or timer.
 export function useImageOcr(media) {
   const controller = new AbortController();
@@ -55,9 +62,12 @@ export function useImageOcr(media) {
       if (!sameImage(item) || !Object.hasOwn(messages, item.ocr_status) || (submit && !result.ok)) {
         throw new Error("Invalid OCR response");
       }
-      media.ocr_text = String(item.ocr_text || "");
+      media.ocr_text = item.ocr_status === "empty" ? "" : String(item.ocr_text || "");
       media.ocr_error = String(item.ocr_error || "");
       media.ocr_status = item.ocr_status;
+      if (["done", "empty"].includes(media.ocr_status)) {
+        for (const listener of listeners) listener(media);
+      }
       if (active.value) timer = setTimeout(() => request(), 1500);
     } catch {
       // Backend exceptions may contain private file paths.

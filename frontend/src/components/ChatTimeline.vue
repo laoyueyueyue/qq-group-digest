@@ -1,7 +1,8 @@
 <script setup>
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, ref, shallowReactive, watch } from "vue";
 import { collectMessage } from "@/core/knowledge";
 import { normalizeMediaEntry } from "@/core/lightbox";
+import { onImageOcrResult } from "@/core/useImageOcr";
 import { store, showToast } from "@/core/store";
 import { formatClock, formatTime, getDatePartsInTz } from "@/core/time";
 import { buildSenderCounts, formatSourceText, isBareMediaPlaceholder, isNoiseMessage } from "@/core/utils";
@@ -70,6 +71,18 @@ watch(
 
 const senderCounts = computed(() => buildSenderCounts(props.items));
 
+// The gallery normalizes copies. Keep overrides only for the lifetime of source attachments.
+const ocrResults = shallowReactive(new WeakMap());
+onImageOcrResult(({ id, ocr_status, ocr_text, ocr_error }) => {
+  for (const message of props.items) {
+    for (const item of message.media || []) {
+      if (item && item.media_type !== "audio" && String(item.id) === String(id)) {
+        ocrResults.set(item, { ocr_status, ocr_text, ocr_error });
+      }
+    }
+  }
+});
+
 const mediaMsgCount = computed(() =>
   (props.items || []).reduce((sum, m) => sum + (Array.isArray(m?.media) && m.media.length > 0 ? 1 : 0), 0)
 );
@@ -82,7 +95,9 @@ const filteredItems = computed(() => {
     if (senderFilter.value && m.sender_name !== senderFilter.value) return false;
     if (kw) {
       const mediaText = (m.media || [])
-        .map((it) => it?.ocr_text || it?.transcript_text || "")
+        .map((it) => it?.media_type === "audio"
+          ? it.transcript_text
+          : ocrResults.get(it)?.ocr_text ?? it?.ocr_text ?? it?.transcript_text)
         .filter(Boolean)
         .join("\n");
       const hay = `${m.sender_name}\n${m.content}\n${m.reply_preview || ""}\n${mediaText}`.toLowerCase();
@@ -216,7 +231,7 @@ const timelineModel = computed(() => {
     const bubbleMedia = Array.isArray(m.media) && m.media.length
       ? m.media
           .map((item) =>
-            normalizeMediaEntry(item, {
+            normalizeMediaEntry(ocrResults.has(item) ? { ...item, ...ocrResults.get(item) } : item, {
               sender_name: m.sender_name || "群友",
               timestamp: m.timestamp,
               group_id: m.group_id || props.groupId,

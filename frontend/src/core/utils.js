@@ -45,10 +45,13 @@ export function getAvatarStyle(name) {
   return AVATAR_PALETTE[Math.abs(h) % AVATAR_PALETTE.length];
 }
 
-export function splitSearchSnippet(text, keyword) {
-  if (!keyword) return [text];
-  const literal = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return text.split(new RegExp('(' + literal + ')', "gi"));
+export function splitSearchSnippet(text, keywords) {
+  const terms = Array.isArray(keywords) ? keywords : [keywords];
+  const pattern = [...new Set(terms.filter(term => typeof term === "string" && term.trim()))]
+    .sort((a, b) => b.length - a.length)
+    .map(term => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  return pattern ? text.split(new RegExp(`(${pattern})`, "gi")) : [text];
 }
 
 export function formatSourceText(text, keyword) {
