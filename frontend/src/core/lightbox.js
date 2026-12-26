@@ -23,7 +23,7 @@ export function normalizeMediaEntry(m, meta = {}) {
     width: Number(m.width || 0),
     height: Number(m.height || 0),
     duration_sec: Number(m.duration_sec || 0),
-    original_name: m.original_name || "",
+    original_name: String(m.original_name || "").split(/[\\/]/).pop(),
     keep_forever: Boolean(m.keep_forever),
     created_at: Number(m.created_at || 0),
     transcript_text: String(m.transcript_text || ""),
@@ -32,6 +32,9 @@ export function normalizeMediaEntry(m, meta = {}) {
     playable: m.playable !== false,
     asr_status: String(m.asr_status || (m.transcript_text ? "done" : "idle")),
     asr_error: String(m.asr_error || ""),
+    ocr_text: String(m.ocr_text || ""),
+    ocr_status: String(m.ocr_status || (m.ocr_text ? "done" : "idle")),
+    ocr_error: String(m.ocr_error || ""),
     sender_name: m.sender_name || meta.sender_name || "",
     timestamp: Number(m.timestamp || meta.timestamp || m.created_at || 0),
   };
