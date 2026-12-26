@@ -22,6 +22,9 @@ const testingLlm = ref(false);
 const testingAsr = ref(false);
 const loadingAsrStatus = ref(false);
 const asrStatus = ref(null);
+const ocrStatus = ref(null);
+const loadingOcrStatus = ref(false);
+const ocrInstallCmd = ".venv\\Scripts\\python.exe -m pip install -r requirements-ocr.txt";
 const fetchedModels = ref([]);
 const pendingMapPromptReset = ref(null);
 
@@ -75,6 +78,7 @@ const form = reactive({
     auto_summary_minute: 0,
   },
   asr: { ...asrDefaults },
+  ocr: { enabled: false, include_in_summary: false },
   whitelist_groups: [],
   summary_prompt: "",
 });
@@ -125,6 +129,8 @@ async function loadSettings() {
       auto_summary_minute: cfg.schedule.auto_summary_minute,
     });
     Object.assign(form.asr, asrDefaults, cfg.asr || {});
+    form.ocr.enabled = cfg.ocr?.enabled === true;
+    form.ocr.include_in_summary = cfg.ocr?.include_in_summary === true;
     form.whitelist_groups = (cfg.whitelist_groups || []).map((g) => ({
       group_id: g.group_id || "",
       name: g.name || "",
@@ -227,6 +233,18 @@ async function testLlm() {
     showToast(err.message, "error");
   } finally {
     testingLlm.value = false;
+  }
+}
+
+async function loadOcrStatus() {
+  if (loadingOcrStatus.value) return;
+  loadingOcrStatus.value = true;
+  try {
+    ocrStatus.value = await api("/api/ocr/status");
+  } catch {
+    ocrStatus.value = null;
+  } finally {
+    loadingOcrStatus.value = false;
   }
 }
 
@@ -343,6 +361,7 @@ async function saveConfig() {
         auto_summary_hour: parseNumberOr(form.schedule.auto_summary_hour, 23),
         auto_summary_minute: parseNumberOr(form.schedule.auto_summary_minute, 0),
       },
+      ocr: { ...form.ocr },
       asr: {
         mode: form.asr.mode || "disabled",
         local_engine: form.asr.local_engine || "faster_whisper",
@@ -369,6 +388,7 @@ async function saveConfig() {
     pendingMapPromptReset.value = null;
     showToast("设置已保存并立即生效！", "success");
     await loadSettings();
+    loadOcrStatus();
     await loadAsrStatus();
     await loadDashboard();
   } catch (err) {
@@ -380,6 +400,7 @@ async function saveConfig() {
 
 onMounted(() => {
   loadSettings();
+  loadOcrStatus();
   loadAsrStatus();
 });
 </script>
@@ -638,6 +659,35 @@ onMounted(() => {
             </button>
           </div>
         </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-head" style="margin-top: 0; flex-wrap: wrap;">
+        <h3>本地图片识字（OCR）</h3>
+        <div class="media-ocr-actions">
+          <span v-if="ocrStatus" class="pill pill-compact" :class="ocrStatus.available ? 'status-ok' : 'pill-warn'">
+            {{ ocrStatus.engine || "RapidOCR" }} · {{ ocrStatus.available ? "可用" : "不可用" }}
+            <template v-if="ocrStatus.queue_size"> · 排队 {{ ocrStatus.queue_size }}</template>
+          </span>
+          <span v-else-if="!loadingOcrStatus" class="muted small">无法获取引擎状态</span>
+          <button type="button" class="btn btn-ghost btn-sm" :disabled="loadingOcrStatus" @click="loadOcrStatus">
+            {{ loadingOcrStatus ? "检测中…" : "刷新状态" }}
+          </button>
+        </div>
+      </div>
+      <div class="media-ocr-actions">
+        <label class="checkbox-label"><input v-model="form.ocr.enabled" type="checkbox" /> 自动识别新收纳的图片</label>
+        <label class="checkbox-label"><input v-model="form.ocr.include_in_summary" type="checkbox" /> 将已识别文字纳入日报</label>
+      </div>
+      <p class="muted small">
+        本地离线识别免费，不消耗模型 Token。即使关闭自动识别，也可打开历史图片，点击「识别文字」手动处理。
+        已识别文字始终可搜索。只有勾选「纳入日报」后，生成日报时才会将文字发送给配置的日报模型，消耗文本 Token。
+      </p>
+      <div v-if="ocrStatus && !ocrStatus.available" class="asr-env-bar small">
+        若缺少依赖，请在项目根目录运行
+        <code style="overflow-wrap: anywhere;">{{ ocrInstallCmd }}</code>
+        <button type="button" class="btn btn-secondary btn-sm" @click="copyInstallCmd(ocrInstallCmd)">复制安装命令</button>
       </div>
     </div>
 

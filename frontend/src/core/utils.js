@@ -45,6 +45,12 @@ export function getAvatarStyle(name) {
   return AVATAR_PALETTE[Math.abs(h) % AVATAR_PALETTE.length];
 }
 
+export function splitSearchSnippet(text, keyword) {
+  if (!keyword) return [text];
+  const literal = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.split(new RegExp('(' + literal + ')', "gi"));
+}
+
 export function formatSourceText(text, keyword) {
   let s = escapeHtml(text);
   s = s.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');

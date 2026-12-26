@@ -81,11 +81,11 @@ const filteredItems = computed(() => {
     if (hideNoise.value && isNoiseMessage(m)) return false;
     if (senderFilter.value && m.sender_name !== senderFilter.value) return false;
     if (kw) {
-      const audioTx = (m.media || [])
-        .map((it) => it?.transcript_text || "")
+      const mediaText = (m.media || [])
+        .map((it) => it?.ocr_text || it?.transcript_text || "")
         .filter(Boolean)
         .join("\n");
-      const hay = `${m.sender_name}\n${m.content}\n${m.reply_preview || ""}\n${audioTx}`.toLowerCase();
+      const hay = `${m.sender_name}\n${m.content}\n${m.reply_preview || ""}\n${mediaText}`.toLowerCase();
       if (!hay.includes(kw)) return false;
     }
     return true;

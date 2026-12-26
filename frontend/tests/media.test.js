@@ -154,8 +154,8 @@ test("ChatTimeline keeps image messages visible with hideNoise enabled and build
         msg_type: "image",
         timestamp: 1700000120,
         floor: 2,
-        is_noise: false,
-        media: [{ id: 501, url: "/api/media/files/501", width: 800, height: 600 }],
+        is_noise: true,
+        media: [{ id: 501, url: "/api/media/files/501", width: 800, height: 600, ocr_text: "截图关键词" }],
       },
       {
         id: 3,
@@ -204,6 +204,8 @@ test("ChatTimeline keeps image messages visible with hideNoise enabled and build
   assert.equal(groups.length, 2);
   assert.equal(groups[0].data.bubbles[0].hideText, true);
   assert.equal(groups[1].data.bubbles[0].hideText, false);
+  setupRes.keyword.value = "截图关键词";
+  assert.deepEqual(setupRes.timelineModel.value.allMedia.map((m) => m.id), [501]);
 });
 
 test("media components enforce lazy loading, top-layer dialog lightbox, and zero external CDN", () => {

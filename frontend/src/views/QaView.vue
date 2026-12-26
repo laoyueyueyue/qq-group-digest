@@ -14,7 +14,7 @@ import {
   store,
 } from "@/core/store";
 import { formatTime } from "@/core/time";
-import { formatSourceText, isBareMediaPlaceholder } from "@/core/utils";
+import { formatSourceText, isBareMediaPlaceholder, splitSearchSnippet } from "@/core/utils";
 
 const activeSubTab = ref("search"); // "search" | "chat"
 const groups = computed(() => store.dashboard?.groups || []);
@@ -324,7 +324,15 @@ function onChatCreated(sess) {
                 ↪ 回复 {{ m.reply_preview }}
               </div>
               <div
-                v-if="!(m.media?.length && isBareMediaPlaceholder(m.content))"
+                v-if="m.media?.some(item => item.media_type !== 'audio') && m.snippet && !isBareMediaPlaceholder(m.snippet)"
+                class="search-result-snippet media-ocr-text-hit"
+              >
+                <template v-for="(part, i) in splitSearchSnippet(m.snippet, searchResult.keywords[0])" :key="i">
+                  <mark v-if="i % 2">{{ part }}</mark><template v-else>{{ part }}</template>
+                </template>
+              </div>
+              <div
+                v-else-if="!(m.media?.length && isBareMediaPlaceholder(m.content))"
                 class="search-result-snippet"
                 v-html="formatSourceText(m.snippet || m.content, searchResult.keywords[0] || '')"
               ></div>

@@ -5,6 +5,7 @@ import { closeLightbox, lightboxState, stepLightbox } from "@/core/lightbox";
 import { formatBytes } from "@/core/monitor";
 import { store } from "@/core/store";
 import { formatTime } from "@/core/time";
+import ImageOcrPanel from "./ImageOcrPanel.vue";
 
 const dialogRef = ref(null);
 const scale = ref(1);
@@ -12,6 +13,7 @@ const offsetX = ref(0);
 const offsetY = ref(0);
 const dragging = ref(false);
 const imgBroken = ref(false);
+const ocrOpen = ref(false);
 
 let dragStartX = 0;
 let dragStartY = 0;
@@ -153,6 +155,7 @@ function onKeydown(evt) {
 watch(
   () => lightboxState.open,
   async (open) => {
+    if (!open) ocrOpen.value = false;
     await nextTick();
     const dlg = dialogRef.value;
     if (!dlg) return;
@@ -207,6 +210,13 @@ onBeforeUnmount(() => {
             {{ Math.round(scale * 100) }}%
           </button>
           <button type="button" class="media-lb-btn" title="放大 (+)" @click="zoomBy(1.25)">＋</button>
+          <button
+            v-if="current.id"
+            type="button"
+            class="media-lb-btn"
+            :aria-expanded="ocrOpen"
+            @click="ocrOpen = !ocrOpen"
+          >{{ ocrOpen ? "收起文字" : "识别文字" }}</button>
 
           <button
             v-if="current.id"
@@ -281,6 +291,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
+      <ImageOcrPanel v-if="ocrOpen && current.id" :key="current.id" :media="current" />
       <footer class="media-lightbox-footer">
         <span>滚轮缩放 · 放大后可拖拽平移 · 双击切换 200% · 左右方向键切换 · Esc 关闭</span>
       </footer>
