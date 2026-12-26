@@ -40,6 +40,7 @@ class Job:
     force: bool = False
     can_start: Callable[[], bool] | None = None
     batch_started: bool = False
+    finishing: bool = False
     status: str = "queued"
     finished: asyncio.Future = field(default_factory=lambda: asyncio.get_running_loop().create_future())
 
@@ -120,6 +121,10 @@ class OCRService:
         row = self.media.get_by_id(mid)
         path = self._path(row)
         await asyncio.to_thread(check_image, path)
+        # 上一次推理已经结束，等它写完结果再提交重试，避免旧结果覆盖新请求。
+        previous = self._pending.get(mid)
+        if previous and previous.finishing:
+            await asyncio.shield(previous.finished)
         row = self.media.get_by_id(mid)
         self._path(row)
         self._enqueue(row, manual=True, force=force)
@@ -131,6 +136,8 @@ class OCRService:
             raise OCRError("OCR 服务已停止")
         job = self._pending.get(mid)
         if job and job.digest == digest:
+            if job.finishing:
+                return
             if job.kind == "manual" and (not force or job.force):
                 return
             if not manual and job.kind == "auto":
@@ -145,7 +152,7 @@ class OCRService:
         kind = "manual" if manual else "auto"
         if not restoring:
             try:
-                self._store.save(mid, digest, kind, force)
+                self._store.save(mid, digest, kind, force, submitting=True)
             except sqlite3.Error:
                 logger.warning("OCR 队列写入失败，无法持久化单图任务")
                 if manual:
@@ -166,7 +173,10 @@ class OCRService:
     async def restore_pending(self) -> None:
         after = 0
         try:
-            while not self._closed and (page := self._store.page(after)):
+            while not self._closed:
+                page = await asyncio.to_thread(self._store.page, after)
+                if not page or self._closed:
+                    break
                 after = page[-1][0]
                 rows = self.media.get_by_ids(item[0] for item in page)
                 stale = []
@@ -183,7 +193,7 @@ class OCRService:
                     else:
                         stale.append((mid, digest))
                 if stale:
-                    self._store.remove(stale)
+                    await asyncio.to_thread(self._store.remove, stale)
                 await asyncio.sleep(0)
         except sqlite3.Error:
             logger.warning("OCR 队列读取失败，未能完成单图任务恢复")
@@ -208,7 +218,7 @@ class OCRService:
             return _result("skipped")
         try:
             # can_start 没有变更通知。仅排队时定时检查，推理开始后直接等结果。
-            while not job.finished.done() and not (owner and job.batch_started):
+            while not job.finished.done() and not (owner and (job.batch_started or job.finishing)):
                 if not self._allowed(can_start):
                     return _result("deferred")
                 await asyncio.wait([job.finished], timeout=0.2)
@@ -221,7 +231,7 @@ class OCRService:
             return result
         finally:
             # 只撤掉尚未开始且没有被单图提交接管的任务。旧队列项按对象身份失效。
-            if (owner and job.kind == "batch" and not job.batch_started
+            if (owner and job.kind == "batch" and not job.batch_started and not job.finishing
                     and self._pending.get(media_id) is job):
                 self._pending.pop(media_id)
                 job.can_start = lambda: False
@@ -272,24 +282,38 @@ class OCRService:
         if len(self._errors) > 1024:
             self._errors.popitem(last=False)
 
-    def _finish(self, mid, job, result):
+    async def _finish(self, mid, job, result):
         if self._pending.get(mid) is not job:
             return _result("skipped")
         if job.kind == "batch" and not job.batch_started and result["status"] == "failed":
             if not self._allowed(job.can_start):
                 return _result("deferred")
-        try:
-            if result["status"] == "failed":
+        if result["status"] == "deferred":
+            return result
+        job.finishing = True
+        if result["status"] == "failed":
+            try:
                 if not _matches(self.media.get_by_id(mid), job.digest):
                     result = _result("skipped")
-                else:
-                    self._remember_error(mid, job.digest, result["error"])
-                    self._store.save(mid, job.digest, "failed", error=result["error"])
-            if result["status"] in ("done", "empty", "skipped"):
-                self._errors.pop(mid, None)
-                self._store.remove([(mid, job.digest)])
-        except sqlite3.Error:
-            logger.warning("OCR 队列状态更新失败")
+            except sqlite3.Error:
+                # 主库故障时仍保留失败标记，预检按媒体 ID 和哈希匹配。
+                logger.warning("无法复核 OCR 图片状态")
+        if result["status"] == "failed":
+            self._remember_error(mid, job.digest, result["error"])
+            write = asyncio.to_thread(self._store.save, mid, job.digest, "failed", error=result["error"])
+        else:
+            self._errors.pop(mid, None)
+            write = asyncio.to_thread(self._store.remove, [(mid, job.digest)], failed_only=job.kind == "batch")
+        # 关闭时不能遗留未收尾的线程，否则重启后的新提交可能被覆盖。
+        task = asyncio.create_task(write)
+        try:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+        except Exception:
+            logger.warning("OCR 队列状态更新失败，未持久化识别结果状态")
         return result
 
     async def _run(self):
@@ -311,7 +335,7 @@ class OCRService:
                     result = _result("failed", error=str(exc) if str(exc) in PUBLIC_ERRORS else FAILURE)
                 except Exception:
                     result = _result("failed", error=FAILURE)
-                result = self._finish(mid, job, result)
+                result = await self._finish(mid, job, result)
             finally:
                 if self._pending.get(mid) is job:
                     self._pending.pop(mid)

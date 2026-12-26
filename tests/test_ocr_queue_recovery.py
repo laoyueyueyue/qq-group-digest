@@ -9,6 +9,7 @@ from PIL import Image
 from app.config import WhitelistGroup
 from app.services.ocr_engine import OCRError
 from app.services.ocr_service import MODEL, OCRService
+from app.storage.ocr_batch_repo import OCRBatchRepository
 
 
 class Engine:
@@ -69,6 +70,115 @@ def run(coro):
         await asyncio.wait_for(coro, 8)
 
     asyncio.run(bounded())
+
+
+def test_locked_failure_is_retryable(env, isolated_container):
+    service, image, states = env
+    db = isolated_container.db
+    db.save_message("123", "1", "42", "Alice", "image", 100)
+    repo = OCRBatchRepository(db, isolated_container.config_manager)
+
+    async def scenario():
+        s = service()
+        mid, _ = image(1)
+        s.engine.release.clear()
+        s.engine.result = RuntimeError("private")
+        await s.submit(mid, False)
+        await s.engine.entered.wait()
+        with closing(sqlite3.connect(s._store.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            unlock = asyncio.get_running_loop().call_later(0.02, writer.rollback)
+            s.engine.release.set()
+            await s.drain()
+            unlock.cancel()
+            assert not writer.in_transaction
+        assert states() == {mid: "failed"}
+        preview = repo.preview({"mode": "failed"})
+        assert preview["failed"] == preview["selected"] == 1
+        assert preview["queued"] == 0
+        await s.stop()
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("action", ["stop", "retry"])
+def test_finish_orders_shutdown_and_resubmission(env, action):
+    service, image, states = env
+
+    async def scenario():
+        s = service()
+        mid, _ = image(1)
+        s.engine.release.clear()
+        s.engine.result = RuntimeError("private")
+        await s.submit(mid, False)
+        await s.engine.entered.wait()
+        with closing(sqlite3.connect(s._store.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            s.engine.release.set()
+            while not s._pending[mid].finishing:
+                await asyncio.sleep(0.001)
+            s.engine.result = "重试"
+            request = asyncio.create_task(s.stop() if action == "stop" else s.submit(mid, True))
+            await asyncio.sleep(0.02)
+            assert not request.done()
+            writer.rollback()
+            await request
+        await s.drain()
+        if action == "stop":
+            assert states() == {mid: "failed"}
+        else:
+            assert states() == {}
+            assert s.media.get_by_id(mid)["ocr_text"] == "重试"
+            assert len(s.engine.calls) == 2
+            await s.stop()
+
+    run(scenario())
+
+
+def test_batch_success_without_failure_needs_no_write_lock(env):
+    service, image, states = env
+
+    async def scenario():
+        s = service()
+        await s.restore_pending()
+        with closing(sqlite3.connect(s._store.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            result = await asyncio.wait_for(s.process_batch_item(*image(1), lambda: True), 1)
+            assert result["status"] == "done"
+            assert writer.in_transaction
+            writer.rollback()
+        assert not states()
+        await s.stop()
+
+    run(scenario())
+
+
+def test_finish_error_keeps_worker_running(env, caplog, monkeypatch):
+    service, image, states = env
+
+    async def scenario():
+        s = service()
+        first, second = image(1), image(2)
+        s.engine.release.clear()
+        s.engine.result = RuntimeError("private")
+        await s.submit(first[0], False)
+        await s.submit(second[0], False)
+        original = s._store.save
+
+        def fail_first(mid, *args, **kwargs):
+            if mid == first[0]:
+                raise sqlite3.OperationalError("private database path")
+            return original(mid, *args, **kwargs)
+
+        monkeypatch.setattr(s._store, "save", fail_first)
+        s.engine.release.set()
+        await s.drain()
+        assert s.get_status_for_media(first[0])["status"] == "failed"
+        assert states()[second[0]] == "failed"
+        assert "OCR 队列状态更新失败" in caplog.text and "private" not in caplog.text
+        await s.stop()
+
+    run(scenario())
 
 
 @pytest.mark.parametrize("disabled", [None, "global", "enabled", "save_images"])
