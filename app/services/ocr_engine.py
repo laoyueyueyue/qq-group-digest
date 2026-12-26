@@ -61,11 +61,14 @@ def _serve(pipe):
 
         params = model_paths()
         params.update({
+            # 检测时只限制长边，避免按短边强制放大小图和长截图。
+            "Det.limit_type": "max",
+            "Det.limit_side_len": 1600,
             "EngineConfig.onnxruntime.use_cuda": False,
             "EngineConfig.onnxruntime.use_dml": False,
             "EngineConfig.onnxruntime.use_cann": False,
             "EngineConfig.onnxruntime.use_coreml": False,
-            "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+            "EngineConfig.onnxruntime.intra_op_num_threads": 4,
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
             "Global.log_level": "error",
         })
