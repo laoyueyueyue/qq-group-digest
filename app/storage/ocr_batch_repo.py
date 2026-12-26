@@ -33,24 +33,32 @@ _VISIBLE = """
     m.media_type='image' AND m.status='ready'
     AND visible(m.group_id, msg.sender_id, msg.sender_name)
 """
+_RESULT = """
+    WHEN has_text(m.ocr_text) THEN 'done'
+    WHEN typeof(m.analyzed_at)='integer' AND m.analyzed_at > 0
+         AND m.analysis_model GLOB 'rapidocr*' THEN 'empty'
+"""
+
+
+class BatchMissingError(ValueError):
+    """The checkpoint no longer belongs to a stored batch."""
 
 
 class OCRBatchRepository:
     def __init__(self, db: Database, config_manager: ConfigManager):
         self._source = db.media.conn_mgr.db_path.resolve().as_uri() + "?mode=ro"
-        self._path = db.media.conn_mgr.db_path.with_name("ocr_jobs.sqlite3")
+        self._path = db.media.conn_mgr.db_path.with_name("ocr_jobs.sqlite3").resolve()
         self._config = config_manager
 
     @contextmanager
-    def _connect(self, *, write=False):
+    def _connect(self, mode="ro"):
         # Reading a fresh installation must not create a jobs database.
-        target = self._path.resolve().as_uri()
-        if not write:
-            target = target + "?mode=ro" if self._path.exists() else ":memory:"
+        target = self._path.as_uri() + f"?mode={mode}"
+        if mode == "ro" and not self._path.exists():
+            target = ":memory:"
         with closing(sqlite3.connect(target, uri=True, isolation_level=None, timeout=10)) as conn:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA temp_store=FILE")
-            if write:
+            if mode == "rwc":
                 with _INIT_LOCK:
                     conn.execute("PRAGMA journal_mode=WAL")
                     conn.executescript(_SCHEMA)
@@ -62,15 +70,16 @@ class OCRBatchRepository:
             "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", (table,)
         ).fetchone() is not None
 
-    def _attach(self, conn):
+    def _attach(self, conn, group_id=None):
         conn.execute("ATTACH DATABASE ? AS source", (self._source,))
-
-    def _visibility(self, conn):
+        conn.create_function("has_text", 1, lambda value: bool(value and value.strip()))
+        cfg = self._config.config
+        groups = cfg.whitelist_groups if group_id is None else [cfg.get_group(group_id)]
         rules = {}
         seen = set()
-        for group in self._config.config.whitelist_groups:
+        for group in groups:
             # Match AppConfig.get_group even if a config contains duplicate IDs.
-            if group.group_id in seen:
+            if group is None or group.group_id in seen:
                 continue
             seen.add(group.group_id)
             if group.enabled and group.save_images:
@@ -89,9 +98,8 @@ class OCRBatchRepository:
         conn.create_function("visible", 3, visible)
 
     def _candidates(self, conn, filters):
-        self._attach(conn)
-        self._visibility(conn)
-        conn.create_function("has_text", 1, lambda value: bool(value and value.strip()))
+        conn.execute("PRAGMA temp_store=FILE")
+        self._attach(conn, filters.get("group_id"))
         where = [_VISIBLE]
         params = {}
         for key, column in (
@@ -116,9 +124,7 @@ class OCRBatchRepository:
         return f"""
             WITH classified AS (
                 SELECT m.id AS media_id, m.sha256, m.group_id,
-                    CASE WHEN has_text(m.ocr_text) THEN 'done'
-                         WHEN typeof(m.analyzed_at)='integer' AND m.analyzed_at > 0
-                              AND m.analysis_model GLOB 'rapidocr*' THEN 'empty'
+                    CASE {_RESULT}
                          WHEN {state} IN ('manual','auto') THEN 'queued'
                          WHEN {state}='failed' THEN 'failed'
                          ELSE 'missing' END AS kind
@@ -162,7 +168,7 @@ class OCRBatchRepository:
             raise ValueError("已有批量识别任务未结束")
 
     def create(self, filters: dict, job: dict) -> dict:
-        with self._connect(write=True) as conn:
+        with self._connect("rwc") as conn:
             self._check_idle(conn)
             sql, params = self._candidates(conn, filters)
             # Stage on disk without holding the queue writer lock during the history scan.
@@ -184,13 +190,19 @@ class OCRBatchRepository:
             return result
 
     def save(self, job: dict) -> None:
-        with self._connect(write=True) as conn:
-            updated = conn.execute(
-                "UPDATE ocr_batch SET payload=? WHERE slot=1 AND task_id=?",
-                (json.dumps(job, ensure_ascii=False), job["task_id"]),
-            )
-            if updated.rowcount != 1:
-                raise ValueError("批量识别任务已变更")
+        # mode=rw never creates a missing file, even if removed just before open.
+        try:
+            with self._connect("rw") as conn:
+                updated = conn.execute(
+                    "UPDATE ocr_batch SET payload=? WHERE slot=1 AND task_id=?",
+                    (json.dumps(job, ensure_ascii=False), job["task_id"]),
+                )
+                if updated.rowcount != 1:
+                    raise BatchMissingError("批量识别任务已变更")
+        except sqlite3.OperationalError as exc:
+            if not self._path.exists() or str(exc) == "no such table: ocr_batch":
+                raise BatchMissingError("批量识别任务不存在") from None
+            raise
 
     def page(self, task_id: str, after_id: int, limit: int = 64) -> list[dict]:
         with self._connect() as conn:
@@ -203,11 +215,13 @@ class OCRBatchRepository:
             """, (after_id, task_id, limit))
             return [dict(row) for row in rows]
 
-    def eligible(self, media_id: int, sha256: str) -> bool:
+    def inspect_item(self, media_id: int, sha256: str, group_id: str) -> str:
+        """Reconcile a snapshot against the visible source row in one read."""
         with closing(sqlite3.connect(":memory:", uri=True, timeout=10)) as conn:
-            self._attach(conn)
-            self._visibility(conn)
-            return conn.execute(
-                f"SELECT 1 {_SOURCE} WHERE m.id=? AND m.sha256=? AND {_VISIBLE}",
-                (media_id, sha256),
-            ).fetchone() is not None
+            self._attach(conn, group_id)
+            row = conn.execute(f"""
+                SELECT CASE {_RESULT} ELSE 'pending' END
+                {_SOURCE}
+                WHERE m.id=? AND m.sha256=? AND m.group_id=? AND {_VISIBLE}
+            """, (media_id, sha256, group_id)).fetchone()
+            return row[0] if row else "skipped"

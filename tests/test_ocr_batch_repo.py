@@ -7,7 +7,7 @@ import pytest
 
 from app.config import ConfigManager, WhitelistGroup
 from app.database import Database
-from app.storage.ocr_batch_repo import OCRBatchRepository
+from app.storage.ocr_batch_repo import BatchMissingError, OCRBatchRepository
 
 
 @pytest.fixture
@@ -101,7 +101,10 @@ def test_queue_matching_ocr_precedence_and_distinct(store):
         assert repo.page("one", 0) == [dict(media_id=failed, sha256="same", group_id="a")]
         assert conn.execute("SELECT media_id,sha256,state FROM ocr_queue ORDER BY media_id").fetchall() == queue
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-    assert all(repo.eligible(mid, "same") for mid in (done, empty, failed, auto))
+    assert repo.inspect_item(done, "same", "a") == "done"
+    assert repo.inspect_item(empty, "same", "a") == "empty"
+    for mid in (failed, stale, auto, manual):
+        assert repo.inspect_item(mid, "same", "a") == "pending"
 
 
 def test_recheck_and_frozen_snapshot(store):
@@ -110,19 +113,21 @@ def test_recheck_and_frozen_snapshot(store):
     repo.create({}, job())
     snapshot = repo.page("one", 0)
     add(db, 2)
-    assert repo.eligible(mid, "same") and not repo.eligible(mid, "other")
+    assert repo.inspect_item(**snapshot[0]) == "pending"
+    assert repo.inspect_item(mid, "other", "a") == "skipped"
+    assert repo.inspect_item(mid, "same", "b") == "skipped"
     group = cfg.config.get_group("a")
     for field, value in [("save_images", False), ("enabled", False),
                          ("allowed_senders", ["2"]), ("blocked_senders", ["Alice"])]:
         old = getattr(group, field)
         setattr(group, field, value)
-        assert not repo.eligible(mid, "same")
+        assert repo.inspect_item(**snapshot[0]) == "skipped"
         setattr(group, field, old)
     with db.conn_mgr.write() as conn:
         conn.execute("UPDATE message_media SET sha256='new' WHERE id=?", (mid,))
         conn.execute("DELETE FROM messages WHERE message_id='2'")
-    assert not repo.eligible(mid, "same")
-    assert not repo.eligible(mid + 1, "same")
+    assert repo.inspect_item(**snapshot[0]) == "skipped"
+    assert repo.inspect_item(mid + 1, "same", "a") == "skipped"
     assert repo.page("one", 0) == snapshot
 
 
@@ -131,6 +136,7 @@ def test_invalid_markers_and_duplicate_configuration(store):
     cfg.config.whitelist_groups.append(WhitelistGroup(group_id="c", name="duplicate"))
     add(db, 1, gid="c")
     mid = add(db, 2, analyzed="invalid", model="rapidocr")
+    assert repo.inspect_item(mid, "same", "a") == "pending"
     with closing(sqlite3.connect(path, isolation_level=None)) as conn:
         conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
     assert repo.preview({}) == dict(
@@ -170,11 +176,67 @@ def test_conflicts_restart_and_replacement(store):
         assert repo.load() == final and repo.page("one", 0)[0]["media_id"] == first
         conn.execute("DROP TRIGGER fail")
     new = repo.create({"group_id": "b"}, job("two"))
-    with pytest.raises(ValueError):
+    with pytest.raises(BatchMissingError):
         repo.save(final)
     assert repo.load() == new
     assert repo.page("one", 0) == []
     assert repo.page("two", 0) == [dict(media_id=second, group_id="b", sha256="same")]
+
+
+def test_restart_inspects_latest_results_and_releases_files(store, monkeypatch):
+    db, cfg, repo, path = store
+    for i in range(5):
+        add(db, i)
+    saved = repo.create({}, job())
+    with db.conn_mgr.write() as conn:
+        conn.execute("UPDATE message_media SET analyzed_at=2, analysis_model='rapidocr'")
+        conn.execute("UPDATE message_media SET ocr_text='文字' WHERE message_id='0'")
+        conn.execute("UPDATE message_media SET status='failed' WHERE message_id='2'")
+        conn.execute("UPDATE message_media SET media_type='audio' WHERE message_id='3'")
+        conn.execute("DELETE FROM message_media WHERE message_id='4'")
+    repo = OCRBatchRepository(db, cfg)
+    snapshot = repo.page("one", 0)
+    db.close()
+    statements = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(lambda sql: statements.append(sql.strip().split()[0]))
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    assert [repo.inspect_item(**row) for row in snapshot] == [
+        "done", "empty", "skipped", "skipped", "skipped",
+    ]
+    assert statements.count("SELECT") == len(snapshot)
+    statements.clear()
+    repo.save(dict(saved, last_id=1))
+    repo.save(dict(saved, last_id=2))
+    assert statements == ["UPDATE", "UPDATE"]
+    assert repo.load()["last_id"] == 2
+    # Windows rejects renames if a connection still holds either database.
+    for file in (path, db.db_path):
+        file.rename(file.with_suffix(".moved")).rename(file)
+
+
+def test_save_missing_file_table_or_row_never_recreates(store):
+    db, _, repo, path = store
+    add(db, 1)
+    saved = repo.create({}, job())
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.execute("DELETE FROM ocr_batch")
+        with pytest.raises(BatchMissingError):
+            repo.save(saved)
+        assert repo.load() is None
+        conn.execute("DROP TABLE ocr_batch")
+        with pytest.raises(BatchMissingError):
+            repo.save(saved)
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='ocr_batch'").fetchone()
+    path.unlink()
+    with pytest.raises(BatchMissingError):
+        repo.save(saved)
+    assert not path.exists()
 
 
 def test_concurrent_create_and_large_pages(store):
