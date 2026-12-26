@@ -1,6 +1,5 @@
 import asyncio
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -74,11 +73,8 @@ def test_digest_ocr_opt_in(isolated_container, monkeypatch, include):
     c = isolated_container
     c.config_manager.save(AppConfig(whitelist_groups=[WhitelistGroup(group_id="a", name="甲")]))
     cfg = c.config_manager.config
-    if hasattr(cfg, "ocr"):
-        cfg.ocr.enabled = not include
-        cfg.ocr.include_in_summary = include
-    else:
-        object.__setattr__(cfg, "ocr", SimpleNamespace(enabled=not include, include_in_summary=include))
+    cfg.ocr.enabled = not include
+    cfg.ocr.include_in_summary = include
     start, end, *_ = parse_date_bounds_ts("2026-12-10")
     originals = ["[图片]", "正文[图片][语音]", "[图片]", "[图片]"]
     for i, body in enumerate(originals):

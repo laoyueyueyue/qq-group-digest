@@ -352,7 +352,7 @@ class DigestService:
                 message=f"已读取 {len(messages)} 条消息，正在去噪与折叠复读...",
             )
             inputs = messages
-            if getattr(getattr(cfg, "ocr", None), "include_in_summary", False):
+            if cfg.ocr.include_in_summary:
                 images = self.db.messages.image_texts(messages)
                 inputs = [
                     with_summary_images(m, images.get((str(m["group_id"]), str(m["message_id"])), []))

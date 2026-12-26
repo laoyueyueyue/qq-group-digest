@@ -377,11 +377,19 @@
 
 @media (max-width: 720px) {
   .media-lightbox-topbar {
+    position: relative;
     gap: 6px;
     padding: 8px;
   }
   .media-lightbox-counter {
     flex-basis: 100%;
+    min-height: 32px;
+    padding-right: 40px;
+  }
+  .media-lightbox-tools .is-close {
+    position: absolute;
+    top: 8px;
+    right: 8px;
   }
   .media-lightbox-tools .media-lb-btn {
     padding: 0 6px;
