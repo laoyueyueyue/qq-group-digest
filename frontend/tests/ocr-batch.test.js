@@ -146,6 +146,9 @@ test("latest open wins and network or preview errors block start without leaking
   await batch.previewAgain();
   assert.equal(batch.canStart, true);
   assert.equal(reason("文件缺失 http://private"), "本地图片缺失或无法读取");
+  assert.match(reason("批次进度已丢失或被替换，请重新预检。"), /新建批次/);
+  assert.match(reason("无法读写识字进度，secret"), /磁盘空间/);
+  assert.match(reason("图片文件过大"), /过大/);
 });
 
 test("render preview, progress, safe failures and retry from the shared batch state", async t => {
@@ -176,4 +179,9 @@ test("render preview, progress, safe failures and retry from the shared batch st
   assert.match(html, /同范围重试失败/);
   assert.match(html, /本地图片缺失/);
   assert.doesNotMatch(html, /secret/);
+  batch.dismissed = batch.job.task_id;
+  assert.doesNotMatch(await render(banner), /查看结果/);
+  batch.details = false;
+  batch.preview = { ...preview, selected: 0, missing: 0 };
+  assert.match(await render(modal), /只剩 2 张失败图片/);
 });

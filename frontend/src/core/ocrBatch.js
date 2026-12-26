@@ -15,6 +15,10 @@ const defaults = group_id => ({ group_id, hours: 168, mode: "missing", start_dat
 // Never present raw fetch exceptions, server paths or diagnostic output.
 export function reason(value, fallback = "识别失败，请稍后重试") {
   const msg = String(value || "");
+  if (/进度已丢失|快照缺失|快照不完整/.test(msg)) return "找不到原批次进度，请新建批次重新预检。已保存的文字仍可搜索。";
+  if (/读写识字进度|进度保存异常/.test(msg)) return "无法保存识字进度，请检查数据目录权限和磁盘空间后重试。";
+  if (/日期/.test(msg)) return "请检查起止日期是否有效";
+  if (/过大/.test(msg)) return "图片文件或尺寸过大";
   if (/文件|路径|不存在.*图片/.test(msg)) return "本地图片缺失或无法读取";
   if (/依赖|引擎|安装|不可用/.test(msg)) return "本地识字引擎不可用，请在设置页检查依赖";
   if (/群/.test(msg)) return "请检查群是否已开启采集和图片收纳";
@@ -28,7 +32,7 @@ export function reason(value, fallback = "识别失败，请稍后重试") {
 export function useOcrBatch(getGroups) {
   const state = reactive({
     visible: false, details: false, form: defaults(null), job: null, preview: null,
-    ready: false, pending: "", syncError: "", actionError: "", previewError: "",
+    ready: false, pending: "", syncError: "", actionError: "", previewError: "", dismissed: "",
     groups: computed(() => getGroups()?.filter(eligible)),
     active: computed(() => ["running", "pausing", "paused", "cancelling"].includes(state.job?.status)),
     validation: computed(() => {

@@ -684,7 +684,7 @@ onMounted(() => {
         <label class="checkbox-label"><input v-model="form.ocr.include_in_summary" type="checkbox" /> 将已识别文字纳入日报</label>
       </div>
       <p class="muted small">
-        本地离线识别免费，不消耗模型 Token。即使关闭自动识别，也可打开历史图片，点击「识别文字」手动处理。
+        本地离线识别免费，不消耗模型 Token。关闭自动识别后，仍可在图片预览中手动识别，或通过「历史图片识字」批量处理。
         已识别文字始终可搜索。只有勾选「纳入日报」后，生成日报时才会将文字发送给配置的日报模型，消耗文本 Token。
       </p>
       <div v-if="ocrStatus && !ocrStatus.available" class="asr-env-bar small">

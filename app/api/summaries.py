@@ -6,6 +6,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.api.deps import get_container
+from app.api.ocr_batch import checked_batch
 from app.container import AppContainer
 
 router = APIRouter(prefix="/api", tags=["summaries"])
@@ -100,6 +101,9 @@ async def cancel_task(task_id: str, container: AppContainer = Depends(get_contai
         ok = container.onebot_hub.cancel_pull_task(task_id)
     elif task.get("kind") == "media_backfill":
         ok = container.media_backfill_service.cancel_backfill_task(task_id)
+    elif task.get("kind") == "ocr_batch":
+        await checked_batch(container.ocr_batch.control(task_id, "cancel"))
+        ok = True
     elif task.get("kind") == "synthesis":
         ok = container.task_manager.request_cancel(task_id, "已请求停止知识整合，正在安全中断...")
     elif task.get("kind") in ("member_profile", "member_profile_cross", "member_profile_refresh"):

@@ -50,9 +50,9 @@ watch(() => batch.visible, visible => {
             <span>失败 {{ job.failed }}</span><span>跳过 {{ job.skipped }}</span>
           </div>
           <div class="muted small">
-            已识别与无文字中命中缓存 {{ job.cached }} 张
+            其中 {{ job.cached }} 张复用了已有结果
             <template v-if="job.status === 'running' && job.eta_seconds != null">
-              · 预计还需 {{ Math.max(1, Math.ceil(job.eta_seconds / 60)) }} 分钟
+              · 预计还需 {{ job.eta_seconds < 60 ? Math.max(1, job.eta_seconds) + " 秒" : Math.ceil(job.eta_seconds / 60) + " 分钟" }}
             </template>
           </div>
         </section>
@@ -84,7 +84,7 @@ watch(() => batch.visible, visible => {
             </select>
           </label>
           <div class="pair">
-            <label>主消息时间
+            <label>原消息时间
               <select v-model="form.hours">
                 <option v-for="[key, label] in periods" :key="key" :value="key">{{ label }}</option>
               </select>
@@ -114,9 +114,13 @@ watch(() => batch.visible, visible => {
               <span>已识别 {{ preview.done }}</span><span>无文字 {{ preview.empty }}</span>
               <span>排队 {{ preview.queued }}</span><span>失败 {{ preview.failed }}</span>
             </div>
-            <div class="muted small">只读预检按图片记录统计，开始后才检查文件。去重数不等于实际推理次数。</div>
+            <div class="muted small">预检按图片条数统计，开始后逐张检查本地文件。重复图片会复用已有的识别结果。</div>
             <div v-if="!preview.available" class="warning">本地识字不可用，请在设置页检查 OCR 依赖后刷新预检。</div>
-            <div v-else-if="!preview.selected" class="warning">当前范围没有待处理图片，请调整时段或识别范围。</div>
+            <div v-else-if="!preview.selected && form.mode === 'missing' && preview.failed" class="warning">
+              此范围只剩 {{ preview.failed }} 张失败图片。
+              <button type="button" class="btn btn-ghost btn-sm" @click="form.mode = 'failed'">仅重试失败</button>
+            </div>
+            <div v-else-if="!preview.selected" class="muted small">当前范围没有待处理图片，可以调整时段或识别范围。</div>
           </section>
           <span v-else-if="batch.ready">正在预检…</span>
         </div>

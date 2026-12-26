@@ -39,6 +39,8 @@ def create_app(
     async def lifespan(app: FastAPI):
         container.backup_service.init_backup_anchor_if_needed()
         await container.asr_service.start()
+        await container.ocr_service.restore_pending()
+        await container.ocr_batch.restore()
         await container.media_service.start()
         container.digest_scheduler.start()
         await container.onebot_hub.start_background_if_needed()
@@ -50,6 +52,7 @@ def create_app(
             container.digest_scheduler.shutdown()
             await container.onebot_hub.stop_forward_client()
             await container.media_service.stop()
+            await container.ocr_batch.stop()
             await container.ocr_service.stop()
             await container.asr_service.stop()
             container.db.close()

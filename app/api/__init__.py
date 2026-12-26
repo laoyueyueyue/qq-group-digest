@@ -11,6 +11,7 @@ from app.api import (
     media,
     meta,
     monitor,
+    ocr_batch,
     onebot,
     pages,
     profiles,
@@ -37,6 +38,7 @@ def register_routers(app: FastAPI) -> None:
     app.include_router(onebot.router)
     app.include_router(backup.router)
     app.include_router(media.router)
+    app.include_router(ocr_batch.router)
     app.include_router(search.router)
     app.include_router(qa.router)
     app.include_router(monitor.router)

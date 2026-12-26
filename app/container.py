@@ -18,6 +18,7 @@ from app.services.group_service import GroupService
 from app.services.knowledge_service import KnowledgeService
 from app.services.media_backfill_service import MediaBackfillService
 from app.services.media_service import MediaService
+from app.services.ocr_batch_service import OCRBatchService
 from app.services.ocr_service import OCRService
 from app.services.monitor_service import MonitorService
 from app.services.profile_service import ProfileService
@@ -25,6 +26,7 @@ from app.services.qa_service import QAService
 from app.services.search_service import SearchService
 from app.services.synthesis_service import SynthesisService
 from app.services.task_manager import TaskManager
+from app.storage.ocr_batch_repo import OCRBatchRepository
 
 
 class AppContainer:
@@ -54,6 +56,10 @@ class AppContainer:
         )
         self.db.media.set_asr_status_provider(self.asr_service.get_status_for_media)
         self.ocr_service = OCRService(self.config_manager, self.db.media, self.paths.media_dir)
+        self.ocr_batch = OCRBatchService(
+            OCRBatchRepository(self.db, self.config_manager), self.ocr_service,
+            self.config_manager, self.task_manager,
+        )
         self.db.media.set_ocr_status_provider(self.ocr_service.get_status_for_media)
         self.media_service.set_image_ready_callback(self.ocr_service.enqueue_if_enabled)
         self.media_service.set_audio_ready_callback(self.asr_service.enqueue_if_enabled)

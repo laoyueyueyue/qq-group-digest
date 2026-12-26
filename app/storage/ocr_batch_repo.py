@@ -6,17 +6,15 @@ import threading
 from contextlib import closing, contextmanager
 from typing import TYPE_CHECKING
 
+from app.storage.ocr_queue import OCR_QUEUE_SCHEMA
+
 if TYPE_CHECKING:
     from app.config import ConfigManager
     from app.database import Database
 
 
 _INIT_LOCK = threading.Lock()
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS ocr_queue (
-    media_id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL, state TEXT NOT NULL,
-    force INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT ''
-);
+_SCHEMA = OCR_QUEUE_SCHEMA + """
 CREATE TABLE IF NOT EXISTS ocr_batch (
     slot INTEGER PRIMARY KEY CHECK(slot = 1), task_id TEXT NOT NULL, payload TEXT NOT NULL
 );

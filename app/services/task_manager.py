@@ -72,6 +72,12 @@ class TaskManager:
             self._cancel_flags[task_id] = False
         return task_id
 
+    def publish_snapshot(self, snapshot: Dict[str, Any]) -> None:
+        """已持久化的任务沿用原编号，重启后仍可通过统一任务接口查询。"""
+        with self._lock:
+            self._tasks[snapshot["task_id"]] = dict(snapshot)
+            self._evict_finished_locked(int(time.time()))
+
     def get_task(self, task_id: str, kind: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._lock:
             task = self._tasks.get(task_id)
