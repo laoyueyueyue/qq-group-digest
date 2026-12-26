@@ -7,15 +7,7 @@ from app.cleaner import expand_voice_content
 from app.config import ConfigManager
 from app.database import Database
 from app.services.profile_insights import profile_fields, visible_profile
-
-
-def extract_search_keywords(query: str) -> List[str]:
-    """将用户输入拆分为检索关键词（同时保留完整短语与有效中英文词块）。"""
-    q = (query or "").strip()
-    if not q:
-        return []
-    parts = [p.strip() for p in re.split(r"[\s,，、;；]+", q) if p.strip()]
-    return list(dict.fromkeys(parts))[:8]
+from app.storage.message_repo import extract_search_keywords
 
 
 def _make_snippet(text: str, keywords: List[str], max_len: int = 160) -> str:
@@ -32,6 +24,24 @@ def _make_snippet(text: str, keywords: List[str], max_len: int = 160) -> str:
             suffix = "…" if end < len(clean) else ""
             return f"{prefix}{clean[start:end]}{suffix}"
     return clean[:max_len] + "…"
+
+
+def _message_snippet(body: str, images: List[str], keywords: List[str]) -> str:
+    terms = [kw.lower() for kw in keywords]
+    hits = []
+    for text in images:
+        lower = text.lower()
+        if any(term in lower for term in terms):
+            excerpt = _make_snippet(text, keywords, 120)
+            if excerpt not in hits:
+                hits.append(excerpt)
+                if len(hits) == 2:
+                    break
+    if not hits:
+        return _make_snippet(body, keywords)
+    lower = body.lower()
+    prefix = _make_snippet(body, keywords, 100) + " " if any(term in lower for term in terms) else ""
+    return prefix + "[图片文字] " + " / ".join(hits)
 
 
 class SearchService:
@@ -127,14 +137,16 @@ class SearchService:
                 allowed_senders_by_group=wl_map or None,
             )
             self.db.media.attach_to_messages(raw_msgs)
+            image_texts = self.db.messages.image_texts(raw_msgs)
             for m in raw_msgs:
                 gid = str(m["group_id"])
                 expanded_body = expand_voice_content(m)
+                images = image_texts.get((gid, str(m["message_id"])), [])
                 messages_out.append(
                     {
                         **m,
                         "group_name": group_name_map.get(gid, f"群{gid}"),
-                        "snippet": _make_snippet(expanded_body, keywords),
+                        "snippet": _message_snippet(expanded_body, images, keywords),
                     }
                 )
 

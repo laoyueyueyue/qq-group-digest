@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.archive import atomic_replace, delete_archive_file, is_archive_path, matches_archive, write_archive_markdown
 from app.citations import index_quotes
-from app.cleaner import clean_messages, split_into_chunks
+from app.cleaner import clean_messages, split_into_chunks, with_summary_images
 from app.config import ARCHIVES_DIR, ConfigManager, WhitelistGroup
 from app.database import Database
 from app.llm import LLMClient
@@ -351,8 +351,15 @@ class DigestService:
                 total=1,
                 message=f"已读取 {len(messages)} 条消息，正在去噪与折叠复读...",
             )
+            inputs = messages
+            if getattr(getattr(cfg, "ocr", None), "include_in_summary", False):
+                images = self.db.messages.image_texts(messages)
+                inputs = [
+                    with_summary_images(m, images.get((str(m["group_id"]), str(m["message_id"])), []))
+                    for m in messages
+                ]
             cleaned_lines, clean_stats = clean_messages(
-                messages, tz_name=cfg.timezone, featured_senders=grp.featured_senders if grp else None
+                inputs, tz_name=cfg.timezone, featured_senders=grp.featured_senders if grp else None
             )
             if not cleaned_lines:
                 msg = f"「{group_name}」的 {len(messages)} 条消息全部为纯表情或噪音，无实质内容可总结。"
