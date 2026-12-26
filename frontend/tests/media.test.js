@@ -206,6 +206,37 @@ test("ChatTimeline keeps image messages visible with hideNoise enabled and build
   assert.equal(groups[1].data.bubbles[0].hideText, false);
   setupRes.keyword.value = "截图关键词";
   assert.deepEqual(setupRes.timelineModel.value.allMedia.map((m) => m.id), [501]);
+
+  const gallery = await server.ssrLoadModule("/src/core/lightbox.js");
+  const { useImageOcr } = await server.ssrLoadModule("/src/core/useImageOcr.js");
+  props.items[2].media.push({ media_type: "audio", id: 503, transcript_text: "录音关键词" });
+  const results = [
+    { items: [{ id: 501, ocr_status: "idle" }] },
+    { ok: true, media: { id: 501, ocr_status: "done", ocr_text: "刚识别的内容" } },
+    { items: [{ id: 501, ocr_status: "done", ocr_text: "刚识别的内容" }] },
+    { ok: true, media: { id: 501, ocr_status: "empty" } },
+  ];
+  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify(results.shift())));
+  async function recognizeAndClose() {
+    gallery.openLightbox(setupRes.timelineModel.value.allMedia);
+    const panel = effectScope();
+    const ui = panel.run(() => useImageOcr(gallery.lightboxState.items[0]));
+    await new Promise(resolve => setImmediate(resolve));
+    await ui.run();
+    gallery.closeLightbox();
+    panel.stop();
+  }
+  await recognizeAndClose();
+  setupRes.keyword.value = "刚识别";
+  assert.deepEqual(setupRes.timelineModel.value.allMedia.map(m => m.id), [501]);
+  assert.equal(setupRes.timelineModel.value.allMedia[0].ocr_text, "刚识别的内容");
+  await recognizeAndClose();
+  assert.equal(setupRes.timelineModel.value.count, 0);
+  setupRes.keyword.value = "截图关键词";
+  assert.equal(setupRes.timelineModel.value.count, 0);
+  assert.equal(props.items[1].media[0].ocr_text, "截图关键词");
+  setupRes.keyword.value = "录音关键词";
+  assert.deepEqual(setupRes.timelineModel.value.allMedia.map(m => m.id), [502]);
 });
 
 test("media components enforce lazy loading, top-layer dialog lightbox, and zero external CDN", () => {

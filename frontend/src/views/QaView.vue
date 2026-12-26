@@ -327,7 +327,7 @@ function onChatCreated(sess) {
                 v-if="m.media?.some(item => item.media_type !== 'audio') && m.snippet && !isBareMediaPlaceholder(m.snippet)"
                 class="search-result-snippet media-ocr-text-hit"
               >
-                <template v-for="(part, i) in splitSearchSnippet(m.snippet, searchResult.keywords[0])" :key="i">
+                <template v-for="(part, i) in splitSearchSnippet(m.snippet, searchResult.keywords)" :key="i">
                   <mark v-if="i % 2">{{ part }}</mark><template v-else>{{ part }}</template>
                 </template>
               </div>
