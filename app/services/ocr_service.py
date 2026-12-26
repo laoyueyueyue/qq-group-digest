@@ -1,14 +1,47 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import sqlite3
 from collections import OrderedDict
+from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
+from typing import Callable
 
 from app.config import ConfigManager
 from app.services.ocr_engine import INSTALL, MAX_TEXT, LocalEngine, OCRError, check_image, model_paths
-from app.storage.media_repo import MediaRepository, resolve_media_path
+from app.storage.media_repo import MediaRepository, resolve_media_path, serialize_media_dto
+from app.storage.ocr_queue import OCRQueue
 
+logger = logging.getLogger(__name__)
 MODEL = "rapidocr-3.10.1-cpu"
+FAILURE = "图片识别失败，请重试"
+PUBLIC_ERRORS = {"图片路径无效或本地文件缺失", "图片损坏或格式不支持", "图片文件过大", "图片尺寸过大"}
+
+
+def _matches(row, digest):
+    return bool(row and row["media_type"] == "image" and row["status"] == "ready" and row["sha256"] == digest)
+
+
+def _complete(row):
+    # 忽略序列化时叠加的队列状态。
+    return serialize_media_dto(row)["ocr_status"] in ("done", "empty")
+
+
+def _result(status, cached=False, error=""):
+    return {"status": status, "cached": cached, "error": error}
+
+
+@dataclass
+class Job:
+    digest: str
+    kind: str
+    force: bool = False
+    can_start: Callable[[], bool] | None = None
+    batch_started: bool = False
+    status: str = "queued"
+    finished: asyncio.Future = field(default_factory=lambda: asyncio.get_running_loop().create_future())
 
 
 class OCRService:
@@ -20,7 +53,9 @@ class OCRService:
         self.media_dir = media_dir
         self.engine = engine or LocalEngine()
         self.timeout = 90
-        self._queue = asyncio.Queue()
+        self._store = OCRQueue(media.conn_mgr.db_path.with_name("ocr_jobs.sqlite3"))
+        self._queue = asyncio.PriorityQueue()
+        self._seq = count()
         self._pending = {}
         self._errors = OrderedDict()
         self._worker = None
@@ -44,9 +79,12 @@ class OCRService:
 
     def get_status_for_media(self, mid):
         if mid in self._pending:
-            return {"status": self._pending[mid]["status"]}
+            return {"status": self._pending[mid].status}
         if mid in self._errors:
-            return {"status": "failed", "error": self._errors[mid]}
+            digest, error = self._errors[mid]
+            if _matches(self.media.get_by_id(mid), digest):
+                return {"status": "failed", "error": error}
+            self._errors.pop(mid, None)
         return None
 
     def get_batch_media_status(self, ids):
@@ -87,65 +125,198 @@ class OCRService:
         self._enqueue(row, manual=True, force=force)
         return self.media.serialize_row(row)
 
-    def _enqueue(self, row, *, manual, force):
-        mid = row["id"]
+    def _enqueue(self, row, *, manual, force, restoring=False):
+        mid, digest = row["id"], row["sha256"]
         if self._closed:
             raise OCRError("OCR 服务已停止")
-        if mid in self._pending:
-            if manual:
-                self._pending[mid]["manual"] = True
-                self._pending[mid]["force"] |= force
-            return
-        if not force and self.media.serialize_row(row)["ocr_status"] in ("done", "empty"):
-            return
-        if manual:
-            self._check_dependencies()
-        self._errors.pop(mid, None)
-        self._pending[mid] = {"status": "queued", "manual": manual, "force": force}
-        self._queue.put_nowait(mid)
+        job = self._pending.get(mid)
+        if job and job.digest == digest:
+            if job.kind == "manual" and (not force or job.force):
+                return
+            if not manual and job.kind == "auto":
+                return
+            force |= job.force
+        else:
+            job = None
+            if not force and _complete(row):
+                return
+            if manual and not restoring:
+                self._check_dependencies()
+        kind = "manual" if manual else "auto"
+        if not restoring:
+            try:
+                self._store.save(mid, digest, kind, force)
+            except sqlite3.Error:
+                logger.warning("OCR 队列写入失败，无法持久化单图任务")
+                if manual:
+                    raise OCRError("无法保存识别任务，请重试") from None
+                # 已下载的图片仍可在本次运行中自动识别。
+        if job:
+            job.kind, job.force = kind, force
+        else:
+            self._schedule(mid, Job(digest, kind, force))
+
+    def _schedule(self, mid, job):
+        self._pending[mid] = job
+        priority = {"manual": 0, "auto": 1, "batch": 2}[job.kind]
+        self._queue.put_nowait((priority, next(self._seq), mid, job))
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._run())
 
+    async def restore_pending(self) -> None:
+        after = 0
+        try:
+            while not self._closed and (page := self._store.page(after)):
+                after = page[-1][0]
+                rows = self.media.get_by_ids(item[0] for item in page)
+                stale = []
+                for mid, digest, kind, force in page:
+                    row = rows.get(mid)
+                    if mid in self._pending:
+                        continue
+                    if not _matches(row, digest) or _complete(row):
+                        stale.append((mid, digest))
+                    elif kind == "failed":
+                        self._remember_error(mid, digest, FAILURE)
+                    elif kind == "manual" or (kind == "auto" and self._enabled(row)):
+                        self._enqueue(row, manual=kind == "manual", force=bool(force), restoring=True)
+                    else:
+                        stale.append((mid, digest))
+                if stale:
+                    self._store.remove(stale)
+                await asyncio.sleep(0)
+        except sqlite3.Error:
+            logger.warning("OCR 队列读取失败，未能完成单图任务恢复")
+
+    @staticmethod
+    def _allowed(can_start):
+        try:
+            return can_start()
+        except Exception:
+            logger.warning("无法确认历史 OCR 任务状态，延后执行")
+            return False
+
+    async def process_batch_item(self, media_id: int, sha256: str, can_start: Callable[[], bool]) -> dict:
+        if self._closed or not self._allowed(can_start):
+            return _result("deferred")
+        job = self._pending.get(media_id)
+        owner = job is None
+        if owner:
+            job = Job(sha256, "batch", can_start=can_start)
+            self._schedule(media_id, job)
+        elif job.digest != sha256:
+            return _result("skipped")
+        try:
+            # can_start 没有变更通知。仅排队时定时检查，推理开始后直接等结果。
+            while not job.finished.done() and not (owner and job.batch_started):
+                if not self._allowed(can_start):
+                    return _result("deferred")
+                await asyncio.wait([job.finished], timeout=0.2)
+            result = await asyncio.shield(job.finished)
+            if (not owner or job.kind != "batch") and not (owner and job.batch_started):
+                if not self._allowed(can_start):
+                    return _result("deferred")
+            if not owner and result["status"] in ("done", "empty"):
+                return _result("skipped")
+            return result
+        finally:
+            # 只撤掉尚未开始且没有被单图提交接管的任务。旧队列项按对象身份失效。
+            if (owner and job.kind == "batch" and not job.batch_started
+                    and self._pending.get(media_id) is job):
+                self._pending.pop(media_id)
+                job.can_start = lambda: False
+                job.finished.set_result(_result("deferred"))
+
     async def _process(self, mid, job):
+        if job.kind == "batch" and not self._allowed(job.can_start):
+            return _result("deferred")
         row = self.media.get_by_id(mid)
-        if not row or (not job["manual"] and not self._enabled(row)):
-            return
+        if not _matches(row, job.digest) or (not job.force and _complete(row)):
+            return _result("skipped")
+        if job.kind == "auto" and not self._enabled(row):
+            return _result("skipped")
         path = self._path(row)
-        digest = row["sha256"]
+        await asyncio.to_thread(check_image, path)
+        if job.kind == "batch" and not self._allowed(job.can_start):
+            return _result("deferred")
+        row = self.media.get_by_id(mid)
+        if not _matches(row, job.digest) or (not job.force and _complete(row)):
+            return _result("skipped")
+        if job.kind == "auto" and not self._enabled(row):
+            return _result("skipped")
         text = None
-        if digest and not job["force"]:
-            text = self.media.find_cached_ocr(digest, MODEL)
-        if text is None:
+        if job.digest and not job.force:
+            text = self.media.find_cached_ocr(job.digest, MODEL)
+        cached = text is not None
+        if not cached:
             self._check_dependencies()
-            await asyncio.to_thread(check_image, path)
+            job.batch_started = job.kind == "batch"
             try:
                 text = await asyncio.wait_for(self.engine.recognize(path), timeout=self.timeout)
                 self._engine_error = ""
             except Exception:
                 await self.engine.close()
                 raise
-        if job["manual"] or self._enabled(row):
-            self.media.update_ocr(mid, digest, text.replace("\x00", "").strip()[:MAX_TEXT], MODEL)
+        row = self.media.get_by_id(mid)
+        if not _matches(row, job.digest) or (not job.force and _complete(row)):
+            return _result("skipped")
+        if job.kind == "auto" and not self._enabled(row):
+            return _result("skipped")
+        text = text.replace("\x00", "").strip()[:MAX_TEXT]
+        if not self.media.update_ocr(mid, job.digest, text, MODEL):
+            return _result("skipped")
+        return _result("done" if text else "empty", cached)
+
+    def _remember_error(self, mid, digest, error):
+        self._errors[mid] = (digest, error)
+        if len(self._errors) > 1024:
+            self._errors.popitem(last=False)
+
+    def _finish(self, mid, job, result):
+        if self._pending.get(mid) is not job:
+            return _result("skipped")
+        if job.kind == "batch" and not job.batch_started and result["status"] == "failed":
+            if not self._allowed(job.can_start):
+                return _result("deferred")
+        try:
+            if result["status"] == "failed":
+                if not _matches(self.media.get_by_id(mid), job.digest):
+                    result = _result("skipped")
+                else:
+                    self._remember_error(mid, job.digest, result["error"])
+                    self._store.save(mid, job.digest, "failed", error=result["error"])
+            if result["status"] in ("done", "empty", "skipped"):
+                self._errors.pop(mid, None)
+                self._store.remove([(mid, job.digest)])
+        except sqlite3.Error:
+            logger.warning("OCR 队列状态更新失败")
+        return result
 
     async def _run(self):
-        while not self._queue.empty():
-            mid = self._queue.get_nowait()
-            job = self._pending[mid]
-            job["status"] = "processing"
+        while not self._closed and not self._queue.empty():
+            _, _, mid, job = self._queue.get_nowait()
+            if job.finished.done():
+                self._queue.task_done()
+                continue
+            job.status = "processing"
+            result = _result("deferred")
             try:
-                await self._process(mid, job)
-            except asyncio.TimeoutError:
-                self._errors[mid] = "图片识别超时，请重试"
-            except OCRError as exc:
-                self._errors[mid] = str(exc)
-                if str(exc) == INSTALL:
-                    self._engine_error = INSTALL
-            except Exception:
-                self._errors[mid] = "图片识别失败，请重试"
+                try:
+                    result = await self._process(mid, job)
+                except asyncio.TimeoutError:
+                    result = _result("failed", error="图片识别超时，请重试")
+                except OCRError as exc:
+                    if str(exc) == INSTALL:
+                        self._engine_error = INSTALL
+                    result = _result("failed", error=str(exc) if str(exc) in PUBLIC_ERRORS else FAILURE)
+                except Exception:
+                    result = _result("failed", error=FAILURE)
+                result = self._finish(mid, job, result)
             finally:
-                if len(self._errors) > 1024:
-                    self._errors.popitem(last=False)
-                self._pending.pop(mid, None)
+                if self._pending.get(mid) is job:
+                    self._pending.pop(mid)
+                if not job.finished.done():
+                    job.finished.set_result(result)
                 self._queue.task_done()
             await asyncio.sleep(0)
 
@@ -160,7 +331,9 @@ class OCRService:
             self._worker.cancel()
             await asyncio.gather(self._worker, return_exceptions=True)
         while not self._queue.empty():
-            self._queue.get_nowait()
+            _, _, _, job = self._queue.get_nowait()
+            if not job.finished.done():
+                job.finished.set_result(_result("deferred"))
             self._queue.task_done()
         self._pending.clear()
         await self.engine.close()
