@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, inject, onMounted, reactive, ref } from "vue";
+import { batchKey } from "@/core/ocrBatch";
 import { invalidateMiniIndex } from "@/core/profileMini";
 import { useProfileTask } from "@/core/useProfileTask";
 import { api, apiJson } from "@/core/api";
@@ -22,6 +23,7 @@ const testingLlm = ref(false);
 const testingAsr = ref(false);
 const loadingAsrStatus = ref(false);
 const asrStatus = ref(null);
+const batch = inject(batchKey, null);
 const ocrStatus = ref(null);
 const loadingOcrStatus = ref(false);
 const ocrInstallCmd = ".venv\\Scripts\\python.exe -m pip install -r requirements-ocr.txt";
@@ -671,6 +673,7 @@ onMounted(() => {
             <template v-if="ocrStatus.queue_size"> · 排队 {{ ocrStatus.queue_size }}</template>
           </span>
           <span v-else-if="!loadingOcrStatus" class="muted small">无法获取引擎状态</span>
+          <button type="button" class="btn btn-secondary btn-sm" @click="batch.open()">历史图片识字</button>
           <button type="button" class="btn btn-ghost btn-sm" :disabled="loadingOcrStatus" @click="loadOcrStatus">
             {{ loadingOcrStatus ? "检测中…" : "刷新状态" }}
           </button>

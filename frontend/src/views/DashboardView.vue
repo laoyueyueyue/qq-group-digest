@@ -1,5 +1,7 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, inject, onMounted, reactive, ref } from "vue";
+import { batchKey, eligible } from "@/core/ocrBatch";
+import OcrBatchBanner from "@/components/OcrBatchBanner.vue";
 import TaskBannerStack from "@/components/TaskBannerStack.vue";
 import FeaturedHistoryModal from "@/components/FeaturedHistoryModal.vue";
 import { apiJson } from "@/core/api";
@@ -89,6 +91,8 @@ function onPullGroup(groupId) {
 function onPullAll() {
   startPullTask("/api/onebot/pull-all", {});
 }
+
+const batch = inject(batchKey, null);
 
 function onBackfillAllMedia() {
   openMediaBackfillModal({ groupId: "all" });
@@ -233,6 +237,7 @@ onMounted(() => {
         >
           🖼️ 补拉缺失图片/语音
         </button>
+        <button type="button" class="btn btn-secondary" @click="batch.open()">🔎 历史图片识字</button>
         <a href="/api/backup/export?include_raw=true" class="btn btn-secondary" download>
           📦 打包备份 (.zip)
         </a>
@@ -369,6 +374,7 @@ onMounted(() => {
 
     <!-- 统一多任务进度条栈（总结与补抓并存互不覆盖） -->
     <TaskBannerStack />
+    <OcrBatchBanner v-if="batch" />
 
     <!-- 白名单群列表 -->
     <div class="section-head">
@@ -580,6 +586,9 @@ onMounted(() => {
               @click="onBackfillGroupMedia(g)"
             >
               🖼️ 补拉缺失图片/语音
+            </button>
+            <button v-if="eligible(g)" type="button" class="tool-link-btn" @click="batch.open(g.group_id)">
+              🔎 历史图片识字
             </button>
           </div>
           <span class="group-last-sum" title="上次总结时间">
