@@ -130,6 +130,11 @@ class ScheduleConfig(BaseModel):
     backup_snooze_until_ts: int = Field(default=0, description="稍后提醒截止时间戳")
 
 
+class OCRConfig(BaseModel):
+    enabled: bool = False
+    include_in_summary: bool = False
+
+
 class ASRConfig(BaseModel):
     mode: Literal["disabled", "local", "openai_api"] = Field(
         default="disabled",
@@ -203,6 +208,7 @@ class AppConfig(BaseModel):
     onebot: OneBotConfig = Field(default_factory=OneBotConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     asr: ASRConfig = Field(default_factory=ASRConfig)
+    ocr: OCRConfig = Field(default_factory=OCRConfig)
     whitelist_groups: List[WhitelistGroup] = Field(default_factory=list)
     summary_prompt: str = Field(default=DEFAULT_SUMMARY_PROMPT)
     map_prompt: str = Field(default=DEFAULT_MAP_PROMPT)
@@ -323,7 +329,7 @@ class ConfigManager:
             for key, value in patch.items():
                 if value is None:
                     continue
-                if key in ("llm", "onebot", "schedule", "asr") and isinstance(value, dict) and isinstance(merged.get(key), dict):
+                if key in ("llm", "onebot", "schedule", "asr", "ocr") and isinstance(value, dict) and isinstance(merged.get(key), dict):
                     merged[key] = {**merged[key], **value}
                 else:
                     merged[key] = value

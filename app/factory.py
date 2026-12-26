@@ -50,6 +50,7 @@ def create_app(
             container.digest_scheduler.shutdown()
             await container.onebot_hub.stop_forward_client()
             await container.media_service.stop()
+            await container.ocr_service.stop()
             await container.asr_service.stop()
             container.db.close()
 

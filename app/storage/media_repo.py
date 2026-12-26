@@ -78,6 +78,7 @@ def serialize_media_dto(
     row: Dict[str, Any],
     *,
     asr_state: Optional[Dict[str, Any]] = None,
+    ocr_state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """面向前端的安全媒体 DTO（绝不泄露本地磁盘路径或已过期的 QQ 外链）。"""
     mid = int(row["id"])
@@ -98,8 +99,24 @@ def serialize_media_dto(
         elif analyzed_at > 0:
             asr_status = "empty"
 
+    image_fields = {}
+    name = str(row.get("original_name") or "")
+    if mtype == "image":
+        if any(char in name for char in ("/", "\\", ":", "?")):
+            name = ""
+        text = str(row.get("ocr_text") or "")
+        status = "done" if text.strip() else "idle"
+        if status == "idle" and analyzed_at and analysis_model.startswith("rapidocr"):
+            status = "empty"
+        image_fields = {
+            "ocr_text": text,
+            "ocr_status": (ocr_state or {}).get("status", status),
+            "ocr_error": (ocr_state or {}).get("error", ""),
+        }
+
     return {
         "id": mid,
+        **image_fields,
         "group_id": str(row.get("group_id") or ""),
         "message_id": str(row.get("message_id") or ""),
         "media_index": int(row.get("media_index") or 0),
@@ -109,7 +126,7 @@ def serialize_media_dto(
         "width": int(row.get("width") or 0),
         "height": int(row.get("height") or 0),
         "duration_sec": float(row.get("duration_sec") or 0),
-        "original_name": str(row.get("original_name") or ""),
+        "original_name": name,
         "keep_forever": bool(row.get("keep_forever")),
         "url": f"/api/media/files/{mid}",
         "created_at": int(row.get("created_at") or 0),
@@ -142,6 +159,12 @@ class MediaRepository:
     def __init__(self, conn_mgr: SQLiteConnectionManager):
         self.conn_mgr = conn_mgr
         self._asr_status_provider: Optional[Callable[[int], Optional[Dict[str, Any]]]] = None
+        self._ocr_status_provider: Optional[Callable[[int], Optional[Dict[str, Any]]]] = None
+
+    def set_ocr_status_provider(
+        self, provider: Optional[Callable[[int], Optional[Dict[str, Any]]]]
+    ) -> None:
+        self._ocr_status_provider = provider
 
     def set_asr_status_provider(
         self, provider: Optional[Callable[[int], Optional[Dict[str, Any]]]]
@@ -155,7 +178,10 @@ class MediaRepository:
                 asr_state = self._asr_status_provider(int(row["id"]))
             except Exception:
                 asr_state = None
-        return serialize_media_dto(row, asr_state=asr_state)
+        ocr_state = None
+        if self._ocr_status_provider and row.get("media_type") == "image":
+            ocr_state = self._ocr_status_provider(int(row["id"]))
+        return serialize_media_dto(row, asr_state=asr_state, ocr_state=ocr_state)
 
     def upsert_pending(
         self,
@@ -546,6 +572,26 @@ class MediaRepository:
                 (digest,),
             ).fetchone()
             return dict(row) if row else None
+
+    def find_cached_ocr(self, digest: str, model: str) -> Optional[str]:
+        with self.conn_mgr.read() as conn:
+            row = conn.execute(
+                """SELECT ocr_text FROM message_media
+                   WHERE sha256 = ? AND media_type = 'image' AND status = 'ready'
+                     AND analysis_model = ? AND analyzed_at > 0
+                   ORDER BY analyzed_at DESC, id DESC LIMIT 1""",
+                (digest, model),
+            ).fetchone()
+            return row[0] if row else None
+
+    def update_ocr(self, media_id: int, digest: str, text: str, model: str) -> bool:
+        with self.conn_mgr.write() as conn:
+            cur = conn.execute(
+                """UPDATE message_media SET ocr_text = ?, analysis_model = ?, analyzed_at = ?
+                   WHERE id = ? AND sha256 = ? AND media_type = 'image' AND status = 'ready'""",
+                (text, model, int(time.time()), media_id, digest),
+            )
+            return cur.rowcount > 0
 
     def update_transcript(
         self,

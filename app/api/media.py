@@ -12,6 +12,7 @@ from app.api.deps import get_container
 from app.config import ASRConfig
 from app.container import AppContainer
 from app.services.asr_service import ASRUnavailableError
+from app.services.ocr_engine import OCRError
 from app.storage.media_repo import is_safe_rel_path, resolve_media_path
 
 router = APIRouter(prefix="/api", tags=["media"])
@@ -34,6 +35,10 @@ _MIME_EXT_MAP = {
     "audio/silk": ".silk",
     "audio/amr": ".amr",
 }
+
+
+class OCRRequest(BaseModel):
+    force: bool = False
 
 
 class TranscribeMediaRequest(BaseModel):
@@ -161,6 +166,39 @@ async def get_media_file(
         media_type=mime_type,
         headers=cache_headers,
     )
+
+
+@router.get("/ocr/status")
+async def get_ocr_status(container: AppContainer = Depends(get_container)):
+    return container.ocr_service.get_environment_status()
+
+
+@router.get("/media/ocr-status")
+async def get_media_ocr_status(ids: str = "", container: AppContainer = Depends(get_container)):
+    tokens = [t.strip() for t in ids.split(",") if t.strip()]
+    if len(tokens) > 500 or any(not re.fullmatch(r"[0-9]{1,19}", t) for t in tokens):
+        raise HTTPException(400, "请提供最多 500 个有效媒体编号")
+    mids = [int(t) for t in tokens]
+    if any(not 0 < mid < 2**63 for mid in mids):
+        raise HTTPException(400, "无效的媒体编号")
+    return container.ocr_service.get_batch_media_status(mids)
+
+
+@router.post("/media/{media_id}/ocr")
+async def recognize_image(
+    media_id: int,
+    req: Optional[OCRRequest] = None,
+    container: AppContainer = Depends(get_container),
+):
+    if not 0 < media_id < 2**63:
+        raise HTTPException(400, "无效的媒体编号")
+    try:
+        media = await container.ocr_service.submit(media_id, force=bool(req and req.force))
+    except OCRError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except Exception:
+        raise HTTPException(500, "提交图片识别失败") from None
+    return {"ok": True, "media": media}
 
 
 @router.get("/media/asr-status")

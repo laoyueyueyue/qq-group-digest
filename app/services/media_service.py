@@ -595,6 +595,7 @@ class MediaService:
         self._resolve_onebot_record = resolve_onebot_record
         self._resolve_onebot_msg = resolve_onebot_msg
         self._on_audio_ready = on_audio_ready
+        self._on_image_ready: Optional[Callable[[int], Any]] = None
         self._asr_queue_provider: Optional[Callable[[], Dict[str, Any]]] = None
         self._download_fn = download_fn
         self.max_concurrency = max(1, int(max_concurrency))
@@ -648,6 +649,9 @@ class MediaService:
 
     def set_audio_ready_callback(self, callback: Optional[Callable[[int], Any]]) -> None:
         self._on_audio_ready = callback
+
+    def set_image_ready_callback(self, callback: Optional[Callable[[int], Any]]) -> None:
+        self._on_image_ready = callback
 
     def set_asr_queue_provider(self, provider: Optional[Callable[[], Dict[str, Any]]]) -> None:
         self._asr_queue_provider = provider
@@ -1667,6 +1671,11 @@ class MediaService:
             width=int(processed["width"]),
             height=int(processed["height"]),
         )
+        if self._on_image_ready:
+            try:
+                self._on_image_ready(media_id)
+            except Exception:
+                logger.warning("投递图片识别队列失败 (media_id=%d)", media_id)
         self.completed_count += 1
         return {
             "status": "ready",
