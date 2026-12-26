@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -10,6 +11,25 @@ from app.tz import DEFAULT_TIMEZONE, now_in_tz
 
 
 _PENDING = "NOT EXISTS (SELECT 1 FROM processed_messages p WHERE p.message_row = messages.id)"
+
+
+def extract_search_keywords(query: str) -> List[str]:
+    parts = re.split(r"[\s,，、;；]+", (query or "").strip())
+    return list(dict.fromkeys(p for p in parts if p))[:8]
+
+
+def _media_match(keywords: List[str], alias: str) -> Tuple[str, List[str]]:
+    # 一个 EXISTS 同时检查语音和图片，避免多媒体命中使消息重复或分页失真。
+    conditions = []
+    for kind, column in (("audio", "transcript_text"), ("image", "ocr_text")):
+        matches = " OR ".join([f"instr(lower(mm.{column}), lower(?)) > 0"] * len(keywords))
+        conditions.append(f"(mm.media_type = '{kind}' AND mm.{column} != '' AND ({matches}))")
+    return (
+        f"EXISTS (SELECT 1 FROM message_media mm WHERE mm.group_id = {alias}.group_id "
+        f"AND mm.message_id = {alias}.message_id AND mm.status = 'ready' "
+        f"AND ({' OR '.join(conditions)}))",
+        keywords * len(conditions),
+    )
 
 
 class MessageRepository:
@@ -301,18 +321,12 @@ class MessageRepository:
         if end_ts is not None:
             clauses.append("timestamp <= ?")
             params.append(end_ts)
-        if keyword:
-            clauses.append(
-                "(instr(lower(content), lower(?)) > 0 OR EXISTS ("
-                "SELECT 1 FROM message_media mm "
-                "WHERE mm.group_id = messages.group_id "
-                "AND mm.message_id = messages.message_id "
-                "AND mm.media_type = 'audio' "
-                "AND mm.status = 'ready' "
-                "AND mm.transcript_text != '' "
-                "AND instr(lower(mm.transcript_text), lower(?)) > 0))"
-            )
-            params.extend([keyword, keyword])
+        terms = extract_search_keywords(keyword) or ([keyword] if keyword else [])
+        if terms:
+            media_sql, media_params = _media_match(terms, "messages")
+            body_sql = " OR ".join(["instr(lower(content), lower(?)) > 0"] * len(terms))
+            clauses.append(f"({body_sql} OR {media_sql})")
+            params.extend([*terms, *media_params])
         where = " AND ".join(clauses)
         with self.conn_mgr.read() as conn:
             total = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {where}", params).fetchone()[0]
@@ -322,6 +336,30 @@ class MessageRepository:
             ).fetchall()
             items = [dict(row) for row in reversed(rows)]
             return self._enrich_reply_previews(conn, items, group_id=group_id), total
+
+    def image_texts(self, messages: List[Dict[str, Any]]) -> Dict[Tuple[str, str], List[str]]:
+        """只读取本次命中的消息，按媒体顺序返回完整图片文字，不依赖展示 DTO。"""
+        keys = list(dict.fromkeys((str(m["group_id"]), str(m["message_id"])) for m in messages))
+        result: Dict[Tuple[str, str], List[str]] = {}
+        if not keys:
+            return result
+        with self.conn_mgr.read() as conn:
+            for start in range(0, len(keys), 400):
+                batch = keys[start:start + 400]
+                values = ",".join(["(?, ?)"] * len(batch))
+                rows = conn.execute(
+                    f"""WITH wanted(group_id, message_id) AS (VALUES {values})
+                        SELECT mm.group_id, mm.message_id, mm.ocr_text
+                        FROM wanted JOIN message_media mm USING (group_id, message_id)
+                        WHERE mm.media_type = 'image' AND mm.status = 'ready' AND mm.ocr_text != ''
+                        ORDER BY mm.media_index""",
+                    [value for key in batch for value in key],
+                )
+                for row in rows:
+                    text = row["ocr_text"].strip()
+                    if text:
+                        result.setdefault((row["group_id"], row["message_id"]), []).append(text)
+        return result
 
     @staticmethod
     def _build_keyword_match_clause(keywords: List[str], alias: str = "m") -> Tuple[str, List[Any]]:
@@ -354,24 +392,9 @@ class MessageRepository:
             pattern = f"%{kw}%"
             params.extend([pattern, pattern, pattern, pattern])
 
-        # 同时检索已转写语音消息的 transcript_text（复用 Schema v10 索引 idx_message_media_group_msg，无需升 Schema）
-        if clean_kws:
-            tx_conds = " OR ".join(["instr(lower(mm.transcript_text), lower(?)) > 0"] * len(clean_kws))
-            or_parts.append(
-                f"EXISTS ("
-                f"SELECT 1 FROM message_media mm "
-                f"WHERE mm.group_id = {alias}.group_id "
-                f"AND mm.message_id = {alias}.message_id "
-                f"AND mm.media_type = 'audio' "
-                f"AND mm.status = 'ready' "
-                f"AND mm.transcript_text != '' "
-                f"AND ({tx_conds})"
-                f")"
-            )
-            params.extend(clean_kws)
-
-        if not or_parts:
-            return "", []
+        media_sql, media_params = _media_match(clean_kws, alias)
+        or_parts.append(media_sql)
+        params.extend(media_params)
         return f"({' OR '.join(or_parts)})", params
 
     def search_messages(

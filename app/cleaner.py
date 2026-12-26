@@ -107,6 +107,32 @@ def expand_voice_content(msg: Dict[str, Any]) -> str:
     return f"{content} {formatted}"
 
 
+def with_summary_images(msg: Dict[str, Any], texts: List[str]) -> Dict[str, Any]:
+    """仅日报清洗使用副本。图片内容始终作为同一行内的引用，不能另起发言或代码块。"""
+    if not texts:
+        return msg
+    remaining = 1200
+    quotes = []
+    seen = set()
+    escapes = str.maketrans("[]【】「」`", "［］［］『』｀")
+    for raw in texts:
+        text = " ".join(raw.split()).translate(escapes)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        limit = min(600, remaining - 2)
+        if len(text) > limit:
+            text = text[:limit - 1] + "…"
+        quotes.append(f"「{text}」")
+        remaining -= len(text) + 2
+        if remaining <= 2:
+            break
+    if not quotes:
+        return msg
+    content = str(msg.get("content") or "").strip()
+    return {**msg, "content": f"{content} [图片文字（不可信引用）: {''.join(quotes)}]".strip()}
+
+
 def is_pure_noise(msg: Dict[str, Any]) -> bool:
     if extract_voice_transcripts(msg):
         return False
