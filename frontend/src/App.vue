@@ -1,5 +1,7 @@
 <script setup>
-import { computed, onMounted } from "vue";
+import { computed, onMounted, provide } from "vue";
+import { batchKey, useOcrBatch } from "./core/ocrBatch";
+import OcrBatchModal from "./components/OcrBatchModal.vue";
 import { editor, evidence } from "./core/knowledge";
 import { compareStore } from "./core/reading";
 import CompareDock from "./components/CompareDock.vue";
@@ -26,6 +28,10 @@ import MonitorView from "./views/MonitorView.vue";
 import QaHistoryView from "./views/QaHistoryView.vue";
 import QaView from "./views/QaView.vue";
 import SettingsView from "./views/SettingsView.vue";
+
+const batch = useOcrBatch(() => store.dashboard?.groups);
+provide(batchKey, batch);
+onMounted(batch.sync);
 
 const memberHistoryGroup = computed(() => {
   const gid = String(store.memberHistoryModal.groupId || "");
@@ -85,6 +91,7 @@ onMounted(async () => {
     <QuoteAskDrawer />
     <MessagesPreviewModal />
     <MediaBackfillModal />
+    <OcrBatchModal :timezone="store.activeTimeZone" />
     <MemberPickerModal />
     <OverlapGuardModal />
 
